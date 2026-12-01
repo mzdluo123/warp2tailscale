@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/binary"
-	"net/netip"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/quicvarint"
@@ -10,7 +9,7 @@ import (
 	"tailscale.com/types/ipproto"
 )
 
-func (cfg config) exitPacketHandler(forward func(netip.Addr, netip.Addr, []byte, bool) bool) func(*packet.Parsed) bool {
+func (cfg config) exitPacketHandler(forward func(*packet.Parsed) bool) func(*packet.Parsed) bool {
 	allowUDP, allowICMP := cfg.Policy.UDP == "all", cfg.Policy.ICMP
 	blockQUIC := cfg.Policy.BlockQUIC443
 	return func(p *packet.Parsed) bool {
@@ -29,8 +28,7 @@ func (cfg config) exitPacketHandler(forward func(netip.Addr, netip.Addr, []byte,
 		default:
 			return false
 		}
-		forward(p.Src.Addr(), p.Dst.Addr(), p.Buffer(), p.SourceFragmented)
-		return true
+		return forward != nil && forward(p)
 	}
 }
 

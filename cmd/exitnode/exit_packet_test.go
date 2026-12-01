@@ -10,6 +10,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/quicvarint"
 	"tailscale.com/net/packet"
+	"tailscale.com/tsnet"
 )
 
 func TestExitQUIC443(t *testing.T) {
@@ -59,12 +60,24 @@ func TestExitQUIC443(t *testing.T) {
 			var p packet.Parsed
 			p.Decode(b)
 			forwarded := false
-			handle := cfg.exitPacketHandler(func(netip.Addr, netip.Addr, []byte, bool) bool {
+			handle := cfg.exitPacketHandler(func(*packet.Parsed) bool {
 				forwarded = true
 				return true
 			})
 			if consumed := handle(&p); consumed != tc.consume || forwarded != tc.forward {
 				t.Fatalf("consumed=%t forwarded=%t; want consumed=%t forwarded=%t", consumed, forwarded, tc.consume, tc.forward)
+			}
+
+			cfg.Egress.Mode = egressDirect
+			server := new(tsnet.Server)
+			backend, err := configureEgress(t.Context(), cfg, server, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backend.close()
+			// Direct UDP continues to the socket handler unless policy drops it.
+			if consumed, want := server.ExitPacket(&p), tc.consume && !tc.forward; consumed != want {
+				t.Fatalf("direct consumed=%t, want %t", consumed, want)
 			}
 		})
 	}

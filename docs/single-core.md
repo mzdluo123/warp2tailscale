@@ -275,3 +275,47 @@ go test gvisor.dev/gvisor/pkg/tcpip/transport/tcp -run '^TestNextSegSkipsAcknowl
 另用实验版将两侧 TCP 连接交给 Linux 内核，用 splice 转发，客户端方向启用 TUN GSO。384 条连接全部收到数据，120 秒平均为 214.07 Mbit/s，负载 ICMP P95 为 185 ms。该实验仅支持测试用的 IPv4 源站，未合入服务端。
 
 最终代码用上述 CPU profile 做 PGO 编译，在同一固定端点配置下改用 256 条连接。120 秒平均 **298.88 Mbit/s**，256/256 条连接收到数据且无请求错误。每 10 秒的正文吞吐为 250.68–338.02 Mbit/s，出口 CPU 98.9%，峰值 RSS 357.3 MiB，负载 ICMP P95 为 186 ms。
+
+### direct 出口的单条 TCP 下载
+
+原版 Tailscale Linux 1.96.4 客户端经出口下载独立 IPv4 源站的 HTTP 正文。源站在本机独立网络命名空间，出口使用宿主机 TCP 连接源站。延迟、丢包和限速施加在客户端与出口之间的 Tailscale UDP 链路上，每个方向延迟 90 ms、随机丢包 5%、带宽上限 1 Gbit/s。每个出口进程的所有线程固定到一个逻辑 CPU，Go 并行度为 1。
+
+`tcp.rack_loss_detection` 在客户端一侧的出口 TCP 栈上启用 RACK，利用发包时间和接收方的确认识别丢包。启用 RACK 时，BBR 用累计确认和选择性确认（SACK）共同采样已交付的数据，后续补齐缺口时会扣除已经计数的字节。处理 GSO 聚合段时，覆盖整段的确认才会将该段标记为已交付。收到与当前最小 RTT 相等的新样本会刷新采样时间。
+
+复测时，复制示例配置并在对应 YAML 节点修改参数。单流配置使用 `egress.mode: direct`、`congestion.type: bbr`、`congestion.bbrProfile: standard` 和 `tcp.rack_loss_detection: true`。对照组关闭 RACK，使用初始拥塞窗口 32 MSS、24 MSS / 1 ms 的发包突发限制和 32 MiB 的 Tailscale TCP 发送缓冲。两组的 TCP 接收缓冲均为 128 KiB。
+
+筛选中，RACK 配合 64 MSS 初始拥塞窗口、16 MSS / 2 ms 发包突发限制、16 MiB 发送缓冲，在种子 49、53、57 的三轮 60 秒测量中分别得到 27.83、42.06、40.46 Mbit/s。这三轮用的是加入 SACK 交付采样的中间版本。最终配置可在示例 YAML 的对应节点覆盖以下字段：
+
+```yaml
+egress:
+  mode: direct
+congestion:
+  type: bbr
+  bbrProfile: standard
+  initial_cwnd_packets: 64
+  pacing_burst_packets: 16
+  pacing_burst_window: 2ms
+tailscale:
+  tcp_send_buffer_bytes: 16777216
+tcp:
+  rack_loss_detection: true
+  receive_buffer_bytes: 131072
+```
+
+把合并了这些字段的完整配置保存为 `$bench/profile.yaml`，使用上文构建的三个测试二进制。下例固定 CPU 12、发送缓冲 16 MiB、并发 1、种子 49、测量 120 秒：
+
+```sh
+W2_WARP_BIN_DIR="$bench" W2_BENCH_CONFIG="$bench/profile.yaml" \
+W2_EGRESS=direct W2_MAX_PROCS=1 W2_ONE_WAY_MS=90 W2_LOSS_PERCENT=5 W2_RECEIVE_BYTES=131072 \
+scripts/bench-tailscale-download.sh "$bench/control" /path/to/tailscale-bin 12 16777216 1 49 120
+```
+
+在合入主分支的版本上，采用同一二进制切换配置。每个种子的两轮分别预热 18 秒、测量 120 秒，同一种子固定在同一个逻辑 CPU。种子 53 先跑调优组，另两组先跑对照。不同种子在共享 WSL 主机的不同核心上并行，结果同时包含同机调度波动。
+
+| 种子（逻辑 CPU） | 对照平均 Mbit/s | 调优平均 Mbit/s | 调优的 10 秒窗口范围 Mbit/s | 调优 CPU | 调优峰值 RSS | 调优负载 RTT P95 |
+|---|---:|---:|---:|---:|---:|---:|
+| 49（12） | 13.85 | 43.46 | 17.98–58.06 | 37.2% | 130.2 MiB | 196 ms |
+| 53（10） | 11.65 | 54.27 | 38.88–61.81 | 49.0% | 154.3 MiB | 211 ms |
+| 57（16） | 10.52 | 22.66 | 0.21–51.38 | 29.1% | 155.9 MiB | 221 ms |
+
+六轮都在每个 10 秒窗口交付了正文，没有 HTTP 错误。三轮单流平均吞吐的中位数从 11.65 增至 43.46 Mbit/s。三个对照组的负载 RTT P95 均为 183 ms。种子 57 在部分窗口仍出现明显停顿，上述调优偏向吞吐。

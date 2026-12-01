@@ -2,6 +2,7 @@ package tcp
 
 import (
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -24,6 +25,7 @@ func TestRACKDisjointSACKBlocks(t *testing.T) {
 		seg := &segs[i]
 		seg.sequenceNumber = base.Add(offset)
 		seg.xmitCount = 1
+		seg.delivery = deliverySnapshot{bytes: uint64(i + 1), valid: true, sent: st.Clock().NowMonotonic().Add(time.Duration(i))}
 		seg.txSizePlusOne = mss + 1
 		s.writeList.writeList.PushBack(seg)
 	}
@@ -36,8 +38,16 @@ func TestRACKDisjointSACKBlocks(t *testing.T) {
 	for _, sb := range ack.parsedOptions.SACKBlocks {
 		s.ep.scoreboard.Insert(sb)
 	}
-	s.walkSACK(ack, nil)
-	s.walkSACK(ack, nil)
+	var sample deliverySnapshot
+	s.walkSACK(ack, &sample)
+	if !sample.valid || sample.bytes != segs[2].delivery.bytes {
+		t.Fatalf("did not use the latest fully delivered segment: %+v", sample)
+	}
+	sample = deliverySnapshot{}
+	s.walkSACK(ack, &sample)
+	if sample.valid {
+		t.Fatal("duplicate SACK yielded another delivery sample")
+	}
 	if !segs[0].acked || segs[1].acked || !segs[2].acked || s.SackedOut != 2 {
 		t.Fatalf("acked %v/%v/%v, SackedOut %d", segs[0].acked, segs[1].acked, segs[2].acked, s.SackedOut)
 	}

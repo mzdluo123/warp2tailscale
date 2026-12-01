@@ -72,6 +72,8 @@ func TestRoutingAndPacingConfiguration(t *testing.T) {
 		{"legacy DNS only", func(c *config) { c.Policy.UDP = "dns-only"; c.Policy.ICMP = false }, true},
 		{"unknown UDP policy", func(c *config) { c.Policy.UDP = "other" }, false},
 		{"automatic runtime and queue", func(c *config) { c.Runtime.MaxProcs = 0; c.Warp.PacketQueue = 0 }, true},
+		{"client send buffer", func(c *config) { c.Tailscale.TCPSendBuffer = 196608 }, true},
+		{"undersized client send buffer", func(c *config) { c.Tailscale.TCPSendBuffer = 4095 }, false},
 		{"negative procs", func(c *config) { c.Runtime.MaxProcs = -1 }, false},
 		{"oversized WARP queue", func(c *config) { c.Warp.PacketQueue = 257 }, false},
 		{"oversized pacing burst", func(c *config) { c.Congestion.PacingBurst = 33 }, false},

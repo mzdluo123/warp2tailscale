@@ -7,6 +7,8 @@ tailscale:
   port: 0  # UDP listen port, 0 selects automatically
   hostname: warp-bbr-exit-mvp
   state_dir: ./state/tsnet
+  # Optional per-flow TCP send buffer for client downloads; 0 inherits tcp.send_buffer_bytes.
+  tcp_send_buffer_bytes: 0  # 131072 for the 384-stream WAN benchmark in docs/single-core.md
 egress:
   mode: warp  # warp / direct; omit the warp section in direct mode
 warp:

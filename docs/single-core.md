@@ -189,3 +189,66 @@ go -C third_party/quic-go test . -run '^$' -bench '^BenchmarkParseEnqueueReceive
 示例配置继续使用 8 MiB。另一次无丢包的 512 MiB 单流测试中，发送缓冲从 8 MiB 扩到 16 MiB 后，两档吞吐都约为 20 MB/s。带宽时延积约为 22.5 MB，但单独扩大本端发送缓冲没有带来相应提速。
 
 用 `-exitbench-flows=4` 将同样的 8 MiB 均分到四条连接。改动版采用 8 MiB 发送缓冲时，种子 23、37 分别完成 5.20、8.72 Mbit/s，负载回显 P95 分别为 381、241 ms；种子 49 出现 TCP reset。采用 1 MiB 发送缓冲的同组四流测试，改动版三轮均出现 reset，原版三轮中一轮出现 reset。连接重置原因尚未定位，成功轮次的吞吐不能代表四流稳定性能。
+
+## 原版 Linux 客户端的下载方向
+
+在本地 WSL2（i9-14900HX）使用官方 Linux amd64 Tailscale 1.96.4 和内核 TUN 接收 HTTP 下载。服务器使用本项目的 tsnet、gVisor TCP 和 WireGuard 发送路径，所有服务线程固定在一个逻辑 CPU，`GOMAXPROCS=1`。客户端、负载生成器和模拟路由器另行运行。HTTP 响应由服务器本地产生，测量覆盖 Tailscale 段；公网源站和 WARP 的处理成本需单独计入。
+
+两端各有独立的网络命名空间。中间路由器在每个方向限速 1 Gbit/s、增加 90 ms 并独立随机丢弃 5% 的 UDP 包。UDP GSO 在进入路由器前完成软件分段。原版客户端确认直连后，路由器在下载方向阻断本地 DERP 的 TCP 数据。客户端下载程序统计实际读取的 HTTP 正文字节。表中每次预热 18 秒后测量 30 秒；CPU 和峰值 RSS 来自服务进程，包含同进程的测试控制服务。
+
+| 下载连接数 | 每连接服务端发送缓冲 | 基线 Mbit/s | 改动版 Mbit/s |
+|---:|---:|---:|---:|
+| 1 | 32 MiB | 9.71 | 10.35 |
+| 256 | 192 KiB | 327.17、339.56、339.81 | 434.65、443.82、438.58 |
+| 384 | 128 KiB | — | 529.36、446.52、529.48 |
+
+256 连接使用同种子、同 CPU 的前后配对，表内依次为种子 47、59、71。吞吐中位数提高约 29%，两版 CPU 均约为单核的 99%。峰值 RSS 中位数从约 291 升至 348 MiB。384 连接为独立复测，种子为 49、53、57，CPU 为 97.6%–98.4%，峰值 RSS 约 367–420 MiB。不同轮次的 CPU 调度、包到达顺序和随机丢包位置会影响结果。
+
+**120 秒持续下载。** 在同一台主机上单独运行最终版本，384 条连接、每条发送缓冲 128 KiB、服务器固定在 CPU 12。平均有效吞吐 **541.81 Mbit/s**；12 个连续 10 秒窗口为 **526.95–555.64 Mbit/s**。服务进程 CPU 为 97.6%，峰值 RSS 为 423.5 MiB，负载 ICMP RTT P95 为 214 ms。下载方向 netem 实际发送 8,338,984 包、丢弃 438,526 包，丢包比例为 5.00%。客户端从握手到测量结束均使用原版二进制。
+
+另一次同机同时运行其他压测时，384 连接的 120 秒平均为 467.33 Mbit/s，CPU 98.5%，峰值 RSS 497.3 MiB，负载 RTT P95 209 ms。并行试跑 512 条连接、96 KiB 发送缓冲、服务端 `GOGC=180` 时为 477.39 Mbit/s，峰值 RSS 707.5 MiB。单独运行与并行运行的结果分别列出，不以最快窗口代表持续吞吐。
+
+服务端在 SACK 恢复中复用当前 ACK 的确认区间，缓存待重传 TCP 段的载荷长度；对可用拥塞窗口内的新数据使用 GSO。TUN 读取时将已排队的小包合批，并为放不下的 GSO 包保留下一次读取的位置。WireGuard 发送时只合并同一对端已经完成加密的包。两处合批都在现有数据处理完时立即发送。
+
+**配置选择。** 下载应用已有数百条并发 TCP 连接时，可在现有 YAML 的 `tailscale` 段设置 `tcp_send_buffer_bytes: 131072` 复测 384 连接配置。服务器接收缓冲使用 4 MiB，客户端沿用 Linux TCP 接收窗口自动调节。此覆盖项只作用于 Tailscale 栈，省略或设为 0 时继承 `tcp.send_buffer_bytes`。维持示例中的 BBR、初始拥塞窗口 32 包、pacing 突发上限 24 包、1 ms 突发窗口与 UDP GSO。
+
+单流跑 500 Mbit/s、RTT 180 ms 需要约 10.73 MiB 的未确认有效数据。128 KiB 的单流发送缓冲即使没有丢包，窗口上限也只有约 5.8 Mbit/s。该小缓冲配置适合高并发汇总；普通单连接下载请保留较大的缓冲。扩大到 32 MiB 后本次单流测试仍受丢包恢复限制。客户端应用需要自行提供并发请求。
+
+**复测。** 从项目根目录编译测试服务，准备官方发行包中的 `tailscale` 和 `tailscaled`。脚本需要 Linux 的 sudo、iproute2（支持 netem seed）、ethtool、ping 和 Python 3。将下例中的目录和 CPU 编号换成本机值。CPU 编号只约束服务器进程。
+
+```sh
+go test -tags exitbench -c -o /tmp/exitbench tailscale.com/tsnet
+scripts/bench-tailscale-download.sh /tmp/exitbench /path/to/tailscale-bin 12 131072 384 49 120
+scripts/bench-tailscale-download.sh /tmp/exitbench /path/to/tailscale-bin 12 33554432 1 49 30
+```
+
+## 原版客户端经模拟 WARP 出口下载
+
+下载正文由隔离命名空间里的 Linux HTTP 源站生成，经 TUN、模拟网关的 HTTP/3 CONNECT-IP 数据报、项目的 usque/WARP 接收栈、TCP 转发和 WireGuard 到达原版 Linux Tailscale 1.96.4 客户端。出口运行实际的 `cmd/exitnode`，固定在逻辑 CPU 12；网关、源站、协调服务和客户端独立运行。模拟网关使用一次性本地密钥；实验不连接 Cloudflare。
+
+180 ms RTT、每方向 5% 独立随机丢包和 1 Gbit/s 限速施加在客户端与出口之间。出口和模拟网关之间为本地 veth，无额外注入的延迟或丢包。脚本确认出口路由经过客户端的 `tailscale0`、验证直连及 MASQUE 握手，并将下载方向 DERP 流量上限设为 64 kbit/s。CPU 与峰值 RSS 只统计出口进程；RTT P95 是负载中收到的源站 ICMP 回包的分位数。
+
+在 i9-14900HX、WSL2 上使用种子 49。每条连接均从客户端实际读取 HTTP 正文，预热后才计时。384 连接每隔 20 ms 建立一条连接，全部发起后预热 18 秒。Tailscale 每流发送缓冲与两侧 TCP 栈共用的接收缓冲分开设置。
+
+| 连接数 | 每流发送 / 接收缓冲 | 测量秒数 | 平均 Mbit/s | 出口 CPU | 峰值 RSS | 负载 RTT P95 | 连接结果 |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | 32 MiB / 128 KiB | 30 | 8.42 | 5.6% | 120.3 MiB | 181 ms | 成功 |
+| 96 | 256 KiB / 128 KiB | 60 | 278.76 | 94.7% | 306.9 MiB | 185 ms | 96 条均收到数据，无错误 |
+| 384 | 128 KiB / 128 KiB | 120 | 294.86 | 99.4% | 404.7 MiB | 186 ms | 384 条均收到数据，其中 2 条超时 |
+
+384 连接的 12 个连续 10 秒窗口为 279.73–303.22 Mbit/s，下载方向 netem 实际丢包 4.99%。该轮消耗了接近一个完整逻辑 CPU，脚本因连接超时返回失败。上文 541.81 Mbit/s 的测试在出口本地生成正文。加上模拟 WARP 数据路径后，本机未复现单核 500 Mbit/s。
+
+在试验二进制中，将出口侧 HTTP/3 每流接收队列从 32 个数据报扩大到 256 个。384 连接同种子 49 的 120 秒平均降至 258.98 Mbit/s，2 条连接超时。更换种子 53 后为 192.47 Mbit/s，4 条连接超时，两个 10 秒窗口均为零。尽管若干窗口超过 320 Mbit/s，两轮均未通过持续下载检查。96 连接、种子 49 的扩大队列试跑为 198.29 Mbit/s，最后一个 10 秒窗口吞吐为零。项目继续采用默认的 32 个数据报。
+
+早期试跑同时启动 384 条连接，模拟控制服务未设置节点在线标记。4 MiB 接收缓冲的一轮 60 秒平均 221.26 Mbit/s、峰值 RSS 3.42 GiB，7 条连接在测量期无进展。该轮的连接启动方式与控制服务行为均不同，无法把吞吐差异单独归因于缓冲大小。
+
+复测还需要 OpenSSL 和 Linux TUN。从项目根目录执行，将客户端目录换为官方发行包所在目录：
+
+```sh
+bench=$(mktemp -d)
+go test -tags exitbench -c -o "$bench/control" tailscale.com/tsnet
+go build -o "$bench/w2-exit" ./cmd/exitnode
+go build -tags exitbench -o "$bench/w2-peer" ./scripts/warpbench
+W2_WARP_BIN_DIR="$bench" W2_RECEIVE_BYTES=131072 scripts/bench-tailscale-download.sh \
+  "$bench/control" /path/to/tailscale-bin 12 131072 384 49 120
+```

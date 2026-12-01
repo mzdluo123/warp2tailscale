@@ -61,6 +61,10 @@ type segment struct {
 
 	pkt *stack.PacketBuffer
 
+	// Cache the size of outgoing payloads in the retransmit list. Zero
+	// selects the packet's size (incoming packets and restored segments).
+	txSizePlusOne int32 `state:"nosave"`
+
 	sequenceNumber seqnum.Value
 	ackNumber      seqnum.Value
 	flags          header.TCPFlags
@@ -145,6 +149,7 @@ func newOutgoingSegment(id stack.TransportEndpointID, clock tcpip.Clock, buf buf
 	s.id = id
 	s.rcvdTime = clock.NowMonotonic()
 	s.pkt = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
+	s.txSizePlusOne = int32(s.pkt.Data().Size() + 1)
 	s.dataMemSize = s.pkt.MemSize()
 	return s
 }
@@ -164,6 +169,7 @@ func (s *segment) clone() *segment {
 	t.qFlags = s.qFlags
 	t.dataMemSize = s.dataMemSize
 	t.pkt = s.pkt.Clone()
+	t.txSizePlusOne = s.txSizePlusOne
 	return t
 }
 
@@ -177,6 +183,8 @@ func newSegment() *segment {
 // merge merges data in oth and clears oth.
 func (s *segment) merge(oth *segment) {
 	s.pkt.Data().Merge(oth.pkt.Data())
+	s.refreshTxSize()
+	oth.txSizePlusOne = 0
 	s.dataMemSize = s.pkt.MemSize()
 	oth.dataMemSize = oth.pkt.MemSize()
 }
@@ -230,6 +238,9 @@ func (s *segment) logicalLen() seqnum.Size {
 
 // payloadSize is the size of s.data.
 func (s *segment) payloadSize() int {
+	if s.txSizePlusOne != 0 {
+		return int(s.txSizePlusOne) - 1
+	}
 	return s.pkt.Data().Size()
 }
 
@@ -244,10 +255,21 @@ func (s *segment) sackBlock() header.SACKBlock {
 	return header.SACKBlock{Start: s.sequenceNumber, End: s.sequenceNumber.Add(s.logicalLen())}
 }
 
+func (s *segment) refreshTxSize() {
+	if s.txSizePlusOne != 0 {
+		s.txSizePlusOne = int32(s.pkt.Data().Size() + 1)
+	}
+}
+
 func (s *segment) TrimFront(ackLeft seqnum.Size) {
 	s.pkt.Data().TrimFront(int(ackLeft))
+	s.refreshTxSize()
 }
 
 func (s *segment) ReadTo(dst io.Writer, peek bool) (int, error) {
-	return s.pkt.Data().ReadTo(dst, peek)
+	n, err := s.pkt.Data().ReadTo(dst, peek)
+	if !peek {
+		s.refreshTxSize()
+	}
+	return n, err
 }

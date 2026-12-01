@@ -14,7 +14,10 @@
 
 package tcp
 
-import "gvisor.dev/gvisor/pkg/tcpip/seqnum"
+import (
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
+)
 
 // sackRecovery stores the variables related to TCP SACK loss recovery
 // algorithm.
@@ -33,20 +36,34 @@ func newSACKRecovery(s *sender) *sackRecovery {
 // +checklocks:sr.s.ep.mu
 func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSent bool) {
 	snd := sr.s
-	snd.SetPipe()
+	// handleRcvdSegment updated Pipe after processing the SACK blocks
+	// and after advancing SndUna. On fast retransmit resendSegment
+	// updated it again after setting HighRxt.
 
-	if smss := int(snd.ep.scoreboard.SMSS()); limit > smss {
-		// Cap segment size limit to s.smss as SACK recovery requires
-		// that all retransmissions or new segments send during recovery
-		// be of <= SMSS.
-		limit = smss
+	// Each retransmission stays within one SMSS. New data can use GSO:
+	// the peer still sees individual MSS-sized TCP segments.
+	smss := int(snd.ep.scoreboard.SMSS())
+	limit = min(limit, smss)
+	newDataLimit := limit
+	if snd.gso && limit == snd.MaxPayloadSize && limit == smss {
+		newDataLimit = int(snd.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
+		if b, ok := snd.cc.(*bbrController); ok {
+			newDataLimit = min(newDataLimit, b.settings.PacingBurst*smss)
+		}
 	}
 
+	if snd.Outstanding >= snd.SndCwnd {
+		return false
+	}
+	// ACK processing holds the endpoint lock. All NextSeg calls for this ACK
+	// can use the same scoreboard snapshot, even when the hint moves back.
+	var blocks [maxSACKBlocks]header.SACKBlock
+	scan := snd.ep.scoreboard.scan(blocks[:0])
 	nextSegHint := snd.writeList.Front()
 	for snd.Outstanding < snd.SndCwnd {
 		var nextSeg *segment
 		var rescueRtx bool
-		nextSeg, nextSegHint, rescueRtx = snd.NextSeg(nextSegHint)
+		nextSeg, nextSegHint, rescueRtx = snd.NextSeg(nextSegHint, scan)
 		if nextSeg == nil {
 			return dataSent
 		}
@@ -62,13 +79,14 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
 			// updated to reflect the transmission of
 			// previously unsent data."
 			//
-			// We pass s.smss as the limit as the Step 2) requires that
-			// new data sent should be of size s.smss or less.
-			if sent := snd.maybeSendSegment(nextSeg, limit, end); !sent {
+			// Bound the aggregate by the available congestion window.
+			available := uint64(snd.SndCwnd-snd.Outstanding) * uint64(smss)
+			segmentLimit := int(min(uint64(newDataLimit), available))
+			if sent := snd.maybeSendSegment(nextSeg, segmentLimit, end); !sent {
 				return dataSent
 			}
 			dataSent = true
-			snd.Outstanding++
+			snd.Outstanding += snd.pCount(nextSeg, smss)
 			snd.updateWriteNext(nextSeg.Next())
 			continue
 		}

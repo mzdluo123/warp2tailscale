@@ -198,6 +198,11 @@ var verboseDERP = flag.Bool("verbose-derp", false, "if set, print DERP and STUN 
 var verboseNodes = flag.Bool("verbose-nodes", false, "if set, print tsnet.Server logs")
 
 func startControl(t *testing.T) (controlURL string, control *testcontrol.Server) {
+	return startControlAt(t, "127.0.0.1")
+}
+
+func startControlAt(t *testing.T, host string) (controlURL string, control *testcontrol.Server) {
+	t.Helper()
 	// Corp#4520: don't use netns for tests.
 	netns.SetEnabled(false)
 	t.Cleanup(func() {
@@ -208,7 +213,7 @@ func startControl(t *testing.T) (controlURL string, control *testcontrol.Server)
 	if *verboseDERP {
 		derpLogf = t.Logf
 	}
-	derpMap := integration.RunDERPAndSTUN(t, derpLogf, "127.0.0.1")
+	derpMap := integration.RunDERPAndSTUN(t, derpLogf, host)
 	control = &testcontrol.Server{
 		DERPMap: derpMap,
 		DNSConfig: &tailcfg.DNSConfig{
@@ -218,6 +223,12 @@ func startControl(t *testing.T) (controlURL string, control *testcontrol.Server)
 		Logf:           t.Logf,
 	}
 	control.HTTPTestServer = httptest.NewUnstartedServer(control)
+	control.HTTPTestServer.Listener.Close()
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	control.HTTPTestServer.Listener = ln
 	control.HTTPTestServer.Start()
 	t.Cleanup(control.HTTPTestServer.Close)
 	controlURL = control.HTTPTestServer.URL

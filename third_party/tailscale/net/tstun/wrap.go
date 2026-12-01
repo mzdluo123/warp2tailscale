@@ -157,6 +157,12 @@ type Wrapper struct {
 	// Close closes vectorOutbound and sets outboundClosed to true.
 	vectorOutbound chan tunVectorReadResult
 
+	// readMu protects lookahead when an injected batch ends before the next
+	// queued item (a device read, or a GSO packet needing more slots).
+	readMu         sync.Mutex
+	pendingRead    tunVectorReadResult
+	hasPendingRead bool
+
 	// eventsUpDown yields up and down tun.Events that arrive on a Wrapper's events channel.
 	eventsUpDown chan tun.Event
 	// eventsOther yields non-up-and-down tun.Events that arrive on a Wrapper's events channel.
@@ -293,7 +299,7 @@ func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry,
 		bufferConsumed: make(chan struct{}, 1),
 		closed:         make(chan struct{}),
 		// vectorOutbound can be unbuffered; the buffer is an optimization.
-		vectorOutbound: make(chan tunVectorReadResult, 1),
+		vectorOutbound: make(chan tunVectorReadResult, 32),
 		eventsUpDown:   make(chan tun.Event),
 		eventsOther:    make(chan tun.Event),
 		// TODO(dmytro): (highly rate-limited) hexdumps should happen on unknown packets.
@@ -388,6 +394,13 @@ func (t *Wrapper) Close() error {
 				r.injected.packet.DecRef()
 			}
 		}
+		t.readMu.Lock()
+		if pkt := t.pendingRead.injected.packet; pkt != nil {
+			pkt.DecRef()
+		}
+		t.pendingRead = tunVectorReadResult{}
+		t.hasPendingRead = false
+		t.readMu.Unlock()
 		err = t.tdev.Close()
 		t.eventClient.Close()
 		if t.tunDevStatsCloser != nil {
@@ -981,12 +994,49 @@ func (t *Wrapper) awaitStart() {
 	}
 }
 
+// nextRead takes the first item in blocking mode (slots == 0). While
+// appending to a batch it only takes immediately available injected packets
+// that fit. Keep the next item in order for a fresh read otherwise.
+func (t *Wrapper) nextRead(slots int) (r tunVectorReadResult, ok bool) {
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
+	switch {
+	case t.hasPendingRead:
+		r, ok = t.pendingRead, true
+	case slots == 0:
+		r, ok = <-t.vectorOutbound
+	default:
+		select {
+		case r, ok = <-t.vectorOutbound:
+		default:
+			return r, false
+		}
+	}
+	if slots > 0 && ok {
+		fits := r.err == nil && r.data == nil
+		if pkt := r.injected.packet; fits && pkt != nil && pkt.GSOOptions.Type != netstack_GSONone {
+			// Packet size includes headers, so this upper bound may defer
+			// a packet but cannot truncate its final segment.
+			mss := int(pkt.GSOOptions.MSS)
+			fits = mss > 0 && (pkt.Size()+mss-1)/mss <= slots
+		}
+		if !fits {
+			t.pendingRead, t.hasPendingRead = r, true
+			return tunVectorReadResult{}, false
+		}
+	}
+	if t.hasPendingRead {
+		t.pendingRead, t.hasPendingRead = tunVectorReadResult{}, false
+	}
+	return r, ok
+}
+
 func (t *Wrapper) Read(buffs [][]byte, sizes []int, offset int) (int, error) {
 	if !t.started.Load() {
 		t.awaitStart()
 	}
 	// packet from OS read and sent to WG
-	res, ok := <-t.vectorOutbound
+	res, ok := t.nextRead(0)
 	if !ok {
 		return 0, io.EOF
 	}
@@ -994,7 +1044,17 @@ func (t *Wrapper) Read(buffs [][]byte, sizes []int, offset int) (int, error) {
 		return 0, res.err
 	}
 	if res.data == nil {
-		return t.injectedRead(res.injected, buffs, sizes, offset)
+		n, err := t.injectedRead(res.injected, buffs, sizes, offset)
+		for err == nil && n < len(buffs) {
+			next, ok := t.nextRead(len(buffs) - n)
+			if !ok {
+				break
+			}
+			var added int
+			added, err = t.injectedRead(next.injected, buffs[n:], sizes[n:], offset)
+			n += added
+		}
+		return n, err
 	}
 
 	metricPacketOut.Add(int64(len(res.data)))

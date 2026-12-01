@@ -683,7 +683,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
 	}
 	// Split this segment up.
 	nSeg := seg.clone()
-	nSeg.pkt.Data().TrimFront(size)
+	nSeg.TrimFront(seqnum.Size(size))
 	nSeg.sequenceNumber.UpdateForward(seqnum.Size(size))
 	s.writeList.InsertAfter(seg, nSeg)
 
@@ -700,6 +700,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
 		seg.flags ^= header.TCPFlagPsh
 	}
 	seg.pkt.Data().CapLength(size)
+	seg.refreshTxSize()
 }
 
 // NextSeg implements the RFC6675 NextSeg() operation.
@@ -714,7 +715,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
 // described by Step 4) of the NextSeg algorithm.
 //
 // +checklocks:s.ep.mu
-func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRtx bool) {
+func (s *sender) NextSeg(nextSegHint *segment, scan sackScan) (nextSeg, hint *segment, rescueRtx bool) {
 	var s3 *segment
 	var s4 *segment
 	// Step 1.
@@ -738,7 +739,8 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
 		//     'S2' that meets the following 3 criteria for determinig
 		//     loss, the sequence range of one segment of up to SMSS
 		//     octets starting with S2 MUST be returned.
-		if !s.ep.scoreboard.IsSACKED(header.SACKBlock{Start: segSeq, End: segSeq.Add(1)}) {
+		sacked, lost := scan.classify(header.SACKBlock{Start: segSeq, End: segSeq.Add(1)})
+		if !sacked {
 			// NextSeg():
 			//
 			//    (1.a) S2 is greater than HighRxt
@@ -747,7 +749,7 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
 			if s.FastRecovery.HighRxt.LessThan(segSeq) && segSeq.LessThan(s.ep.scoreboard.maxSACKED) {
 				// NextSeg():
 				//     (1.c) IsLost(S2) returns true.
-				if s.ep.scoreboard.IsLost(segSeq) {
+				if lost {
 					return seg, seg.Next(), false
 				}
 

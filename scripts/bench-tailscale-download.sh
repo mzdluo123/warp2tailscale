@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# Run a local Linux stock-client download through a per-datagram WAN emulator.
+# W2_WARP_BIN_DIR selects the full-exit benchmark (w2-exit and w2-peer).
+# W2_RECEIVE_BYTES overrides the full exit's per-flow TCP receive buffer.
+set -euo pipefail
+if (( $# < 5 || $# > 7 )); then
+  echo "Usage: $0 EXITBENCH_BINARY TAILSCALE_BINARY_DIR SERVER_CPU SEND_BYTES STREAMS [SEED [SECONDS]]" >&2
+  exit 2
+fi
+if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
+  exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 W2_RECEIVE_BYTES="${W2_RECEIVE_BYTES:-4194304}" W2_WARP_BIN_DIR="${W2_WARP_BIN_DIR:-}" bash "$0" "$@"
+fi
+if [[ $(ip -o link show | wc -l) -ne 1 ]] || ! ip link show lo >/dev/null; then
+  echo "Expected a fresh network namespace with loopback only" >&2
+  exit 1
+fi
+server_bin=$(realpath "$1")
+client_bin=$(realpath "$2")
+cpu=$3
+buffer=$4
+flows=$5
+seed=${6:-49}
+seconds=${7:-30}
+[[ -x $server_bin && -x $client_bin/tailscaled && -x $client_bin/tailscale ]]
+[[ $cpu =~ ^[0-9]+$ && $buffer =~ ^[0-9]+$ && $flows =~ ^[0-9]+$ && $seed =~ ^[0-9]+$ && $seconds =~ ^[0-9]+$ ]]
+(( buffer >= 4096 && buffer <= 67108864 && flows >= 1 && flows <= 512 && seconds >= 10 && seconds <= 180 ))
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy TS_DEBUG_DISABLE_UDP_GSO
+export NO_PROXY='*' TS_NO_LOGS_NO_SUPPORT=true
+
+work=$(mktemp -d)
+cleanup() {
+  if (( $? != 0 )); then
+    for log in "$work"/*.log; do
+      if [[ -f $log ]]; then tail -n 12 "$log" >&2 || true; fi
+    done
+  fi
+  touch "$work/done"
+  if [[ -n ${client_pid:-} ]]; then kill "$client_pid" 2>/dev/null || true; fi
+  if [[ -n ${server_pid:-} ]]; then kill "$server_pid" 2>/dev/null || true; fi
+  for pid in ${gateway_pid:-} ${control_pid:-}; do kill "$pid" 2>/dev/null || true; done
+  wait || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+mkdir -p /run/netns
+mount -t tmpfs tmpfs /run/netns
+ip netns add client
+ip netns add router
+ip link add wan type veth peer name west netns router
+ip -n router link add east type veth peer name wan netns client
+ip addr add 192.0.2.1/30 dev wan
+ip -n router addr add 192.0.2.2/30 dev west
+ip -n router addr add 198.51.100.1/30 dev east
+ip -n client addr add 198.51.100.2/30 dev wan
+ip link set lo up
+ip link set wan up
+ip -n client link set lo up
+ip -n client link set wan up
+ip -n router link set lo up
+ip -n router link set west up
+ip -n router link set east up
+ip route add default via 192.0.2.2
+ip -n client route add default via 198.51.100.1
+router=(ip netns exec router)
+client=(ip netns exec client)
+"${router[@]}" sysctl -qw net.ipv4.ip_forward=1
+# Segment on each host before packets reach the router's loss sampler.
+ethtool -K wan tx-udp-segmentation off
+"${client[@]}" ethtool -K wan tx-udp-segmentation off
+for dev in east west; do
+  "${router[@]}" ethtool -K "$dev" gro off
+  "${router[@]}" tc qdisc add dev "$dev" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+  "${router[@]}" tc qdisc add dev "$dev" parent 1:3 handle 30: netem delay 90ms loss random 5% rate 1gbit limit 24000 seed "$seed"
+  "${router[@]}" tc filter add dev "$dev" parent 1: protocol ip prio 1 u32 match ip protocol 17 0xff flowid 1:3
+  seed=$((seed+1))
+done
+
+target=""
+if [[ -n ${W2_WARP_BIN_DIR:-} ]]; then
+  [[ -x $W2_WARP_BIN_DIR/w2-peer && -x $W2_WARP_BIN_DIR/w2-exit ]]
+  receive=${W2_RECEIVE_BYTES:-4194304}
+  [[ $receive =~ ^[0-9]+$ ]] && (( receive >= 4096 && receive <= 67108864 )) || exit 2
+  # The client cannot route directly to this isolated HTTP origin.
+  ip netns add gateway
+  gateway=(ip netns exec gateway)
+  ip link add warp0 type veth peer name outer0 netns gateway
+  ip addr add 10.8.0.1/30 dev warp0
+  ip link set warp0 up
+  ip -n gateway addr add 10.8.0.2/30 dev outer0
+  ip -n gateway link set outer0 up
+  ip -n gateway link set lo up
+  "${gateway[@]}" ip tuntap add mode tun dev origin0
+  ip -n gateway addr add 11.0.0.1/32 dev origin0
+  ip -n gateway link set origin0 mtu 1280 up
+  ip -n gateway route add 172.16.0.2/32 dev origin0
+  for role in client gateway; do
+    openssl ecparam -name prime256v1 -genkey -noout -out "$work/$role.key"
+  done
+  openssl req -new -x509 -key "$work/gateway.key" -subj /CN=warpbench -days 1 -out "$work/gateway.crt"
+  python3 - "$work" <<'CONFIG'
+import base64, json, os, subprocess, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+def ec(role, *args):
+    return subprocess.check_output(["openssl", "ec", "-in", d / (role + ".key"), *args], stderr=subprocess.DEVNULL)
+os.umask(0o077)
+(d / "warp.json").write_text(json.dumps(dict(private_key=base64.b64encode(ec("client", "-outform", "DER")).decode(),
+    endpoint_pub_key=ec("gateway", "-pubout").decode(), endpoint_v4="10.8.0.2", ipv4="172.16.0.2", ipv6="fd00::2")))
+CONFIG
+  "${gateway[@]}" "$W2_WARP_BIN_DIR/w2-peer" "$work/gateway.crt" "$work/gateway.key" >"$work/gateway.log" 2>&1 &
+  gateway_pid=$!
+  TMPDIR="$work" "$server_bin" -test.run '^TestDownloadControl$' -test.v -exitbench-download-dir="$work" >"$work/control.log" 2>&1 &
+  control_pid=$!
+  for ((i=0; i<100; i++)); do [[ -f $work/control ]] && break; sleep .1; done
+  [[ -s $work/control ]]
+  sed -e "s|./state/warp/config.json|$work/warp.json|" -e "s|./state/tsnet|$work/server-state|" \
+      -e 's/hostname: .*/hostname: warpbench/' -e "s/tcp_send_buffer_bytes: 0/tcp_send_buffer_bytes: $buffer/" \
+      "$(dirname "$0")/../config.example.yaml" >"$work/exit.yaml"
+  TS_CONTROL_URL="$(cat "$work/control")" GOMAXPROCS=1 taskset -c "$cpu" "$W2_WARP_BIN_DIR/w2-exit" -config "$work/exit.yaml" -tcp-receive-buffer "$receive" >"$work/server.log" 2>&1 &
+  server_pid=$!
+  target=11.0.0.1
+else
+  TMPDIR="$work" GOMAXPROCS=1 taskset -c "$cpu" "$server_bin" -test.run '^TestExitDownloadServer$' -test.v \
+    -exitbench-download-dir="$work" -exitbench-download-send-bytes="$buffer" >"$work/server.log" 2>&1 &
+  server_pid=$!
+fi
+"${client[@]}" "$client_bin/tailscaled" --state=mem: --statedir="$work/state" \
+  --socket="$work/sock" --port=43102 >"$work/client.log" 2>&1 &
+client_pid=$!
+for ((i=0; i<300; i++)); do
+  [[ -f $work/ready ]] && break
+  sleep .1
+done
+if [[ ! -f $work/ready ]]; then cat "$work/server.log" >&2; exit 1; fi
+mapfile -t info <"$work/ready"
+ts=("${client[@]}" "$client_bin/tailscale" --socket="$work/sock")
+"${ts[@]}" up --login-server="${info[0]}" --accept-dns=false --netfilter-mode=off --hostname=stock --timeout=30s
+"${ts[@]}" ping --until-direct=true --c=20 --timeout=1s "${info[1]}" | tee "$work/ping"
+grep -q 'via 192.0.2.1:' "$work/ping"
+if [[ -z $target ]]; then
+  "${router[@]}" tc filter add dev east parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip sport "${info[2]}" 0xffff action drop
+else
+  # Keep test coordination reachable after installing the default exit route.
+  # Allow DERP discovery, bounding any relayed download to 0.064 Mbit/s.
+  ip -n client rule add priority 5000 to 192.0.2.1/32 lookup main
+  "${router[@]}" tc qdisc add dev east parent 1:2 handle 20: tbf rate 64kbit burst 4kb latency 200ms
+  "${router[@]}" tc filter add dev east parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip sport "${info[2]}" 0xffff flowid 1:2
+  "${ts[@]}" set --exit-node="${info[1]}"
+  "${client[@]}" ip route get "$target" | grep 'dev tailscale0'
+  for ((i=0; i<100; i++)); do grep -q 'MASQUE connected ready=true' "$work/server.log" && break; sleep .1; done
+  grep 'MASQUE connected ready=true' "$work/server.log"
+fi
+result=0
+"${client[@]}" python3 - "${target:-${info[1]}}" "$server_pid" "$flows" "$seconds" "$target" <<'PY' || result=$?
+import http.client
+import os
+import math
+import re
+import subprocess
+import sys
+import threading
+import time
+
+peer, pid, count, seconds, warp_origin = sys.argv[1:]
+seconds = int(seconds)
+received = [0] * int(count)
+errors = []
+def download(i):
+    try:
+        conn = http.client.HTTPConnection(peer, 8080, timeout=90)
+        while True:
+            conn.request("GET", "/?mib=256")
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"HTTP {response.status}")
+            length = 0
+            while chunk := response.read(32768):
+                length += len(chunk)
+                received[i] += len(chunk)
+            if length != 256 << 20:
+                raise RuntimeError(f"incomplete response ({length} bytes)")
+    except Exception as exc:
+        errors.append(str(exc))
+
+def cpu_seconds():
+    with open(f"/proc/{pid}/stat") as f:
+        fields = f.read().split()
+    return sum(map(int, fields[13:15])) / os.sysconf("SC_CLK_TCK")
+
+for i in range(len(received)):
+    threading.Thread(target=download, args=(i,), daemon=True).start()
+    if warp_origin:
+        time.sleep(.02)  # avoid synchronizing hundreds of upstream TCP handshakes
+time.sleep(18)
+before = received.copy()
+start = time.monotonic()
+cpu_start = cpu_seconds()
+ping = subprocess.Popen(["ping", "-n", "-i", "0.25", "-w", str(seconds), peer],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+last_bytes = sum(before)
+last_time = start
+stalled_intervals = 0
+for offset in range(0, seconds, 10):
+    time.sleep(min(10, seconds-offset))
+    now = time.monotonic()
+    current = sum(received)
+    if current == last_bytes:
+        stalled_intervals += 1
+    print(f"interval {(current-last_bytes)*8/1e6/(now-last_time):.2f} Mbit/s", flush=True)
+    last_time, last_bytes = now, current
+elapsed = time.monotonic() - start
+cpu = cpu_seconds() - cpu_start
+deltas = [n - old for n, old in zip(received, before)]
+total = sum(deltas)
+with open(f"/proc/{pid}/status") as f:
+    peak = next(line.strip() for line in f if line.startswith("VmHWM:"))
+print(f"{total*8/1e6/elapsed:.2f} Mbit/s, CPU {cpu/elapsed:.1%}, "
+      f"{sum(n>0 for n in deltas)}/{count} active streams, {peak}")
+ping_output, _ = ping.communicate(timeout=5)
+rtts = sorted(float(x) for x in re.findall(r"time=([0-9.]+) ms", ping_output))
+if rtts:
+    print(f"loaded ICMP RTT P95 {rtts[math.ceil(.95*len(rtts))-1]:.1f} ms ({len(rtts)} replies)")
+if errors or min(deltas) == 0 or stalled_intervals:
+    raise SystemExit(f"Download failed: {errors}, {deltas.count(0)} inactive streams, "
+                     f"{stalled_intervals} intervals without payload")
+PY
+"${ts[@]}" status
+if [[ -n $target ]]; then
+  ip -n gateway -s link show origin0
+  "${gateway[@]}" nstat -az TcpOutSegs TcpRetransSegs UdpRcvbufErrors
+fi
+for dev in east west; do "${router[@]}" tc -s qdisc show dev "$dev"; done
+exit "$result"

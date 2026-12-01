@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -42,9 +43,10 @@ type config struct {
 		ShutdownGrace time.Duration `yaml:"shutdown_grace_period"`
 	}
 	Tailscale struct {
-		Hostname string
-		Port     uint16
-		StateDir string `yaml:"state_dir"`
+		Hostname      string
+		Port          uint16
+		StateDir      string `yaml:"state_dir"`
+		TCPSendBuffer int    `yaml:"tcp_send_buffer_bytes"`
 	}
 	Warp struct {
 		ConfigPath       string `yaml:"config_path"`
@@ -128,7 +130,7 @@ func (cfg config) validate() error {
 	if window := cfg.Congestion.BurstWindow; window < 0 || window > 10*time.Millisecond {
 		return errors.New("BBR pacing burst window must be 0..10ms")
 	}
-	for _, size := range []int{cfg.TCP.Send, cfg.TCP.Receive} {
+	for _, size := range []int{cfg.TCP.Send, cfg.TCP.Receive, cfg.Tailscale.TCPSendBuffer} {
 		if size != 0 && (size < 4096 || size > 64<<20) {
 			return fmt.Errorf("TCP buffer must be 0 or 4096..67108864 bytes (got %d)", size)
 		}
@@ -155,7 +157,7 @@ func run(ctx context.Context, cfg config) error {
 			}
 		}
 	}
-	s := &tsnet.Server{ExitBBRQuiet: cfg.Logging.QuietFlows, Hostname: cfg.Tailscale.Hostname, Port: cfg.Tailscale.Port, Dir: cfg.Tailscale.StateDir, AuthKey: os.Getenv("TS_AUTHKEY"), ExitTCPCC: cfg.Congestion.Type, ExitBBRInitialCwnd: cfg.Congestion.InitialCwnd, ExitBBRPacingBurst: cfg.Congestion.PacingBurst, ExitBBRBurstWindow: cfg.Congestion.BurstWindow, ExitBBRRateLimit: cfg.Congestion.RateLimit, ExitTCPSendBuffer: cfg.TCP.Send, ExitTCPReceiveBuffer: cfg.TCP.Receive}
+	s := &tsnet.Server{ExitBBRQuiet: cfg.Logging.QuietFlows, Hostname: cfg.Tailscale.Hostname, Port: cfg.Tailscale.Port, Dir: cfg.Tailscale.StateDir, AuthKey: os.Getenv("TS_AUTHKEY"), ExitTCPCC: cfg.Congestion.Type, ExitBBRInitialCwnd: cfg.Congestion.InitialCwnd, ExitBBRPacingBurst: cfg.Congestion.PacingBurst, ExitBBRBurstWindow: cfg.Congestion.BurstWindow, ExitBBRRateLimit: cfg.Congestion.RateLimit, ExitTCPSendBuffer: cmp.Or(cfg.Tailscale.TCPSendBuffer, cfg.TCP.Send), ExitTCPReceiveBuffer: cfg.TCP.Receive}
 	up := make(chan struct{})
 	// Keep flow contexts alive until the Tailnet stack has issued its resets.
 	flowCtx, stopFlows := context.WithCancel(context.WithoutCancel(ctx))

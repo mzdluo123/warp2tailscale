@@ -87,6 +87,7 @@ dig @100.100.100.100 example.com AAAA
 | `policy.block_quic_443` | 公网出口识别并丢弃发往 UDP/443 的 QUIC；省略时默认开启。 | `true` |
 | `runtime.max_procs` | Go 同时执行的逻辑处理器数，0 使用运行时默认值 | 1 |
 | `runtime.udp_gso` | `true` 允许 WireGuard 和 MASQUE 使用 UDP GSO，`false` 在本进程禁用。省略时沿用两个库的环境设置。重启后生效。 | `true` |
+| `tailscale.tcp_send_buffer_bytes` | 单独设置出口向客户端发送数据的每连接 TCP 缓冲。0 继承 `tcp.send_buffer_bytes`，可设为 4096–67108864 字节 | 0 |
 | `tcp.send_buffer_bytes` | 4096–67108864 字节，0 使用栈默认值 | 8388608（8 MiB） |
 | `tcp.receive_buffer_bytes` | 同上 | 4194304（4 MiB） |
 
@@ -122,6 +123,8 @@ GOMAXPROCS=1 TS_NO_LOGS_NO_SUPPORT=true taskset -c 1 bin/exitbench \
 ```
 
 s2 上启用 `runtime.udp_gso` 后，WireGuard 实际将多个数据报交给 Linux 做软件分段。一个直连端点保持稳定的测试时段内，单流三轮下载的中位数为 13.60 MB/s，16 流为 28.63 MB/s；空闲 RTT 为 177 ms，下载时的 RTT P95 分别为 178 和 179 ms。另一个时段在 24 流下出现过明显的延迟波动。详细的上传、下载系统调用、GSO 开关对照和 WARP 试验结果见验收记录。[单核验收记录](docs/single-core.md)
+
+原版 Linux 客户端下载压测可单独限制服务器到一个逻辑 CPU，并在两端之间逐包注入 5% 丢包、180 ms RTT 和 1 Gbit/s 带宽限制。脚本同时测量客户端收到的 HTTP 正文、服务器 CPU、峰值 RSS 和负载 RTT。单连接与数百连接的结果及发送缓冲配置见[原版客户端下载测试](docs/single-core.md#原版-linux-客户端的下载方向)。
 
 ### 包处理和协议检查
 

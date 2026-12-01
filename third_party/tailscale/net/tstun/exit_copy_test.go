@@ -114,6 +114,70 @@ func TestCloseReleasesInjectedPacket(t *testing.T) {
 	}
 }
 
+func TestReadInjectedBatchDefersGSO(t *testing.T) {
+	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
+	defer w.Close()
+	w.Start()
+	for _, segments := range []int{1, 1, 3} {
+		pkt, _, _ := injectedTCP(t, false, segments)
+		if err := w.InjectOutboundPacketBuffer(pkt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bufs := make([][]byte, 3)
+	sizes := make([]int, len(bufs))
+	for i := range bufs {
+		bufs[i] = make([]byte, 4096)
+	}
+	for _, want := range []int{2, 3} {
+		if n, err := w.Read(bufs, sizes, 0); err != nil || n != want {
+			t.Fatalf("got %d packets, %v; want %d", n, err, want)
+		}
+	}
+}
+
+func TestNextReadPreservesDeviceRead(t *testing.T) {
+	w := &Wrapper{vectorOutbound: make(chan tunVectorReadResult, 2)}
+	devicePacket := []byte("device")
+	w.vectorOutbound <- tunVectorReadResult{data: [][]byte{devicePacket}}
+	w.vectorOutbound <- tunVectorReadResult{injected: tunInjectedRead{data: []byte("injected")}}
+	close(w.vectorOutbound)
+	if _, ok := w.nextRead(3); ok {
+		t.Fatal("consumed device data in an injected batch")
+	}
+	if r, ok := w.nextRead(0); !ok || len(r.data) != 1 || !bytes.Equal(r.data[0], devicePacket) {
+		t.Fatal("lost deferred device read")
+	}
+	if r, ok := w.nextRead(0); !ok || string(r.injected.data) != "injected" {
+		t.Fatal("lost following packet")
+	}
+	if _, ok := w.nextRead(0); ok {
+		t.Fatal("expected EOF")
+	}
+}
+
+func TestCloseReleasesDeferredRead(t *testing.T) {
+	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
+	released := 0
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload:   buffer.MakeWithData(make([]byte, 2400)),
+		OnRelease: func() { released++ },
+	})
+	pkt.GSOOptions = stack.GSO{Type: stack.GSOTCPv4, MSS: 1200}
+	if err := w.InjectOutboundPacketBuffer(pkt); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.nextRead(1); ok {
+		t.Fatal("GSO packet consumed too early")
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if released != 1 {
+		t.Fatalf("released %d packets, want 1", released)
+	}
+}
+
 func BenchmarkExitInjectedPacket(b *testing.B) {
 	for _, segments := range []int{1, 8} {
 		b.Run(fmt.Sprintf("segments%d", segments), func(b *testing.B) {

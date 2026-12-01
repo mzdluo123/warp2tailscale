@@ -53,6 +53,13 @@ var segmentPool = sync.Pool{
 // +stateify savable
 type segment struct {
 	segmentEntry
+	// Keep the fields used to scan the retransmit list near the list links.
+	// Cache the size of outgoing payloads in the retransmit list. Zero
+	// selects the packet's size (incoming packets and restored segments).
+	txSizePlusOne int32 `state:"nosave"`
+
+	sequenceNumber seqnum.Value
+	flags          header.TCPFlags
 	segmentRefs
 
 	ep     *Endpoint
@@ -61,14 +68,8 @@ type segment struct {
 
 	pkt *stack.PacketBuffer
 
-	// Cache the size of outgoing payloads in the retransmit list. Zero
-	// selects the packet's size (incoming packets and restored segments).
-	txSizePlusOne int32 `state:"nosave"`
-
-	sequenceNumber seqnum.Value
-	ackNumber      seqnum.Value
-	flags          header.TCPFlags
-	window         seqnum.Size
+	ackNumber seqnum.Value
+	window    seqnum.Size
 	// csum is only populated for received segments.
 	csum uint16
 	// csumValid is true if the csum in the received segment is valid.

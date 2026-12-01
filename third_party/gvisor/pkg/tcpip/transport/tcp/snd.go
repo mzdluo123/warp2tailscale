@@ -730,6 +730,11 @@ func (s *sender) NextSeg(nextSegHint *segment, scan sackScan) (nextSeg, hint *se
 		}
 		segSeq := seg.sequenceNumber
 		if smss := s.ep.scoreboard.SMSS(); seg.payloadSize() > int(smss) {
+			// All constituent MSS ranges are already acknowledged. Preserve the
+			// aggregate instead of cloning a PacketBuffer for every range.
+			if sacked, _ := scan.classify(seg.sackBlock()); sacked {
+				continue
+			}
 			s.splitSeg(seg, int(smss))
 		}
 
@@ -1210,10 +1215,17 @@ func (s *sender) SetPipe() {
 	scan := s.ep.scoreboard.scan(blocks[:0])
 	pipe := 0
 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
-	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
+	for s1 := s.writeList.Front(); s1 != nil && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
+		size := s1.payloadSize()
+		if size == 0 {
+			break
+		}
+		if !s1.sequenceNumber.LessThan(s.SndNxt) {
+			continue
+		}
 		// With GSO each segment can be much larger than SMSS. So check the segment
 		// in SMSS sized ranges.
-		segEnd := s1.sequenceNumber.Add(seqnum.Size(s1.payloadSize()))
+		segEnd := s1.sequenceNumber.Add(seqnum.Size(size))
 		for startSeq := s1.sequenceNumber; startSeq.LessThan(segEnd); startSeq = startSeq.Add(smss) {
 			endSeq := startSeq.Add(smss)
 			if segEnd.LessThan(endSeq) {
@@ -1225,9 +1237,6 @@ func (s *sender) SetPipe() {
 			// After initializing pipe to zero, the following steps are
 			// taken for each octet 'S1' in the sequence space between
 			// HighACK and HighData that has not been SACKed:
-			if !s1.sequenceNumber.LessThan(s.SndNxt) {
-				break
-			}
 			sacked, lost := scan.classify(sb)
 			if sacked {
 				continue

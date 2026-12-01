@@ -101,6 +101,7 @@ if [[ -n ${W2_WARP_BIN_DIR:-} ]]; then
   ip -n gateway -6 addr add 2001:4860:ffff::1/128 dev origin0 nodad
   ip -n gateway -6 route add fd00::2/128 dev origin0
   if [[ $mode == direct ]]; then
+    sysctl -qw net.ipv4.ping_group_range="0 0"  # exit process runs as root in this namespace
     ip route add 11.0.0.1/32 via 10.8.0.2
     ip -6 addr add fd08::1/64 dev warp0 nodad
     ip -n gateway -6 addr add fd08::2/64 dev outer0 nodad
@@ -171,8 +172,8 @@ else
   "${ts[@]}" set --exit-node="${info[1]}"
   "${client[@]}" ip route get "$target" | grep 'dev tailscale0'
   if [[ $mode == warp ]]; then
-  for ((i=0; i<100; i++)); do grep -q 'MASQUE connected ready=true' "$work/server.log" && break; sleep .1; done
-  grep 'MASQUE connected ready=true' "$work/server.log"
+    for ((i=0; i<100; i++)); do grep -q 'MASQUE connected ready=true' "$work/server.log" && break; sleep .1; done
+    grep 'MASQUE connected ready=true' "$work/server.log"
   fi
   for origin in 11.0.0.1 '[2001:4860:ffff::1]'; do
     [[ $("${client[@]}" curl -gsSf --retry 2 --max-time 15 "http://$origin:8080/probe") == warpbench-origin ]]

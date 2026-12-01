@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"math/bits"
 	"sync"
 	"time"
 
@@ -115,16 +116,29 @@ func (b *brutalController) refresh() {
 	now := b.s.ep.stack.Clock().NowMonotonic()
 	b.ackPercent = b.ackRatio(now.Milliseconds() / 1000)
 	b.rate = b.target * 100 / b.ackPercent
-	srtt := max(time.Millisecond, b.s.RTTState.SRTT)
-	bdp := float64(b.rate) * srtt.Seconds()
-	window := bdp * float64(b.gain) / (10 * float64(max(1, b.s.MaxPayloadSize)))
-	b.s.SndCwnd = int(min(float64(math.MaxInt32), max(4, window)))
+	b.s.SndCwnd = brutalWindow(b.rate, b.s.RTTState.SRTT, b.gain, max(1, b.s.MaxPayloadSize))
 	b.s.Ssthresh = b.s.SndCwnd
 	if !b.quiet && now.Sub(b.lastLog) >= time.Second {
 		b.lastLog = now
 		m := b.metrics()
 		log.Printf("cc=brutal peer=%q group_members=%d group_sent_bytes=%d target_bytes_per_second=%d pacing_bytes_per_second=%d ack_percent=%d cwnd=%d retransmits=%d", m.Peer, m.Members, m.SentBytes, m.Target, m.Rate, m.AckPercent, m.Cwnd, b.s.ep.stats.SendErrors.Retransmits.Value())
 	}
+}
+
+// Match the reference's two integer divisions, including short RTTs where
+// rounding the BDP only after applying cwnd_gain changes a packet boundary.
+func brutalWindow(rate int64, srtt time.Duration, gain, mss int) int {
+	usec := uint64(max(1000, srtt.Microseconds()))
+	hi, lo := bits.Mul64(uint64(rate), usec)
+	if hi >= 1000000 {
+		return math.MaxInt32
+	}
+	bdp, _ := bits.Div64(hi, lo, 1000000)
+	divisor := 10 * uint64(mss)
+	if bdp >= math.MaxInt32*divisor/uint64(gain)+1 {
+		return math.MaxInt32
+	}
+	return max(4, int(bdp*uint64(gain)/divisor))
 }
 
 func (b *brutalController) ackRatio(second int64) int64 {
@@ -164,13 +178,14 @@ func (b *brutalController) takeSACKCredit(retired seqnum.Size, acked int) int {
 
 func (b *brutalController) record(acked, lost int) {
 	sec := b.s.ep.stack.Clock().NowMonotonic().Milliseconds() / 1000
-	slot := &b.slots[sec%4]
+	slot := &b.slots[sec%int64(len(b.slots))]
 	if slot.second != sec {
 		*slot = brutalSlot{second: sec}
 	}
 	slot.acked += int64(acked)
 	slot.losses += int64(lost)
 }
+
 func (b *brutalController) Update(int, time.Duration) {}
 func (b *brutalController) HandleLossDetected()       { b.refresh() }
 func (b *brutalController) HandleRTOExpired()         { b.refresh() }
@@ -238,6 +253,7 @@ func (b *brutalController) metrics() BrutalMetrics {
 	return BrutalMetrics{Peer: b.key, Members: members, Cwnd: b.s.SndCwnd, SentBytes: sent, Target: b.target, Rate: b.rate, AckPercent: b.ackPercent}
 }
 
+// BrutalMetrics reports the active sender state, if configured.
 func (e *Endpoint) BrutalMetrics() (BrutalMetrics, bool) {
 	e.LockUser()
 	defer e.UnlockUser()

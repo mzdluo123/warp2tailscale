@@ -1871,16 +1871,22 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 	if b, ok := s.cc.(*bbrController); ok {
 		b.onSend(seg)
 	}
-	if b, ok := s.cc.(*brutalController); ok {
-		b.settle(seg.payloadSize())
-		if seg.xmitCount > 0 && !seg.lost {
-			b.record(0, s.pCount(seg, s.MaxPayloadSize))
-		}
-	}
+	// RACK counts a marked loss when detecting it. Other recovery paths
+	// account a repair here once the payload has been handed to the link.
+	repair := seg.xmitCount > 0 && !seg.lost
 	seg.xmitCount++
 	seg.lost = false
-
 	err := s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber)
+	if b, ok := s.cc.(*brutalController); ok {
+		if err != nil {
+			b.settle(0)
+		} else {
+			b.settle(seg.payloadSize())
+			if repair && seg.payloadSize() > 0 {
+				b.record(0, s.pCount(seg, s.MaxPayloadSize))
+			}
+		}
+	}
 
 	// Every time a packet containing data is sent (including a
 	// retransmission), if SACK is enabled and we are retransmitting data

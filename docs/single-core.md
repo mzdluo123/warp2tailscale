@@ -208,7 +208,7 @@ go -C third_party/quic-go test . -run '^$' -bench '^BenchmarkParseEnqueueReceive
 
 另一次同机同时运行其他压测时，384 连接的 120 秒平均为 467.33 Mbit/s，CPU 98.5%，峰值 RSS 497.3 MiB，负载 RTT P95 209 ms。并行试跑 512 条连接、96 KiB 发送缓冲、服务端 `GOGC=180` 时为 477.39 Mbit/s，峰值 RSS 707.5 MiB。单独运行与并行运行的结果分别列出，不以最快窗口代表持续吞吐。
 
-服务端在 SACK 恢复中复用当前 ACK 的确认区间，缓存待重传 TCP 段的载荷长度；对可用拥塞窗口内的新数据使用 GSO。TUN 读取时将已排队的小包合批，并为放不下的 GSO 包保留下一次读取的位置。WireGuard 发送时只合并同一对端已经完成加密的包。两处合批都在现有数据处理完时立即发送。
+服务端在 SACK 恢复中复用当前 ACK 的确认区间，缓存待重传 TCP 段的载荷长度；对可用拥塞窗口内的新数据使用 GSO。TUN 读取时将已排队的小包合批，并为放不下的 GSO 包保留下一次读取的位置。根模块中 Tailscale 的加密和发送使用 `github.com/tailscale/wireguard-go/device`。仓库 `third_party/wireguard/device` 的同对端发送合批属于另一个模块，前述 tsnet 下载吞吐不应归因于该处改动。
 
 **配置选择。** 下载应用已有数百条并发 TCP 连接时，可在现有 YAML 的 `tailscale` 段设置 `tcp_send_buffer_bytes: 131072` 复测 384 连接配置。服务器接收缓冲使用 4 MiB，客户端沿用 Linux TCP 接收窗口自动调节。此覆盖项只作用于 Tailscale 栈，省略或设为 0 时继承 `tcp.send_buffer_bytes`。维持示例中的 BBR、初始拥塞窗口 32 包、pacing 突发上限 24 包、1 ms 突发窗口与 UDP GSO。
 
@@ -252,3 +252,26 @@ go build -tags exitbench -o "$bench/w2-peer" ./scripts/warpbench
 W2_WARP_BIN_DIR="$bench" W2_RECEIVE_BYTES=131072 scripts/bench-tailscale-download.sh \
   "$bench/control" /path/to/tailscale-bin 12 131072 384 49 120
 ```
+
+### 完整出口的 TCP 丢包恢复剖析
+
+在相同 WAN 模型中，以 96 条 TCP 连接、256 KiB 发送缓冲和 128 KiB 接收缓冲采样整个出口进程。一轮带 CPU 采样的 30 秒下载为 246.06 Mbit/s。43.21 秒 CPU 样本中，系统调用占 17.52%，gVisor TCP 发送端的 `SetPipe`（估计丢包恢复期间的在途数据）累计占 12.15%。
+
+将 `SetPipe` 使用的段长、标志和序列号放到重传链表指针旁边。遇到已被 SACK 完整确认的 GSO 段时，`NextSeg` 跳过整个段，保留部分确认时原有的逐 MSS 重传行为。96 个连接各保留 128 段的微基准在同一逻辑 CPU 上按旧、新、新、旧的顺序执行，旧版每次扫描为 2353、2395 ns，新版为 1728、1773 ns，均为零堆分配。可用以下命令复测当前版本：
+
+```sh
+go test gvisor.dev/gvisor/pkg/tcpip/transport/tcp -run '^TestNextSegSkipsAcknowledgedAggregate$' \
+  -bench '^BenchmarkSetPipeActiveFlows$' -benchmem -cpu 1
+```
+
+160 连接的调参试跑采用 Tailscale 发送缓冲 192 KiB、接收缓冲 128 KiB，BBR 每次最多 32 个 MSS、突发窗口 10 ms。启用本机 CPU 剖析引导编译的中间版本（仅含字段布局和扫描循环的改动）在 30 秒内平均 339.72 Mbit/s，CPU 95.3%，峰值 RSS 332.7 MiB，负载 ICMP P95 为 187 ms。时长、并发和编译选项均与先前的 278.76 Mbit/s 轮次不同，两个数字不能用于计算补丁本身的提速比例。
+
+同一模拟中，普通编译的完整改动版固定在逻辑 CPU 12，160 连接使用上述缓冲和 pacing 设置，WARP 设备队列为 256 包。测试控制服务公布固定的客户端和服务器 UDP 地址，测试 DERP 仅转发路径发现消息。直连数据报仍逐个经过限速和丢包队列。120 秒平均 **288.87 Mbit/s**，160/160 条连接有数据且无请求错误，12 个 10 秒窗口为 202.95–311.16 Mbit/s，出口 CPU 95.1%，峰值 RSS 329.2 MiB，负载 ICMP P95 为 186 ms。该轮使用共享 WSL 主机；长测期间的其他负载以及固定的端点发现条件均影响与旧结果的比较。
+
+以正常的动态端点发现和参考配置测试 160 连接时，中间版本的 120 秒平均为 161.07 Mbit/s，出现两个没有正文交付的 10 秒窗口。所有轮次按完整窗口统计，500 Mbit/s 单核目标仍待验证。
+
+在相同固定端点、逻辑 CPU、配置和网络种子下，用 `a4ebb24` 的 TCP 实现重建出口做对照。120 秒平均 184.73 Mbit/s，出口 CPU 54.9%，峰值 RSS 329.0 MiB，负载 ICMP P95 为 184 ms。最初四个窗口为 324.90–347.94 Mbit/s，随后有四个连续窗口没有正文交付。每个版本各测一轮，不能将均值差异归因于 SACK 扫描改动，也未确定停顿原因。
+
+另用实验版将两侧 TCP 连接交给 Linux 内核，用 splice 转发，客户端方向启用 TUN GSO。384 条连接全部收到数据，120 秒平均为 214.07 Mbit/s，负载 ICMP P95 为 185 ms。该实验仅支持测试用的 IPv4 源站，未合入服务端。
+
+最终代码用上述 CPU profile 做 PGO 编译，在同一固定端点配置下改用 256 条连接。120 秒平均 **298.88 Mbit/s**，256/256 条连接收到数据且无请求错误。每 10 秒的正文吞吐为 250.68–338.02 Mbit/s，出口 CPU 98.9%，峰值 RSS 357.3 MiB，负载 ICMP P95 为 186 ms。

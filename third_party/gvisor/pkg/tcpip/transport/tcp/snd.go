@@ -330,6 +330,8 @@ func (s *sender) initCongestionControl(congestionControlName tcpip.CongestionCon
 	s.Ssthresh = InitialSsthresh
 
 	switch congestionControlName {
+	case "brutal":
+		return newBrutal(s)
 	case ccBBR:
 		return newBBR(s)
 	case ccCubic:
@@ -635,6 +637,9 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// information as we lack more rigorous checks to validate if the SACK
 	// information is usable after an RTO.
 	s.ep.scoreboard.Reset()
+	if b, ok := s.cc.(*brutalController); ok {
+		b.sackCredit = 0
+	}
 	s.updateWriteNext(s.writeList.Front())
 
 	// RFC 1122 4.2.2.17: Start sending zero window probes when we still see a
@@ -683,6 +688,10 @@ func (s *sender) splitSeg(seg *segment, size int) {
 	}
 	// Split this segment up.
 	nSeg := seg.clone()
+	if _, ok := s.cc.(*brutalController); ok {
+		nSeg.lost = seg.lost
+		nSeg.acked = seg.acked
+	}
 	nSeg.TrimFront(seqnum.Size(size))
 	nSeg.sequenceNumber.UpdateForward(seqnum.Size(size))
 	s.writeList.InsertAfter(seg, nSeg)
@@ -822,7 +831,14 @@ func (s *sender) NextSeg(nextSegHint *segment, scan sackScan) (nextSeg, hint *se
 func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (sent bool) {
 	// We abuse the flags field to determine if we have already
 	// assigned a sequence number to this segment.
-	if !s.isAssignedSequenceNumber(seg) {
+	if b, ok := s.cc.(*brutalController); ok {
+		// Match a roughly one-millisecond TCP segmentation batch at this rate.
+		mss := s.MaxPayloadSize
+		quantum := max(2, b.rate/1024/int64(mss)) * int64(mss)
+		limit = int(min(int64(limit), quantum))
+	}
+	wasAssigned := s.isAssignedSequenceNumber(seg)
+	if !wasAssigned {
 		// Merge segments if allowed.
 		if seg.payloadSize() != 0 {
 			available := int(s.SndNxt.Size(end))
@@ -969,6 +985,14 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 			available = s.MaxPayloadSize
 		}
 
+		if b, ok := s.cc.(*brutalController); ok && !b.ready(s.ep.stack.Clock().NowMonotonic(), min(seg.payloadSize(), available)) {
+			// A pacing wake may come through recovery. Keep unsent segments
+			// distinguishable from already transmitted data on the write list.
+			if !wasAssigned {
+				seg.flags = 0
+			}
+			return false
+		}
 		if seg.payloadSize() > available {
 			// A negative value causes splitSeg to panic anyways, so just panic
 			// earlier to get more information about the cause.
@@ -1087,7 +1111,8 @@ func (s *sender) sendData() {
 	// "A TCP SHOULD set cwnd to no more than RW before beginning
 	// transmission if the TCP has not sent data in the interval exceeding
 	// the retrasmission timeout."
-	if !s.FastRecovery.Active && s.state != tcpip.RTORecovery && s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
+	_, brutal := s.cc.(*brutalController)
+	if !brutal && !s.FastRecovery.Active && s.state != tcpip.RTORecovery && s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
 		restartWindow := InitialCwnd
 		if bbr != nil {
 			restartWindow = bbr.settings.InitialCwnd
@@ -1536,6 +1561,7 @@ func (s *sender) inRecovery() bool {
 // +checklocks:s.ep.mu
 func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	bestRTT := unknownRTT
+	brutal, _ := s.cc.(*brutalController)
 
 	// Check if we can extract an RTT measurement from this ack.
 	if !rcvdSeg.parsedOptions.TS && s.RTTMeasureSeqNum.LessThan(rcvdSeg.ackNumber) {
@@ -1566,7 +1592,11 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// which have start/end before sndUna and are used to
 			// indicate spurious retransmissions.
 			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
+				before := s.ep.scoreboard.Sacked()
 				s.ep.scoreboard.Insert(sb)
+				if brutal != nil {
+					brutal.sackChange(before, s.ep.scoreboard.Sacked())
+				}
 				rcvdSeg.hasNewSACKInfo = true
 			}
 		}
@@ -1669,6 +1699,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		bbr, _ := s.cc.(*bbrController)
 		var sample *deliverySnapshot
 		var snapshot deliverySnapshot
+		ackedPackets := 0
 		ackLeft := acked
 		originalOutstanding := s.Outstanding
 		for ackLeft > 0 {
@@ -1690,7 +1721,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 				prevCount := s.pCount(seg, s.MaxPayloadSize)
 				seg.TrimFront(ackLeft)
 				seg.sequenceNumber.UpdateForward(ackLeft)
-				s.Outstanding -= prevCount - s.pCount(seg, s.MaxPayloadSize)
+				delta := prevCount - s.pCount(seg, s.MaxPayloadSize)
+				ackedPackets += delta
+				s.Outstanding -= delta
 				break
 			}
 
@@ -1704,6 +1737,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 				s.rc.detectReorder(seg)
 			}
 
+			if brutal != nil && seg.payloadSize() > 0 {
+				ackedPackets += s.pCount(seg, s.MaxPayloadSize)
+			}
 			s.writeList.Remove(seg)
 
 			// If SACK is enabled then only reduce outstanding if
@@ -1722,7 +1758,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			bbr.ack(int(acked), bestRTT, sample)
 		}
 		// Clear SACK information for all acked data.
+		before := s.ep.scoreboard.Sacked()
 		s.ep.scoreboard.Delete(s.SndUna)
+		if brutal != nil {
+			// Cumulative ACKs retire credit already recorded from SACK blocks.
+			credit := brutal.takeSACKCredit(before-s.ep.scoreboard.Sacked(), ackedPackets)
+			brutal.record(ackedPackets-credit, 0)
+		}
 
 		// Detect if the sender entered recovery spuriously.
 		if s.inRecovery() {
@@ -1792,6 +1834,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		}
 	}
 
+	if brutal != nil {
+		brutal.refresh()
+	}
+
 	// Now that we've popped all acknowledged data from the retransmit
 	// queue, retransmit if needed.
 	if s.FastRecovery.Active && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection == 0 {
@@ -1824,6 +1870,12 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
 	if b, ok := s.cc.(*bbrController); ok {
 		b.onSend(seg)
+	}
+	if b, ok := s.cc.(*brutalController); ok {
+		b.settle(seg.payloadSize())
+		if seg.xmitCount > 0 && !seg.lost {
+			b.record(0, s.pCount(seg, s.MaxPayloadSize))
+		}
 	}
 	seg.xmitCount++
 	seg.lost = false

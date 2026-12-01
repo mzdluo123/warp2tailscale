@@ -105,3 +105,24 @@ func TestHTTP3ReceiveRingConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestBrutalConfig(t *testing.T) {
+	cfg, err := load("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Congestion.Type = "brutal"
+	cfg.Congestion.Profile = ""
+	for _, tc := range []struct {
+		target, gain float64
+		valid        bool
+	}{
+		{0, 2, false}, {0.5, 0.5, true}, {500, 2, true}, {1000000, 8, true}, {1000001, 2, false}, {500, 1.55, false}, {500, 0, false},
+	} {
+		cfg.Congestion.Brutal.Target = tc.target
+		cfg.Congestion.Brutal.Gain = &tc.gain
+		if err := cfg.validate(); (err == nil) != tc.valid {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}

@@ -77,11 +77,13 @@ dig @100.100.100.100 example.com AAAA
 
 | 配置项 | 可选值 | 示例配置 |
 |---|---|---|
-| `congestion.type` | `bbr`、`cubic`、`reno` | `bbr` |
+| `congestion.type` | `bbr`、`cubic`、`reno`、`brutal` | `bbr` |
 | `congestion.initial_cwnd_packets` | 4–128 个 MSS，0 使用默认值 | 32 |
 | `congestion.pacing_burst_packets` | 每次发包最多 1–32 个 MSS，0 使用栈默认值 1 | 24 |
 | `congestion.pacing_burst_window` | 0–10 ms，以当前速率限制每一批可提前发送的数据量，0 仅使用包数限制 | 1ms |
 | `congestion.max_pacing_bytes_per_second` | 每条客户端方向 TCP 的 pacing 速率上限，0 由 BBR 估算 | 0 |
+| `congestion.brutal.target_mbps_per_peer` | 启用 Brutal 时必填；每台 Tailnet 对端设备的总目标有效吞吐，十进制 Mbit/s（0.5–1,000,000） | — |
+| `congestion.brutal.cwnd_gain` | 窗口增益，0.5–8.0，步长 0.1 | 2.0 |
 | `warp.http3_receive_ring` | 启用 32 槽 HTTP/3 数据报接收环形队列。两种队列的容量均为 32，重启生效。 | `false` |
 | `warp.packet_queue_packets` | WARP 出口队列容量，1–256 包，0 使用默认值 32 | 32 |
 | `policy.block_quic_443` | 公网出口识别并丢弃发往 UDP/443 的 QUIC；省略时默认开启。 | `true` |
@@ -90,6 +92,10 @@ dig @100.100.100.100 example.com AAAA
 | `tailscale.tcp_send_buffer_bytes` | 单独设置出口向客户端发送数据的每连接 TCP 缓冲。0 继承 `tcp.send_buffer_bytes`，可设为 4096–67108864 字节 | 0 |
 | `tcp.send_buffer_bytes` | 4096–67108864 字节，0 使用栈默认值 | 8388608（8 MiB） |
 | `tcp.receive_buffer_bytes` | 同上 | 4194304（4 MiB） |
+
+设置 `congestion.type: brutal` 并启用示例中的 `brutal` 配置块后重启。目标速率按 Tailscale 稳定节点 ID 分组，同一设备的 IPv4 和 IPv6 下载共用预算；身份暂时不可解析的连接进入本实例共享的匿名组。不同设备各有一份预算，同时活跃时总目标可以超过出口上行容量。请按可持续带宽设定目标。发送速率根据近期丢包补偿，接收窗口、路径容量以及出口 CPU 仍限制有效吞吐。例如 500 Mbit/s、180 ms RTT 的单连接需要约 11.25 MB 在途有效数据。将 `logging.quiet_flows` 设为 `false` 后，可查看对端 ID、组成员、组已发字节、确认比例、窗口、重传和发送速率。回退时设为 `type: bbr`、`bbrProfile: standard` 并重启。
+
+用户态控制器依据 TCP Brutal v2.0.1 的公开算法独立实现，与当前 WARP 和 direct 出口共用客户端侧 TCP 栈。上游 Linux 模块及其工具按 GPL-3.0 分发。[上游固定版本](https://github.com/HyNetworks/tcp-brutal/tree/d2397ff8bca04a29fd2de01cf7d2d4b825224de8)
 
 同一台出口节点、同一个双栈客户端和同一公网 CDN，使用无代理 HTTPS 分段下载，每组 5 次、每次 15 MiB。下载时每 200 ms 向出口节点的 Tailscale 地址发一个 ping。下表给出各轮吞吐、RTT 和出口服务每传输 1 MiB 消耗的 CPU 时间的中位数。
 

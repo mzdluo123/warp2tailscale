@@ -18,16 +18,22 @@ import (
 )
 
 func TestExitTCPDrainsAfterHalfClose(t *testing.T) {
+	for _, cc := range []string{"bbr", "brutal"} {
+		t.Run(cc, func(t *testing.T) { testExitDrain(t, cc) })
+	}
+}
+
+func testExitDrain(t *testing.T, cc string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	controlURL, control := startControl(t)
 	server := &Server{
-		Dir:               t.TempDir(),
-		ControlURL:        controlURL,
-		Hostname:          "exit",
-		Store:             new(mem.Store),
-		Ephemeral:         true,
-		ExitTCPCC:         "bbr",
+		Dir:        t.TempDir(),
+		ControlURL: controlURL,
+		Hostname:   "exit",
+		Store:      new(mem.Store),
+		Ephemeral:  true,
+		ExitTCPCC:  cc, ExitBrutalRate: 256 << 10, ExitBrutalGain: 20,
 		ExitBBRQuiet:      true,
 		ExitBBRRateLimit:  256 << 10,
 		ExitTCPSendBuffer: 1 << 20,

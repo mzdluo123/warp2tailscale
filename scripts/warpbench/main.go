@@ -28,7 +28,11 @@ func main() {
 	defer tun.Close()
 	go func() {
 		var block [32768]byte
-		log.Fatal(http.ListenAndServe("11.0.0.1:8080", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.Fatal(http.ListenAndServe(":8080", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/probe" {
+				fmt.Fprint(w, "warpbench-origin")
+				return
+			}
 			const size = 256 << 20
 			w.Header().Set("Content-Length", fmt.Sprint(size))
 			for n := 0; n < size; n += len(block) {

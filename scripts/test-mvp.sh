@@ -41,8 +41,8 @@ case ${1:-local} in
     go test -run '^Test(InjectedScatterPacket|CloseReleasesInjectedPacket|UDPReceiveIPv6Ownership)$' tailscale.com/net/tstun gvisor.dev/gvisor/pkg/tcpip/network/ipv6
     go test tailscale.com/net/batching tailscale.com/wgengine/netstack/gro gvisor.dev/gvisor/pkg/buffer gvisor.dev/gvisor/pkg/tcpip/stack
     go test -run "^TestReceiveBatchBindBuffers$" tailscale.com/wgengine/magicsock
-    go test -count=1 -run "TestExitTCP(Shutdown|DrainsAfterHalfClose)|TestFallback(TCPHandler|UDPPriority)|TestUDPConn|TestDialUDP" tailscale.com/tsnet
-    go test -count=1 -v -run 'TestBBR|TestDisconnect|TestEndpointBufferSelection' github.com/Diniboy1123/usque/bridge gvisor.dev/gvisor/pkg/tcpip/transport/tcp
+    go test -count=1 -run "TestExitBrutal|TestExitTCP(Shutdown|DrainsAfterHalfClose)|TestFallback(TCPHandler|UDPPriority)|TestUDPConn|TestDialUDP" tailscale.com/tsnet
+    go test -count=1 -v -run 'TestBrutal|TestBBR|TestDisconnect|TestEndpointBufferSelection' github.com/Diniboy1123/usque/bridge gvisor.dev/gvisor/pkg/tcpip/transport/tcp
     ;;
   smoke)
     : "${WARP_CONFIG:?set to registered usque config}"

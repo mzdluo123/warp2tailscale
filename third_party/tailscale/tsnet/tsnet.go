@@ -216,6 +216,8 @@ type Server struct {
 	ExitTCPSendBuffer, ExitTCPReceiveBuffer int
 	ExitBBRInitialCwnd, ExitBBRPacingBurst  int
 	ExitBBRBurstWindow                      time.Duration
+	ExitBrutalRate                          int64 // Per-peer payload bytes/s.
+	ExitBrutalGain                          int   // Congestion window multiplier in tenths.
 	ExitBBRRateLimit                        int64
 	ExitBBRQuiet                            bool
 	// Dir specifies the name of the directory to use for
@@ -914,6 +916,11 @@ func (s *Server) start() (reterr error) {
 		}
 		ns.ExitPacket = s.ExitPacket
 		sys.Tun.Get().NormalizeExitPacket = s.NormalizeExitPacket
+		if s.ExitTCPCC == "brutal" {
+			if err := ns.ConfigureBrutal(s.ExitBrutalRate, s.ExitBrutalGain); err != nil {
+				return err
+			}
+		}
 		if err := ns.ConfigureExit(s.ExitTCPCC, s.ExitTCPSendBuffer, s.ExitTCPReceiveBuffer, s.ExitBBRInitialCwnd, s.ExitBBRPacingBurst, s.ExitBBRBurstWindow, s.ExitBBRRateLimit, s.ExitBBRQuiet); err != nil {
 			return err
 		}

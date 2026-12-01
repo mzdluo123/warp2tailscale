@@ -20,7 +20,10 @@ warp:
   reconnect_delay: 1s
   fail_closed: true
 congestion:
-  type: bbr  # bbr / cubic / reno
+  type: bbr  # bbr / cubic / reno / brutal
+  # brutal:
+  #   target_mbps_per_peer: 500  # shared across all TCP downloads to one device
+  #   cwnd_gain: 2.0
   bbrProfile: standard
   initial_cwnd_packets: 32
   pacing_burst_packets: 24

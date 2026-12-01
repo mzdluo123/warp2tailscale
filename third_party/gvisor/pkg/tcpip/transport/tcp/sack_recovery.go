@@ -98,6 +98,9 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
 		// "The estimate of the amount of data outstanding in the network
 		// must be updated by incrementing pipe by the number of octets
 		// transmitted in (C.1)."
+		if b, ok := snd.cc.(*brutalController); ok && !b.ready(snd.ep.stack.Clock().NowMonotonic(), nextSeg.payloadSize()) {
+			return dataSent
+		}
 		snd.Outstanding++
 		dataSent = true
 		snd.sendSegment(nextSeg)

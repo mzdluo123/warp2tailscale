@@ -88,8 +88,11 @@ const (
 
 // +stateify savable
 type protocol struct {
-	bbrSettings BBRSettings
-	stack       *stack.Stack
+	brutalGroups map[string]*brutalGroup
+	brutalRate   int64
+	brutalGain   int
+	bbrSettings  BBRSettings
+	stack        *stack.Stack
 
 	mu                         protocolRWMutex `state:"nosave"`
 	sackEnabled                bool
@@ -584,7 +587,7 @@ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportP
 		},
 		sackEnabled:                true,
 		congestionControl:          cc,
-		availableCongestionControl: []string{ccReno, ccCubic, ccBBR},
+		availableCongestionControl: []string{ccReno, ccCubic, ccBBR, "brutal"},
 		moderateReceiveBuffer:      true,
 		lingerTimeout:              DefaultTCPLingerTimeout,
 		timeWaitTimeout:            DefaultTCPTimeWaitTimeout,

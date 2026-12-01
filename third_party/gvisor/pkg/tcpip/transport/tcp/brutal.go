@@ -56,8 +56,8 @@ type brutalController struct {
 }
 
 func newBrutal(s *sender) *brutalController {
-	b := &brutalController{s: s}
-	b.join("")
+	b := &brutalController{s: s, lastLog: s.ep.stack.Clock().NowMonotonic()}
+	b.join(s.ep.brutalPeer)
 	b.refresh()
 	return b
 }
@@ -104,6 +104,7 @@ func (b *brutalController) leave() {
 func (e *Endpoint) BindBrutalPeer(key string) {
 	e.LockUser()
 	defer e.UnlockUser()
+	e.brutalPeer = key
 	if e.snd != nil {
 		if b, ok := e.snd.cc.(*brutalController); ok && b.key != key {
 			b.leave()

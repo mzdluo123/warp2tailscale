@@ -182,7 +182,22 @@ func run(ctx context.Context, cfg config) error {
 	if g := cfg.Congestion.Brutal.Gain; g != nil {
 		gain = int(math.Round(*g * 10))
 	}
-	s := &tsnet.Server{ExitBrutalRate: int64(math.Round(cfg.Congestion.Brutal.Target * 125000)), ExitBrutalGain: gain, ExitBBRQuiet: cfg.Logging.QuietFlows, Hostname: cfg.Tailscale.Hostname, Port: cfg.Tailscale.Port, Dir: cfg.Tailscale.StateDir, AuthKey: os.Getenv("TS_AUTHKEY"), ExitTCPCC: cfg.Congestion.Type, ExitBBRInitialCwnd: cfg.Congestion.InitialCwnd, ExitBBRPacingBurst: cfg.Congestion.PacingBurst, ExitBBRBurstWindow: cfg.Congestion.BurstWindow, ExitBBRRateLimit: cfg.Congestion.RateLimit, ExitTCPSendBuffer: cmp.Or(cfg.Tailscale.TCPSendBuffer, cfg.TCP.Send), ExitTCPReceiveBuffer: cfg.TCP.Receive}
+	s := &tsnet.Server{
+		Hostname:             cfg.Tailscale.Hostname,
+		Port:                 cfg.Tailscale.Port,
+		Dir:                  cfg.Tailscale.StateDir,
+		AuthKey:              os.Getenv("TS_AUTHKEY"),
+		ExitTCPCC:            cfg.Congestion.Type,
+		ExitBrutalRate:       int64(math.Round(cfg.Congestion.Brutal.Target * 125000)),
+		ExitBrutalGain:       gain,
+		ExitBBRQuiet:         cfg.Logging.QuietFlows,
+		ExitBBRInitialCwnd:   cfg.Congestion.InitialCwnd,
+		ExitBBRPacingBurst:   cfg.Congestion.PacingBurst,
+		ExitBBRBurstWindow:   cfg.Congestion.BurstWindow,
+		ExitBBRRateLimit:     cfg.Congestion.RateLimit,
+		ExitTCPSendBuffer:    cmp.Or(cfg.Tailscale.TCPSendBuffer, cfg.TCP.Send),
+		ExitTCPReceiveBuffer: cfg.TCP.Receive,
+	}
 	up := make(chan struct{})
 	// Keep flow contexts alive until the Tailnet stack has issued its resets.
 	flowCtx, stopFlows := context.WithCancel(context.WithoutCancel(ctx))

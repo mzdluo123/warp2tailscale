@@ -18,27 +18,29 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
+func pacedTestStack(t *testing.T, last byte) (*stack.Stack, *channel.Endpoint, tcpip.Address) {
+	t.Helper()
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
+	ep := channel.New(1024, 1280, "")
+	ip := tcpip.AddrFrom4([4]byte{192, 0, 2, last})
+	if e := s.CreateNIC(1, ep); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: ip.WithPrefix()}, stack.AddressProperties{}); e != nil {
+		t.Fatal(e)
+	}
+	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
+	return s, ep, ip
+}
+
 // Withhold all data ACKs for the first eight segments. Any observed spacing
 // inside this initial window comes from the sender, independent of ACK timing.
 func TestBBRPacketPacing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	makeStack := func(last byte) (*stack.Stack, *channel.Endpoint, tcpip.Address) {
-		s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
-		ep := channel.New(1024, 1280, "")
-		ip := tcpip.AddrFrom4([4]byte{192, 0, 2, last})
-		if e := s.CreateNIC(1, ep); e != nil {
-			t.Fatal(e)
-		}
-		if e := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: ip.WithPrefix()}, stack.AddressProperties{}); e != nil {
-			t.Fatal(e)
-		}
-		s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
-		return s, ep, ip
-	}
-	server, a, ip := makeStack(1)
+	server, a, ip := pacedTestStack(t, 1)
 	defer server.Close()
-	client, b, _ := makeStack(2)
+	client, b, _ := pacedTestStack(t, 2)
 	defer client.Close()
 	cc := tcpip.CongestionControlOption("bbr")
 	if e := server.SetTransportProtocolOption(tcp.ProtocolNumber, &cc); e != nil {

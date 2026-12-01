@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sync/atomic"
 
 	connectip "github.com/Diniboy1123/connect-ip-go"
 	"github.com/quic-go/quic-go/http3"
@@ -42,6 +43,28 @@ func main() {
 			}
 		})))
 	}()
+	// One TUN reader survives exit restarts. A reader tied to the previous
+	// CONNECT stream could otherwise consume the new session's first reply.
+	var active atomic.Pointer[connectip.Conn]
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, err := tun.Read(buf)
+			if err != nil {
+				log.Fatal(err)
+			}
+			if conn := active.Load(); conn != nil {
+				icmp, err := conn.WritePacket(buf[:n])
+				if err != nil {
+					active.CompareAndSwap(conn, nil)
+					continue
+				}
+				if len(icmp) > 0 {
+					log.Fatalf("forward to exit generated %d ICMP bytes", len(icmp))
+				}
+			}
+		}
+	}()
 	server := http3.Server{Addr: "10.8.0.2:443", EnableDatagrams: true, TLSConfig: &tls.Config{ClientAuth: tls.RequireAnyClientCert}}
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || r.Proto != "cf-connect-ip" {
@@ -52,23 +75,13 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		go func() {
-			buf := make([]byte, 1500)
-			for {
-				n, err := tun.Read(buf)
-				if err != nil {
-					log.Fatal(err)
-				}
-				icmp, err := conn.WritePacket(buf[:n])
-				if err != nil || len(icmp) > 0 {
-					log.Fatalf("forward to exit: %v (ICMP bytes %d)", err, len(icmp))
-				}
-			}
-		}()
+		active.Store(conn)
+		defer active.CompareAndSwap(conn, nil)
+		defer conn.Close()
 		for {
 			data, err := conn.ReadPacketSlice(true)
 			if err != nil {
-				log.Fatal(err)
+				return
 			}
 			if _, err := tun.Write(data); err != nil {
 				log.Fatal(err)

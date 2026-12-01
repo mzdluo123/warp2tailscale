@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Run a local Linux stock-client download through a per-datagram WAN emulator.
 # W2_WARP_BIN_DIR selects the full-exit benchmark (w2-exit and w2-peer).
-# W2_RECEIVE_BYTES overrides the full exit's per-flow TCP receive buffer.
+# W2_EGRESS selects warp/direct. W2_BRUTAL_MBPS selects a per-peer target.
+# W2_ONE_WAY_MS and W2_LOSS_PERCENT apply to both WAN directions.
+# W2_MIN_MBPS gates mean application goodput after warmup.
+# W2_MAX_PROCS and W2_RECEIVE_BYTES configure the full exit process.
 set -euo pipefail
 if (( $# < 5 || $# > 7 )); then
   echo "Usage: $0 EXITBENCH_BINARY TAILSCALE_BINARY_DIR SERVER_CPU SEND_BYTES STREAMS [SEED [SECONDS]]" >&2
@@ -9,8 +12,10 @@ if (( $# < 5 || $# > 7 )); then
 fi
 if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
   exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 \
-    W2_EGRESS="${W2_EGRESS:-warp}" \
-    W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" W2_MAX_PROCS="${W2_MAX_PROCS:-1}" W2_MIN_MBPS="${W2_MIN_MBPS:-0}" W2_RECEIVE_BYTES="${W2_RECEIVE_BYTES:-4194304}" W2_WARP_BIN_DIR="${W2_WARP_BIN_DIR:-}" bash "$0" "$@"
+    W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
+    W2_ONE_WAY_MS="${W2_ONE_WAY_MS:-90}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" \
+    W2_MAX_PROCS="${W2_MAX_PROCS:-1}" W2_MIN_MBPS="${W2_MIN_MBPS:-0}" \
+    W2_RECEIVE_BYTES="${W2_RECEIVE_BYTES:-4194304}" W2_WARP_BIN_DIR="${W2_WARP_BIN_DIR:-}" bash "$0" "$@"
 fi
 if [[ $(ip -o link show | wc -l) -ne 1 ]] || ! ip link show lo >/dev/null; then
   echo "Expected a fresh network namespace with loopback only" >&2
@@ -72,7 +77,7 @@ ethtool -K wan tx-udp-segmentation off
 for dev in east west; do
   "${router[@]}" ethtool -K "$dev" gro off
   "${router[@]}" tc qdisc add dev "$dev" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-  "${router[@]}" tc qdisc add dev "$dev" parent 1:3 handle 30: netem delay 90ms loss random "${W2_LOSS_PERCENT:-5}%" rate 1gbit limit 24000 seed "$seed"
+  "${router[@]}" tc qdisc add dev "$dev" parent 1:3 handle 30: netem delay "${W2_ONE_WAY_MS:-90}ms" loss random "${W2_LOSS_PERCENT:-5}%" rate 1gbit limit 24000 seed "$seed"
   "${router[@]}" tc filter add dev "$dev" parent 1: protocol ip prio 1 u32 match ip protocol 17 0xff flowid 1:3
   seed=$((seed+1))
 done

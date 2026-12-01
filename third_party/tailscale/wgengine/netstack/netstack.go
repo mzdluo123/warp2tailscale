@@ -1258,6 +1258,9 @@ func (ns *Impl) ConfigureBrutal(rate int64, gain int) error {
 }
 
 func (ns *Impl) SetExitCC(cc string) error {
+	if cc == "brutal" && !ns.brutalPeers {
+		return errors.New("Brutal exit congestion control requires a configured peer rate")
+	}
 	if cc != "bbr" && cc != "cubic" && cc != "reno" && cc != "brutal" {
 		return fmt.Errorf("unsupported exit congestion control %q", cc)
 	}

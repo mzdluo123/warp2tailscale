@@ -497,6 +497,9 @@ type Endpoint struct {
 	// this endpoint.
 	cc tcpip.CongestionControlOption
 
+	// Stable overlay peer key retained across congestion controller changes.
+	brutalPeer string
+
 	// keepalive manages TCP keepalive state. When the connection is idle
 	// (no data sent or received) for keepaliveIdle, we start sending
 	// keepalives every keepalive.interval. If we send keepalive.count

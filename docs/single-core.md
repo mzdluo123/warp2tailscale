@@ -152,3 +152,40 @@ go -C third_party/quic-go test . -run '^$' -bench '^BenchmarkSendDatagramParts$'
 ```
 
 512 MiB 的 `TestExitSingleCoreTransfer` 在普通本地网络环境中前后均有快慢两档，无法稳定归因。在只启用 loopback 的独立网络命名空间里，前后各 3 轮，UDP 套接字接收错误增量均为 0；中位吞吐为 **403.28 → 463.37 MB/s**，CPU 为 **2.600 → 2.263 ms/MiB**，负载小请求 P95 为 **3.27 → 2.54 ms**。该测试覆盖两个本地 Tailscale 端点，不经过公网 WARP 或 s2；不能外推为公网吞吐提升。
+
+## 本地 180 ms RTT、5% 随机丢包、1 Gbit/s
+
+两个 tsnet 端点共用一个逻辑 CPU。隔离网络命名空间中仅启用 loopback，每次经过它增加 90 ms，两方向共用 1 Gbit/s 限速器，每次过队列独立随机丢弃 5%。关闭外层 UDP GSO，使 netem 按数据报抽样。发送端使用示例配置的 BBR、8 MiB 发送缓冲和 4 MiB 接收缓冲，接收端使用 tsnet 默认值。每轮预热 512 KiB，随后单流传输 8 MiB，另一条 TCP 连接回显单字节以测量应用 RTT。CPU 和峰值 RSS 包含两个端点及本地控制服务。公网 WARP 段和跨境链路上的突发丢包需另行测量。
+
+在 Linux 上从项目根目录执行。将 CPU 号换成当前进程允许的编号。种子 23、37、49 分别从新命名空间起测；实际丢包位置还取决于包到达顺序。
+
+```sh
+go test -tags exitbench -c -o /tmp/exitbench tailscale.com/tsnet
+sudo unshare -n sh -ec '
+  ip link set lo up
+  tc qdisc add dev lo root netem delay 90ms loss random 5% rate 1gbit limit 24000 seed 23
+  /usr/bin/time -f "peak_rss_KiB=%M" env GOMAXPROCS=1 TS_DEBUG_DISABLE_UDP_GSO=true \
+    TS_NO_LOGS_NO_SUPPORT=true taskset -c 4 /tmp/exitbench \
+    -test.run "^TestExitSingleCoreTransfer$" -test.v -exitbench-mib=8 -exitbench-send-mib=8
+  tc -s qdisc show dev lo
+'
+```
+
+在 4 MiB 基线试跑的 CPU 采样中，TCP 发送端在 SACK 恢复时估计在途数据的 `SetPipe` 占进程 CPU 样本的 24%。改动后按序扫描发送队列和已确认区间，复用栈上暂存。1000 段、50 个确认区间的微基准从 36.54 µs 降至 2.61 µs，两者均为零堆分配。WARP 所用的 QUIC DATAGRAM 接收队列改为按需增长的环形队列。独立的 1200 字节解析、入队和出队基准从 181.6 降至 167.1 ns/op，分配从 1336 B、3 次降至 1312 B、2 次。该队列在上述 tsnet 传输中不参与收发。
+
+```sh
+go test gvisor.dev/gvisor/pkg/tcpip/transport/tcp -run '^TestSACKScan$' -bench '^BenchmarkSACKScan$' -benchmem -cpu 1
+go -C third_party/quic-go test . -run '^$' -bench '^BenchmarkParseEnqueueReceiveDatagram$' -benchmem -cpu 1
+```
+
+下表为三个种子各跑一轮后的中位数，吞吐为应用有效载荷。原版与改动版使用相同测量代码。原版三个种子的单流吞吐依次为 2.08、5.68、2.72 Mbit/s；改动版为 4.24、3.76、2.96 Mbit/s。每个种子的单位流量 CPU 时间均有下降。吞吐和小请求尾延迟仍随随机丢包位置波动。
+
+| 单流配置 | 吞吐 Mbit/s | CPU 占单核 | CPU ms/MiB | 峰值 RSS MiB | 空闲 / 负载 TCP 回显 P95 ms |
+|---|---:|---:|---:|---:|---:|
+| 原版，发送缓冲 8 MiB | 2.72 | 5.1% | 171.8 | 69.0 | 521 / 413 |
+| 改动版，发送缓冲 8 MiB | 3.76 | 3.9% | 89.3 | 63.6 | 442 / 383 |
+| 改动版，发送缓冲 1 MiB | 2.72 | 2.9% | 89.2 | 54.8 | 451 / 401 |
+
+示例配置继续使用 8 MiB。另一次无丢包的 512 MiB 单流测试中，发送缓冲从 8 MiB 扩到 16 MiB 后，两档吞吐都约为 20 MB/s。带宽时延积约为 22.5 MB，但单独扩大本端发送缓冲没有带来相应提速。
+
+用 `-exitbench-flows=4` 将同样的 8 MiB 均分到四条连接。改动版采用 8 MiB 发送缓冲时，种子 23、37 分别完成 5.20、8.72 Mbit/s，负载回显 P95 分别为 381、241 ms；种子 49 出现 TCP reset。采用 1 MiB 发送缓冲的同组四流测试，改动版三轮均出现 reset，原版三轮中一轮出现 reset。连接重置原因尚未定位，成功轮次的吞吐不能代表四流稳定性能。

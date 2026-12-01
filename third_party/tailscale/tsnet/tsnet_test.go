@@ -315,6 +315,11 @@ var testCertRoot = newCertIssuer()
 
 func startServer(t *testing.T, ctx context.Context, controlURL, hostname string) (*Server, netip.Addr, key.NodePublic) {
 	t.Helper()
+	return startConfiguredServer(t, ctx, controlURL, hostname, nil)
+}
+
+func startConfiguredServer(t *testing.T, ctx context.Context, controlURL, hostname string, configure func(*Server)) (*Server, netip.Addr, key.NodePublic) {
+	t.Helper()
 
 	tmp := filepath.Join(t.TempDir(), hostname)
 	os.MkdirAll(tmp, 0755)
@@ -324,6 +329,9 @@ func startServer(t *testing.T, ctx context.Context, controlURL, hostname string)
 		Hostname:   hostname,
 		Store:      new(mem.Store),
 		Ephemeral:  true,
+	}
+	if configure != nil {
+		configure(s)
 	}
 	if *verboseNodes {
 		s.Logf = t.Logf

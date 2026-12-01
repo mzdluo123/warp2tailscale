@@ -262,7 +262,7 @@ func (s *SACKScoreboard) IsRangeLost(r header.SACKBlock) bool {
 		}
 		nDupSACKBytes += sacked.Start.Size(sacked.End)
 		nDupSACK++
-		if nDupSACK >= nDupAckThreshold || nDupSACKBytes >= seqnum.Size((nDupAckThreshold-1)*s.smss) {
+		if nDupSACK >= nDupAckThreshold || nDupSACKBytes >= (nDupAckThreshold-1)*seqnum.Size(s.smss) {
 			isLost = true
 			return false
 		}
@@ -302,4 +302,39 @@ func (s *SACKScoreboard) MaxSACKED() seqnum.Value {
 // SMSS returns the sender's MSS as held by the SACK scoreboard.
 func (s *SACKScoreboard) SMSS() uint16 {
 	return s.smss
+}
+
+// sackScan answers SetPipe's queries in ascending sequence order.
+type sackScan struct {
+	remaining []header.SACKBlock
+	bytes     seqnum.Size
+	threshold seqnum.Size
+}
+
+func (s *SACKScoreboard) scan(scratch []header.SACKBlock) sackScan {
+	scan := sackScan{remaining: scratch, threshold: (nDupAckThreshold - 1) * seqnum.Size(s.smss)}
+	s.ranges.Ascend(func(b header.SACKBlock) bool {
+		scan.remaining = append(scan.remaining, b)
+		scan.bytes += b.Start.Size(b.End)
+		return true
+	})
+	return scan
+}
+
+func (s *sackScan) classify(r header.SACKBlock) (sacked, lost bool) {
+	for len(s.remaining) > 0 && s.remaining[0].End.LessThanEq(r.Start) {
+		s.bytes -= s.remaining[0].Start.Size(s.remaining[0].End)
+		s.remaining = s.remaining[1:]
+	}
+	count, bytes := len(s.remaining), s.bytes
+	if count > 0 && s.remaining[0].Start.LessThanEq(r.Start) {
+		first := s.remaining[0]
+		if first.Contains(r) {
+			return true, false
+		}
+		// A block covering only the prefix does not count toward IsLost.
+		count--
+		bytes -= first.Start.Size(first.End)
+	}
+	return false, count >= nDupAckThreshold || bytes >= s.threshold
 }

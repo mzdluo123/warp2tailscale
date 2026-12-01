@@ -1202,6 +1202,10 @@ func (s *sender) SetPipe() {
 	if !s.ep.SACKPermitted || !s.FastRecovery.Active {
 		return
 	}
+	// Both the write list and scoreboard are ordered by sequence number.
+	// Snapshot the bounded scoreboard once and consume it in one pass.
+	var blocks [maxSACKBlocks]header.SACKBlock
+	scan := s.ep.scoreboard.scan(blocks[:0])
 	pipe := 0
 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
 	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
@@ -1222,7 +1226,8 @@ func (s *sender) SetPipe() {
 			if !s1.sequenceNumber.LessThan(s.SndNxt) {
 				break
 			}
-			if s.ep.scoreboard.IsSACKED(sb) {
+			sacked, lost := scan.classify(sb)
+			if sacked {
 				continue
 			}
 
@@ -1233,7 +1238,7 @@ func (s *sender) SetPipe() {
 			// NOTE: here we mark the whole segment as lost. We do not try
 			// and test every byte in our write buffer as we maintain our
 			// pipe in terms of outstanding packets and not bytes.
-			if !s.ep.scoreboard.IsRangeLost(sb) {
+			if !lost {
 				pipe++
 			}
 			// SetPipe():

@@ -12,6 +12,7 @@ import (
 
 	"github.com/Diniboy1123/usque/bridge"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipfragment"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
@@ -32,13 +33,15 @@ type egress struct {
 
 func configureEgress(ctx context.Context, cfg config, s *tsnet.Server, up <-chan struct{}) (egress, error) {
 	if cfg.egressMode() == egressDirect {
+		var forward func(*packet.Parsed) bool
 		if cfg.Policy.ICMP {
-			forward, err := exit.DirectEcho(ctx, s.WriteExitPacket, !cfg.Logging.QuietFlows)
+			var err error
+			forward, err = exit.DirectEcho(ctx, s.WriteExitPacket, !cfg.Logging.QuietFlows)
 			if err != nil {
 				return egress{}, err
 			}
-			s.ExitPacket = forward
 		}
+		s.ExitPacket = cfg.exitPacketHandler(forward)
 		fragments := ipfragment.New()
 		s.NormalizeExitPacket = normalizeExitFragments(fragments.Join, true, cfg.Policy.ICMP)
 		return egress{
@@ -73,7 +76,7 @@ func configureEgress(ctx context.Context, cfg config, s *tsnet.Server, up <-chan
 		}
 		return routes, nil
 	}
-	var deliver func([]byte) error
+	var deliver func(*stack.PacketBuffer) error
 	if cfg.Policy.UDP == "all" || cfg.Policy.ICMP {
 		deliver = s.WriteExitPacket
 	}
@@ -83,22 +86,10 @@ func configureEgress(ctx context.Context, cfg config, s *tsnet.Server, up <-chan
 	}
 	if deliver != nil {
 		s.NormalizeExitPacket = normalizeExitFragments(warp.JoinClientFragments, cfg.Policy.UDP == "all", cfg.Policy.ICMP)
-		s.ExitPacket = func(p *packet.Parsed) bool {
-			switch p.IPProto {
-			case ipproto.UDP:
-				if cfg.Policy.UDP != "all" {
-					return false
-				}
-			case ipproto.ICMPv4, ipproto.ICMPv6:
-				if !cfg.Policy.ICMP {
-					return false
-				}
-			default:
-				return false
-			}
+		s.ExitPacket = cfg.exitPacketHandler(func(p *packet.Parsed) bool {
 			warp.ForwardPacket(p.Src.Addr(), p.Dst.Addr(), p.Buffer(), p.SourceFragmented)
 			return true
-		}
+		})
 	}
 	return egress{
 		dialTCP: warp.DialTCP,

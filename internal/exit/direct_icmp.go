@@ -13,14 +13,16 @@ import (
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"tailscale.com/net/packet"
 )
 
 // DirectEcho forwards exit-node echo requests using unprivileged ping sockets.
-func DirectEcho(ctx context.Context, deliver func([]byte) error, trace bool) (func(*packet.Parsed) bool, error) {
+func DirectEcho(ctx context.Context, deliver func(*stack.PacketBuffer) error, trace bool) (func(*packet.Parsed) bool, error) {
 	for _, v6 := range []bool{false, true} {
 		conn, err := listenPing(v6)
 		if err != nil {
@@ -57,7 +59,7 @@ func DirectEcho(ctx context.Context, deliver func([]byte) error, trace bool) (fu
 			echo := reply[replyHeader.Len():]
 			err := pingDirect(ctx, dst, int(binary.BigEndian.Uint16(echo[2:4])), echo[4:])
 			if err == nil && ctx.Err() == nil {
-				err = deliver(reply)
+				err = deliver(stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)}))
 			}
 			if err != nil && trace && ctx.Err() == nil {
 				log.Printf("egress=direct ICMP dst=%s: %v", dst, err)

@@ -64,14 +64,16 @@ type config struct {
 		BurstWindow time.Duration `yaml:"pacing_burst_window"`
 	}
 	Policy struct {
-		UDP        string
-		ICMP       bool
-		IPv4, IPv6 bool
+		UDP          string
+		BlockQUIC443 bool `yaml:"block_quic_443"`
+		ICMP         bool
+		IPv4, IPv6   bool
 	}
 }
 
 func load(path string) (config, error) {
 	var cfg config
+	cfg.Policy.BlockQUIC443 = true
 	f, e := os.Open(path)
 	if e != nil {
 		return cfg, e

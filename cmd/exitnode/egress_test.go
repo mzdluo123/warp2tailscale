@@ -77,7 +77,7 @@ func TestEgressConfiguration(t *testing.T) {
 			if !backend.ready() || backend.dialTCP == nil || backend.dialUDP == nil {
 				t.Fatal("direct egress is missing its host dialers")
 			}
-			if server.ExitPacket != nil || server.NormalizeExitPacket == nil {
+			if server.ExitPacket == nil || server.NormalizeExitPacket == nil {
 				t.Fatal("unexpected direct packet hooks for ICMP disabled")
 			}
 		})

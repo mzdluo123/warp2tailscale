@@ -92,6 +92,8 @@ func TestBrutalPeerClock(t *testing.T) {
 	}
 	a.leave()
 	c.leave()
+	// Shutdown can win the race with peer lookup after the handshake.
+	c.s.ep.BindBrutalPeer("late-lookup")
 	if len(p.brutalGroups) != 0 {
 		t.Fatal("group leaked")
 	}

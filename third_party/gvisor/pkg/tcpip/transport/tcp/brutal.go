@@ -106,7 +106,7 @@ func (e *Endpoint) BindBrutalPeer(key string) {
 	defer e.UnlockUser()
 	e.brutalPeer = key
 	if e.snd != nil {
-		if b, ok := e.snd.cc.(*brutalController); ok && b.key != key {
+		if b, ok := e.snd.cc.(*brutalController); ok && b.group != nil && b.key != key {
 			b.leave()
 			b.join(key)
 		}

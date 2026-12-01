@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"runtime"
@@ -58,6 +59,10 @@ type config struct {
 		FailClosed       bool          `yaml:"fail_closed"`
 	}
 	Congestion struct {
+		Brutal struct {
+			Target float64  `yaml:"target_mbps_per_peer"`
+			Gain   *float64 `yaml:"cwnd_gain"`
+		}
 		Type        string
 		Profile     string        `yaml:"bbrProfile"`
 		InitialCwnd int           `yaml:"initial_cwnd_packets"`
@@ -135,7 +140,23 @@ func (cfg config) validate() error {
 			return fmt.Errorf("TCP buffer must be 0 or 4096..67108864 bytes (got %d)", size)
 		}
 	}
-	if cfg.Tailscale.Hostname == "" || cfg.Tailscale.StateDir == "" || (cfg.Policy.UDP != "dns-only" && cfg.Policy.UDP != "all") || !cfg.Policy.IPv4 || !cfg.Policy.IPv6 || cfg.Congestion.Profile != "standard" || cfg.Congestion.Type != "bbr" && cfg.Congestion.Type != "cubic" && cfg.Congestion.Type != "reno" {
+	switch cfg.Congestion.Type {
+	case "brutal":
+		b := cfg.Congestion.Brutal
+		if !(b.Target >= .5 && b.Target <= 1e6) {
+			return errors.New("brutal.target_mbps_per_peer must be 0.5..1000000")
+		}
+		if b.Gain != nil && (!(*b.Gain >= .5 && *b.Gain <= 8) || math.Round(*b.Gain*10) != *b.Gain*10) {
+			return errors.New("brutal.cwnd_gain must be 0.5..8.0 in tenths")
+		}
+	case "bbr", "cubic", "reno":
+		if cfg.Congestion.Profile != "standard" {
+			return errors.New("unsupported BBR profile")
+		}
+	default:
+		return fmt.Errorf("unsupported congestion.type %q", cfg.Congestion.Type)
+	}
+	if cfg.Tailscale.Hostname == "" || cfg.Tailscale.StateDir == "" || (cfg.Policy.UDP != "dns-only" && cfg.Policy.UDP != "all") || !cfg.Policy.IPv4 || !cfg.Policy.IPv6 {
 		return errors.New("unsupported configuration; see config.example.yaml")
 	}
 	return nil
@@ -157,7 +178,26 @@ func run(ctx context.Context, cfg config) error {
 			}
 		}
 	}
-	s := &tsnet.Server{ExitBBRQuiet: cfg.Logging.QuietFlows, Hostname: cfg.Tailscale.Hostname, Port: cfg.Tailscale.Port, Dir: cfg.Tailscale.StateDir, AuthKey: os.Getenv("TS_AUTHKEY"), ExitTCPCC: cfg.Congestion.Type, ExitBBRInitialCwnd: cfg.Congestion.InitialCwnd, ExitBBRPacingBurst: cfg.Congestion.PacingBurst, ExitBBRBurstWindow: cfg.Congestion.BurstWindow, ExitBBRRateLimit: cfg.Congestion.RateLimit, ExitTCPSendBuffer: cmp.Or(cfg.Tailscale.TCPSendBuffer, cfg.TCP.Send), ExitTCPReceiveBuffer: cfg.TCP.Receive}
+	gain := 20
+	if g := cfg.Congestion.Brutal.Gain; g != nil {
+		gain = int(math.Round(*g * 10))
+	}
+	s := &tsnet.Server{
+		Hostname:             cfg.Tailscale.Hostname,
+		Port:                 cfg.Tailscale.Port,
+		Dir:                  cfg.Tailscale.StateDir,
+		AuthKey:              os.Getenv("TS_AUTHKEY"),
+		ExitTCPCC:            cfg.Congestion.Type,
+		ExitBrutalRate:       int64(math.Round(cfg.Congestion.Brutal.Target * 125000)),
+		ExitBrutalGain:       gain,
+		ExitBBRQuiet:         cfg.Logging.QuietFlows,
+		ExitBBRInitialCwnd:   cfg.Congestion.InitialCwnd,
+		ExitBBRPacingBurst:   cfg.Congestion.PacingBurst,
+		ExitBBRBurstWindow:   cfg.Congestion.BurstWindow,
+		ExitBBRRateLimit:     cfg.Congestion.RateLimit,
+		ExitTCPSendBuffer:    cmp.Or(cfg.Tailscale.TCPSendBuffer, cfg.TCP.Send),
+		ExitTCPReceiveBuffer: cfg.TCP.Receive,
+	}
 	up := make(chan struct{})
 	// Keep flow contexts alive until the Tailnet stack has issued its resets.
 	flowCtx, stopFlows := context.WithCancel(context.WithoutCancel(ctx))
@@ -203,7 +243,7 @@ func run(ctx context.Context, cfg config) error {
 }
 func main() {
 	path := flag.String("config", "config.example.yaml", "YAML configuration")
-	cc := flag.String("cc", "", "client-facing TCP congestion control: bbr, cubic, reno")
+	cc := flag.String("cc", "", "client-facing TCP congestion control: bbr, cubic, reno, brutal")
 	send := flag.Int("tcp-send-buffer", 0, "per-connection send buffer bytes on the Tailscale and WARP stacks (0 = native defaults)")
 	receive := flag.Int("tcp-receive-buffer", 0, "per-connection receive buffer bytes on the Tailscale and WARP stacks (0 = native defaults)")
 	iw := flag.Int("bbr-initial-cwnd", 0, "BBR initial window in MSS (default 32)")

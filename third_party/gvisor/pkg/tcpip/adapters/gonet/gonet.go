@@ -726,3 +726,12 @@ func (c *TCPConn) TCPBufferSizes() (int64, int64) {
 	opts := c.ep.SocketOptions()
 	return opts.GetSendBufferSize(), opts.GetReceiveBufferSize()
 }
+
+// BrutalMetrics snapshots the peer group attached to this sending endpoint.
+func (c *TCPConn) BrutalMetrics() (tcp.BrutalMetrics, bool) {
+	ep, ok := c.ep.(*tcp.Endpoint)
+	if !ok {
+		return tcp.BrutalMetrics{}, false
+	}
+	return ep.BrutalMetrics()
+}

@@ -497,6 +497,9 @@ type Endpoint struct {
 	// this endpoint.
 	cc tcpip.CongestionControlOption
 
+	// Stable overlay peer key retained across congestion controller changes.
+	brutalPeer string
+
 	// keepalive manages TCP keepalive state. When the connection is idle
 	// (no data sent or received) for keepaliveIdle, we start sending
 	// keepalives every keepalive.interval. If we send keepalive.count
@@ -1193,6 +1196,9 @@ func (e *Endpoint) cleanupLocked() {
 	if e.snd != nil {
 		e.snd.resendTimer.cleanup()
 		e.snd.probeTimer.cleanup()
+		if b, ok := e.snd.cc.(*brutalController); ok {
+			b.leave()
+		}
 		e.snd.pacingTimer.cleanup()
 		e.snd.reorderTimer.cleanup()
 		e.snd.corkTimer.cleanup()
@@ -2005,6 +2011,9 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 				switch state {
 				case StateEstablished:
 					if e.EndpointState() == state {
+						if b, ok := e.snd.cc.(*brutalController); ok {
+							b.leave()
+						}
 						e.snd.cc = e.snd.initCongestionControl(e.cc)
 					}
 				}

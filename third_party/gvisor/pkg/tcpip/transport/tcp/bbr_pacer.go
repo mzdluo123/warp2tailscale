@@ -29,7 +29,18 @@ func (b *bbrController) sendBudget() int {
 }
 func (s *sender) pacingExpired() tcpip.Error {
 	if !s.pacingTimer.isUninitialized() && s.pacingTimer.checkExpiration() && s.ep.EndpointState().connected() {
-		s.sendData()
+		if _, ok := s.cc.(*brutalController); ok && s.FastRecovery.Active && s.ep.SACKPermitted {
+			if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
+				s.rc.DoRecovery(nil, false)
+				s.sendData()
+				return nil
+			}
+			rec := s.lr.(*sackRecovery)
+			sent := rec.handleSACKRecovery(s.MaxPayloadSize, s.SndUna.Add(s.SndWnd))
+			s.postXmit(sent, true)
+		} else {
+			s.sendData()
+		}
 	}
 	return nil
 }

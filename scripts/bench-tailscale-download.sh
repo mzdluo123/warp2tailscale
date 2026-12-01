@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # Run a local Linux stock-client download through a per-datagram WAN emulator.
 # W2_WARP_BIN_DIR selects the full-exit benchmark (w2-exit and w2-peer).
-# W2_RECEIVE_BYTES overrides the full exit's per-flow TCP receive buffer.
+# W2_EGRESS selects warp/direct. W2_BRUTAL_MBPS selects a per-peer target.
+# W2_ONE_WAY_MS and W2_LOSS_PERCENT apply to both WAN directions.
+# W2_MIN_MBPS gates mean application goodput after warmup.
+# W2_MAX_PROCS and W2_RECEIVE_BYTES configure the full exit process.
 set -euo pipefail
 if (( $# < 5 || $# > 7 )); then
   echo "Usage: $0 EXITBENCH_BINARY TAILSCALE_BINARY_DIR SERVER_CPU SEND_BYTES STREAMS [SEED [SECONDS]]" >&2
   exit 2
 fi
 if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
-  exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 W2_RECEIVE_BYTES="${W2_RECEIVE_BYTES:-4194304}" W2_WARP_BIN_DIR="${W2_WARP_BIN_DIR:-}" bash "$0" "$@"
+  exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 \
+    W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
+    W2_ONE_WAY_MS="${W2_ONE_WAY_MS:-90}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" \
+    W2_MAX_PROCS="${W2_MAX_PROCS:-1}" W2_MIN_MBPS="${W2_MIN_MBPS:-0}" \
+    W2_RECEIVE_BYTES="${W2_RECEIVE_BYTES:-4194304}" W2_WARP_BIN_DIR="${W2_WARP_BIN_DIR:-}" bash "$0" "$@"
 fi
 if [[ $(ip -o link show | wc -l) -ne 1 ]] || ! ip link show lo >/dev/null; then
   echo "Expected a fresh network namespace with loopback only" >&2
@@ -22,7 +29,7 @@ flows=$5
 seed=${6:-49}
 seconds=${7:-30}
 [[ -x $server_bin && -x $client_bin/tailscaled && -x $client_bin/tailscale ]]
-[[ $cpu =~ ^[0-9]+$ && $buffer =~ ^[0-9]+$ && $flows =~ ^[0-9]+$ && $seed =~ ^[0-9]+$ && $seconds =~ ^[0-9]+$ ]]
+[[ $cpu =~ ^[0-9]+(-[0-9]+)?$ && $buffer =~ ^[0-9]+$ && $flows =~ ^[0-9]+$ && $seed =~ ^[0-9]+$ && $seconds =~ ^[0-9]+$ ]]
 (( buffer >= 4096 && buffer <= 67108864 && flows >= 1 && flows <= 512 && seconds >= 10 && seconds <= 180 ))
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy TS_DEBUG_DISABLE_UDP_GSO
 export NO_PROXY='*' TS_NO_LOGS_NO_SUPPORT=true
@@ -70,13 +77,15 @@ ethtool -K wan tx-udp-segmentation off
 for dev in east west; do
   "${router[@]}" ethtool -K "$dev" gro off
   "${router[@]}" tc qdisc add dev "$dev" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-  "${router[@]}" tc qdisc add dev "$dev" parent 1:3 handle 30: netem delay 90ms loss random 5% rate 1gbit limit 24000 seed "$seed"
+  "${router[@]}" tc qdisc add dev "$dev" parent 1:3 handle 30: netem delay "${W2_ONE_WAY_MS:-90}ms" loss random "${W2_LOSS_PERCENT:-5}%" rate 1gbit limit 24000 seed "$seed"
   "${router[@]}" tc filter add dev "$dev" parent 1: protocol ip prio 1 u32 match ip protocol 17 0xff flowid 1:3
   seed=$((seed+1))
 done
 
 target=""
 if [[ -n ${W2_WARP_BIN_DIR:-} ]]; then
+  mode=${W2_EGRESS:-warp}
+  [[ $mode == warp || $mode == direct ]] || exit 2
   [[ -x $W2_WARP_BIN_DIR/w2-peer && -x $W2_WARP_BIN_DIR/w2-exit ]]
   receive=${W2_RECEIVE_BYTES:-4194304}
   [[ $receive =~ ^[0-9]+$ ]] && (( receive >= 4096 && receive <= 67108864 )) || exit 2
@@ -93,6 +102,16 @@ if [[ -n ${W2_WARP_BIN_DIR:-} ]]; then
   ip -n gateway addr add 11.0.0.1/32 dev origin0
   ip -n gateway link set origin0 mtu 1280 up
   ip -n gateway route add 172.16.0.2/32 dev origin0
+  # Public-shaped origin addresses exist only inside these namespaces.
+  ip -n gateway -6 addr add 2001:4860:ffff::1/128 dev origin0 nodad
+  ip -n gateway -6 route add fd00::2/128 dev origin0
+  if [[ $mode == direct ]]; then
+    sysctl -qw net.ipv4.ping_group_range="0 0"  # exit process runs as root in this namespace
+    ip route add 11.0.0.1/32 via 10.8.0.2
+    ip -6 addr add fd08::1/64 dev warp0 nodad
+    ip -n gateway -6 addr add fd08::2/64 dev outer0 nodad
+    ip -6 route add 2001:4860:ffff::1/128 via fd08::2
+  fi
   for role in client gateway; do
     openssl ecparam -name prime256v1 -genkey -noout -out "$work/$role.key"
   done
@@ -116,6 +135,14 @@ CONFIG
   sed -e "s|./state/warp/config.json|$work/warp.json|" -e "s|./state/tsnet|$work/server-state|" \
       -e 's/hostname: .*/hostname: warpbench/' -e "s/tcp_send_buffer_bytes: 0/tcp_send_buffer_bytes: $buffer/" \
       "$(dirname "$0")/../config.example.yaml" >"$work/exit.yaml"
+  if [[ -n ${W2_BRUTAL_MBPS:-} ]]; then
+    [[ $W2_BRUTAL_MBPS =~ ^[0-9]+([.][0-9]+)?$ ]] || exit 2
+    sed -i -e 's/^  type: bbr.*/  type: brutal/' -e 's/^  # brutal:/  brutal:/' \
+      -e "s/^  #   target_mbps_per_peer:.*/    target_mbps_per_peer: $W2_BRUTAL_MBPS/" "$work/exit.yaml"
+  fi
+  [[ ${W2_MAX_PROCS:-1} =~ ^[1-9][0-9]*$ ]] || exit 2
+  sed -i "s/^  max_procs: .*/  max_procs: ${W2_MAX_PROCS:-1}/" "$work/exit.yaml"
+  sed -i "s/^  mode: warp.*/  mode: $mode/" "$work/exit.yaml"
   TS_CONTROL_URL="$(cat "$work/control")" GOMAXPROCS=1 taskset -c "$cpu" "$W2_WARP_BIN_DIR/w2-exit" -config "$work/exit.yaml" -tcp-receive-buffer "$receive" >"$work/server.log" 2>&1 &
   server_pid=$!
   target=11.0.0.1
@@ -142,13 +169,21 @@ if [[ -z $target ]]; then
 else
   # Keep test coordination reachable after installing the default exit route.
   # Allow DERP discovery, bounding any relayed download to 0.064 Mbit/s.
+  # ARP validation must also resolve the directly connected WAN gateway via wan.
+  ip -n client rule add priority 4999 to 198.51.100.1/32 lookup main
   ip -n client rule add priority 5000 to 192.0.2.1/32 lookup main
   "${router[@]}" tc qdisc add dev east parent 1:2 handle 20: tbf rate 64kbit burst 4kb latency 200ms
   "${router[@]}" tc filter add dev east parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip sport "${info[2]}" 0xffff flowid 1:2
   "${ts[@]}" set --exit-node="${info[1]}"
   "${client[@]}" ip route get "$target" | grep 'dev tailscale0'
-  for ((i=0; i<100; i++)); do grep -q 'MASQUE connected ready=true' "$work/server.log" && break; sleep .1; done
-  grep 'MASQUE connected ready=true' "$work/server.log"
+  if [[ $mode == warp ]]; then
+    for ((i=0; i<100; i++)); do grep -q 'MASQUE connected ready=true' "$work/server.log" && break; sleep .1; done
+    grep 'MASQUE connected ready=true' "$work/server.log"
+  fi
+  for origin in 11.0.0.1 '[2001:4860:ffff::1]'; do
+    [[ $("${client[@]}" curl -gsSf --retry 2 --max-time 15 "http://$origin:8080/probe") == warpbench-origin ]]
+  done
+  grep 'advertised exit routes' "$work/server.log"
 fi
 result=0
 "${client[@]}" python3 - "${target:-${info[1]}}" "$server_pid" "$flows" "$seconds" "$target" <<'PY' || result=$?
@@ -220,6 +255,8 @@ ping_output, _ = ping.communicate(timeout=5)
 rtts = sorted(float(x) for x in re.findall(r"time=([0-9.]+) ms", ping_output))
 if rtts:
     print(f"loaded ICMP RTT P95 {rtts[math.ceil(.95*len(rtts))-1]:.1f} ms ({len(rtts)} replies)")
+if total*8/1e6/elapsed < float(os.environ.get("W2_MIN_MBPS", 0)):
+    raise SystemExit("Receiver throughput below requested threshold")
 if errors or min(deltas) == 0 or stalled_intervals:
     raise SystemExit(f"Download failed: {errors}, {deltas.count(0)} inactive streams, "
                      f"{stalled_intervals} intervals without payload")

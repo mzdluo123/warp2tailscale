@@ -209,6 +209,9 @@ type Impl struct {
 	// It can only be set before calling Start.
 	ProcessSubnets bool
 
+	// Resolve authenticated node identities once when accepting a paced connection.
+	brutalPeers bool
+
 	ipstack   *stack.Stack
 	linkEP    *linkEndpoint
 	tundev    *tstun.Wrapper
@@ -1244,8 +1247,21 @@ func (ns *Impl) ConfigureExit(cc string, send, receive, iw, burst int, window ti
 	ns.restrictedExit = true
 	return nil
 }
+
+// ConfigureBrutal enables per-peer sender groups before Start.
+func (ns *Impl) ConfigureBrutal(rate int64, gain int) error {
+	if err := tcp.ConfigureBrutal(ns.ipstack, rate, gain); err != nil {
+		return err
+	}
+	ns.brutalPeers = true
+	return nil
+}
+
 func (ns *Impl) SetExitCC(cc string) error {
-	if cc != "bbr" && cc != "cubic" && cc != "reno" {
+	if cc == "brutal" && !ns.brutalPeers {
+		return errors.New("Brutal exit congestion control requires a configured peer rate")
+	}
+	if cc != "bbr" && cc != "cubic" && cc != "reno" && cc != "brutal" {
 		return fmt.Errorf("unsupported exit congestion control %q", cc)
 	}
 	opt := tcpip.CongestionControlOption(cc)
@@ -1642,6 +1658,15 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 			ep.Abort()
 			ep.Close()
 			return nil
+		}
+		if ns.brutalPeers {
+			var peer string
+			if ns.lb != nil {
+				if node, _, ok := ns.lb.WhoIs("tcp", clientRemoteAddrPort); ok {
+					peer = string(node.StableID())
+				}
+			}
+			ep.(*tcp.Endpoint).BindBrutalPeer(peer)
 		}
 		for _, opt := range opts {
 			ep.SetSockOpt(opt)

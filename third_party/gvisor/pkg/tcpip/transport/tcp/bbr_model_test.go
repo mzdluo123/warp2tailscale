@@ -52,3 +52,23 @@ func TestBBRModel(t *testing.T) {
 		t.Fatal(b.mode)
 	}
 }
+
+func TestBBRRefreshMinRTT(t *testing.T) {
+	clock := faketime.NewManualClock()
+	st := stack.New(stack.Options{Clock: clock})
+	defer st.Close()
+	s := &sender{ep: &Endpoint{stack: st}}
+	s.MaxPayloadSize = 1200
+	b := newBBR(s)
+	const rtt = 180 * time.Millisecond
+	for range 100 {
+		snap := deliverySnapshot{bytes: b.delivered, lastACK: clock.NowMonotonic(), sent: clock.NowMonotonic()}
+		clock.Advance(rtt)
+		s.SndNxt += 1200
+		s.SndUna = s.SndNxt
+		b.ack(1200, rtt, &snap)
+		if b.mode == "PROBE_RTT" {
+			t.Fatal("entered PROBE_RTT while still observing the minimum RTT")
+		}
+	}
+}

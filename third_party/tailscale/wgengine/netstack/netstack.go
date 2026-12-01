@@ -1233,6 +1233,15 @@ func (ns *Impl) peerAPIPortAtomic(ip netip.Addr) *atomic.Uint32 {
 
 var viaRange = tsaddr.TailscaleViaRange()
 
+// EnableExitTCPRACK enables RACK for future connections on this exit's TCP stack.
+func (ns *Impl) EnableExitTCPRACK() error {
+	recovery := tcpip.TCPRecovery(tcpip.TCPRACKLossDetection)
+	if err := ns.ipstack.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); err != nil {
+		return fmt.Errorf("enable exit TCP RACK: %v", err)
+	}
+	return nil
+}
+
 // ConfigureExit selects the client-facing stack's TCP algorithm before Start.
 func (ns *Impl) ConfigureExit(cc string, send, receive, iw, burst int, window time.Duration, rateLimit int64, quiet bool) error {
 	if err := tcp.ConfigureBBR(ns.ipstack, tcp.BBRSettings{InitialCwnd: iw, PacingBurst: burst, BurstWindow: window, RateLimit: rateLimit, Quiet: quiet}); err != nil {

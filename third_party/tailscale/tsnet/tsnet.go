@@ -220,6 +220,8 @@ type Server struct {
 	ExitBrutalGain                          int   // Congestion window multiplier in tenths.
 	ExitBBRRateLimit                        int64
 	ExitBBRQuiet                            bool
+	// ExitTCPRACK enables time-based loss detection on the client-facing exit stack.
+	ExitTCPRACK bool
 	// Dir specifies the name of the directory to use for
 	// state. If empty, a directory is selected automatically
 	// under os.UserConfigDir (https://golang.org/pkg/os/#UserConfigDir).
@@ -918,6 +920,11 @@ func (s *Server) start() (reterr error) {
 		sys.Tun.Get().NormalizeExitPacket = s.NormalizeExitPacket
 		if s.ExitTCPCC == "brutal" {
 			if err := ns.ConfigureBrutal(s.ExitBrutalRate, s.ExitBrutalGain); err != nil {
+				return err
+			}
+		}
+		if s.ExitTCPRACK {
+			if err := ns.EnableExitTCPRACK(); err != nil {
 				return err
 			}
 		}

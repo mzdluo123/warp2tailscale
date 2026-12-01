@@ -51,6 +51,14 @@ type deliverySnapshot struct {
 	sendElapsed   time.Duration
 	valid         bool
 }
+
+// consider keeps the most recently transmitted unambiguous delivery sample.
+func (sample *deliverySnapshot) consider(seg *segment) {
+	if seg.xmitCount == 1 && seg.delivery.valid && (!sample.valid || sample.sent.Before(seg.delivery.sent)) {
+		*sample = seg.delivery
+	}
+}
+
 type bbrController struct {
 	settings                            BBRSettings
 	s                                   *sender
@@ -86,7 +94,7 @@ func newBBR(s *sender) *bbrController {
 func (b *bbrController) HandleLossDetected()       { b.s.Ssthresh = max(4, b.s.SndCwnd) }
 func (b *bbrController) HandleRTOExpired()         { b.HandleLossDetected() }
 func (b *bbrController) PostRecovery()             {}
-func (b *bbrController) Update(int, time.Duration) {} // ack() also samples cumulative ACKs during recovery.
+func (b *bbrController) Update(int, time.Duration) {} // ack() samples delivery during recovery.
 func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 	now := b.s.ep.stack.Clock().NowMonotonic()
 	previous := b.mode
@@ -118,7 +126,7 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 	}
 	b.lastACK = now
 	expired := now.Sub(b.minStamp) >= 10*time.Second
-	if rtt > 0 && (b.minRTT == 0 || rtt < b.minRTT || expired) {
+	if rtt > 0 && (b.minRTT == 0 || rtt <= b.minRTT || expired) {
 		b.minRTT = rtt
 		b.minStamp = now
 	}

@@ -30,6 +30,7 @@ congestion:
   pacing_burst_window: 1ms  # optional time cap in addition to the packet cap
   max_pacing_bytes_per_second: 0  # per TCP sender; 0 uses BBR estimation
 tcp:
+  # rack_loss_detection: true  # client-facing TCP; single-stream direct profile in docs/single-core.md
   shutdown_grace_period: 2s
   # Per TCP endpoint, in bytes, on the Tailscale stack and on the WARP stack when selected.
   # 0 keeps native defaults; explicit sizes range from 4096 to 67108864.

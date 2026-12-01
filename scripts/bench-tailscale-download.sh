@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run a local Linux stock-client download through a per-datagram WAN emulator.
 # W2_WARP_BIN_DIR selects the full-exit benchmark (w2-exit and w2-peer).
+# W2_BENCH_CONFIG selects a local template for congestion and TCP settings.
 # W2_EGRESS selects warp/direct. W2_BRUTAL_MBPS selects a per-peer target.
 # W2_ONE_WAY_MS and W2_LOSS_PERCENT apply to both WAN directions.
 # W2_MIN_MBPS gates mean application goodput after warmup.
@@ -12,6 +13,7 @@ if (( $# < 5 || $# > 7 )); then
 fi
 if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
   exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 \
+    W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
     W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
     W2_ONE_WAY_MS="${W2_ONE_WAY_MS:-90}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" \
     W2_MAX_PROCS="${W2_MAX_PROCS:-1}" W2_MIN_MBPS="${W2_MIN_MBPS:-0}" \
@@ -132,9 +134,10 @@ CONFIG
   control_pid=$!
   for ((i=0; i<100; i++)); do [[ -f $work/control ]] && break; sleep .1; done
   [[ -s $work/control ]]
-  sed -e "s|./state/warp/config.json|$work/warp.json|" -e "s|./state/tsnet|$work/server-state|" \
-      -e 's/hostname: .*/hostname: warpbench/' -e "s/tcp_send_buffer_bytes: 0/tcp_send_buffer_bytes: $buffer/" \
-      "$(dirname "$0")/../config.example.yaml" >"$work/exit.yaml"
+  template=${W2_BENCH_CONFIG:-$(dirname "$0")/../config.example.yaml}
+  sed -e "s|^  config_path: .*|  config_path: $work/warp.json|" -e "s|^  state_dir: .*|  state_dir: $work/server-state|" \
+      -e 's/hostname: .*/hostname: warpbench/' -e "s/^  tcp_send_buffer_bytes: .*/  tcp_send_buffer_bytes: $buffer/" \
+      "$template" >"$work/exit.yaml"
   if [[ -n ${W2_BRUTAL_MBPS:-} ]]; then
     [[ $W2_BRUTAL_MBPS =~ ^[0-9]+([.][0-9]+)?$ ]] || exit 2
     sed -i -e 's/^  type: bbr.*/  type: brutal/' -e 's/^  # brutal:/  brutal:/' \
@@ -142,7 +145,7 @@ CONFIG
   fi
   [[ ${W2_MAX_PROCS:-1} =~ ^[1-9][0-9]*$ ]] || exit 2
   sed -i "s/^  max_procs: .*/  max_procs: ${W2_MAX_PROCS:-1}/" "$work/exit.yaml"
-  sed -i "s/^  mode: warp.*/  mode: $mode/" "$work/exit.yaml"
+  sed -i "s/^  mode: .*/  mode: $mode/" "$work/exit.yaml"
   TS_CONTROL_URL="$(cat "$work/control")" GOMAXPROCS=1 taskset -c "$cpu" "$W2_WARP_BIN_DIR/w2-exit" -config "$work/exit.yaml" -tcp-receive-buffer "$receive" >"$work/server.log" 2>&1 &
   server_pid=$!
   target=11.0.0.1

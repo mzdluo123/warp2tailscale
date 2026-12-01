@@ -39,9 +39,10 @@ type config struct {
 		UDPGSO   *bool `yaml:"udp_gso"`
 	}
 	TCP struct {
-		Send          int           `yaml:"send_buffer_bytes"`
-		Receive       int           `yaml:"receive_buffer_bytes"`
-		ShutdownGrace time.Duration `yaml:"shutdown_grace_period"`
+		RACKLossDetection bool          `yaml:"rack_loss_detection"`
+		Send              int           `yaml:"send_buffer_bytes"`
+		Receive           int           `yaml:"receive_buffer_bytes"`
+		ShutdownGrace     time.Duration `yaml:"shutdown_grace_period"`
 	}
 	Tailscale struct {
 		Hostname      string
@@ -188,6 +189,7 @@ func run(ctx context.Context, cfg config) error {
 		Dir:                  cfg.Tailscale.StateDir,
 		AuthKey:              os.Getenv("TS_AUTHKEY"),
 		ExitTCPCC:            cfg.Congestion.Type,
+		ExitTCPRACK:          cfg.TCP.RACKLossDetection,
 		ExitBrutalRate:       int64(math.Round(cfg.Congestion.Brutal.Target * 125000)),
 		ExitBrutalGain:       gain,
 		ExitBBRQuiet:         cfg.Logging.QuietFlows,

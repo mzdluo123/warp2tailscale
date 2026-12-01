@@ -17,7 +17,6 @@ package tcp
 import (
 	"fmt"
 	"math"
-	"sort"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -1386,13 +1385,11 @@ func (s *sender) isDupAck(seg *segment) bool {
 // steps 2 and 3.
 //
 // +checklocks:s.ep.mu
-func (s *sender) walkSACK(rcvdSeg *segment) bool {
+func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot) bool {
 	s.rc.setDSACKSeen(false)
 
 	// Look for DSACK block.
 	hasDSACK := false
-	idx := 0
-	n := len(rcvdSeg.parsedOptions.SACKBlocks)
 	if checkDSACK(rcvdSeg) {
 		dsackBlock := rcvdSeg.parsedOptions.SACKBlocks[0]
 		numDSACK := uint64(dsackBlock.End-dsackBlock.Start) / uint64(s.MaxPayloadSize)
@@ -1402,36 +1399,39 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
 		}
 		s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(numDSACK)
 		s.rc.setDSACKSeen(true)
-		idx = 1
-		n--
 		hasDSACK = true
 	}
 
-	if n == 0 {
+	if !rcvdSeg.hasNewSACKInfo {
 		return hasDSACK
 	}
-
-	// Sort the SACK blocks. The first block is the most recent unacked
-	// block. The following blocks can be in arbitrary order.
-	sackBlocks := make([]header.SACKBlock, n)
-	copy(sackBlocks, rcvdSeg.parsedOptions.SACKBlocks[idx:])
-	sort.Slice(sackBlocks, func(i, j int) bool {
-		return sackBlocks[j].Start.LessThan(sackBlocks[i].Start)
-	})
-
-	seg := s.writeList.Front()
-	for _, sb := range sackBlocks {
-		for seg != nil && seg.sequenceNumber.LessThan(sb.End) && seg.xmitCount != 0 {
-			if sb.Start.LessThanEq(seg.sequenceNumber) && !seg.acked {
-				s.rc.update(seg, rcvdSeg)
-				s.rc.detectReorder(seg)
-				seg.acked = true
-				s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
+	// The scoreboard contains the validated union of the peer's SACK ranges.
+	// Scan both lists in sequence order. A SACK covering just the first
+	// packets in a GSO segment must not acknowledge the entire segment.
+	var blocks [maxSACKBlocks]header.SACKBlock
+	scan := s.ep.scoreboard.scan(blocks[:0])
+	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0 && len(scan.remaining) != 0; seg = seg.Next() {
+		if seg.acked {
+			continue
+		}
+		if covered, _ := scan.classify(seg.sackBlock()); covered {
+			s.rc.update(seg, rcvdSeg)
+			s.rc.detectReorder(seg)
+			seg.acked = true
+			if best != nil {
+				best.consider(seg)
 			}
-			seg = seg.Next()
+			s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
 		}
 	}
 	return hasDSACK
+}
+
+// deliveredSequence includes out-of-order bytes reported by SACK. As the
+// cumulative ACK advances, Delete removes the corresponding SACKed bytes,
+// so a repaired hole does not count the same delivery twice.
+func (s *sender) deliveredSequence() seqnum.Value {
+	return s.SndUna.Add(s.ep.scoreboard.sacked)
 }
 
 // checkDSACK checks if a DSACK is reported.
@@ -1584,6 +1584,14 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		s.ep.updateRecentTimestamp(rcvdSeg.parsedOptions.TSVal, s.MaxSentAck, rcvdSeg.sequenceNumber)
 	}
 
+	bbr, _ := s.cc.(*bbrController)
+	var snapshot deliverySnapshot
+	var rackSample *deliverySnapshot
+	var deliveredBefore seqnum.Value
+	if bbr != nil && s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
+		rackSample = &snapshot
+		deliveredBefore = s.deliveredSequence()
+	}
 	// Insert SACKBlock information into our scoreboard.
 	hasDSACK := false
 	if s.ep.SACKPermitted {
@@ -1624,7 +1632,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		//		RACK.fack, then the corresponding packet has been
 		//		reordered and RACK.reord is set to TRUE.
 		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
-			hasDSACK = s.walkSACK(rcvdSeg)
+			hasDSACK = s.walkSACK(rcvdSeg, rackSample)
 		}
 		s.SetPipe()
 	}
@@ -1705,9 +1713,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// Remove all acknowledged data from the write list.
 		acked := s.SndUna.Size(ack)
 		s.SndUna = ack
-		bbr, _ := s.cc.(*bbrController)
 		var sample *deliverySnapshot
-		var snapshot deliverySnapshot
 		ackedPackets := 0
 		ackLeft := acked
 		originalOutstanding := s.Outstanding
@@ -1722,7 +1728,11 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			}
 
 			datalen := seg.logicalLen()
-			if bbr != nil && seg.xmitCount == 1 && seg.delivery.valid {
+			if rackSample != nil {
+				if !seg.acked {
+					rackSample.consider(seg)
+				}
+			} else if bbr != nil && seg.xmitCount == 1 && seg.delivery.valid {
 				snapshot = seg.delivery
 				sample = &snapshot
 			}
@@ -1763,7 +1773,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			ackLeft -= datalen
 		}
 
-		if bbr != nil {
+		if bbr != nil && rackSample == nil {
 			bbr.ack(int(acked), bestRTT, sample)
 		}
 		// Clear SACK information for all acked data.
@@ -1819,6 +1829,16 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		}
 	}
 
+	if rackSample != nil {
+		if after := s.deliveredSequence(); deliveredBefore.LessThan(after) {
+			if !rackSample.valid {
+				rackSample = nil
+			} else if bestRTT <= 0 {
+				bestRTT = rcvdSeg.rcvdTime.Sub(rackSample.sent)
+			}
+			bbr.ack(int(deliveredBefore.Size(after)), bestRTT, rackSample)
+		}
+	}
 	if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
 		// Update RACK reorder window.
 		// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2

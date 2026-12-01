@@ -1,0 +1,81 @@
+# Tailscale 对端的 TCP Brutal 验收
+
+在出口的 gVisor 发送端配置 `congestion.type: brutal` 和 `congestion.brutal.target_mbps_per_peer`。速率按稳定节点 ID 共享。同一台设备打开多个网站或同时使用 IPv4 和 IPv6 时，共用一个组时钟；单条活跃流可以使用整个组的预算。目标应小于链路能持续交付的有效带宽，并给 TCP/IP、WireGuard 和重传留出空间。配置变更通过重启出口生效。
+
+## 本地跨太平洋链路模拟
+
+测试使用原版 Linux Tailscale 1.96.4、实际的 `cmd/exitnode`、本地协调服务、隔离的 Linux HTTP 源站和模拟 WARP CONNECT-IP 网关。客户端、转发路由器与源站位于独立网络命名空间。对两个方向的外层 UDP 报文分别注入相同的单向延迟、1 Gbit/s 限速和指定比例的独立随机丢包。软硬件分段在路由器抽样之前完成。公网线路的抖动、突发丢包和分时拥塞需要单独测量。
+
+150 和 180 ms RTT 用于代表中国大陆至美国西海岸的长距离连接。运营商公布的洛杉矶到上海、北京、广州 Ping 延迟分别为 132、151、158 ms。1% 和 5% 是本实验选择的有损与压力参数。所有表格中的吞吐均来自本地模拟。[Dataplugs 洛杉矶 Looking Glass](https://www.dataplugs.com/en/company/looking-glass/?location=la)
+
+测试确认直连 UDP、出口路由和 IPv4/IPv6 源站响应。WARP 模式还验证 MASQUE 已建立；DERP 下载方向限制在 64 kbit/s。各流预热完成后，每 10 秒统计客户端读到的 HTTP 正文字节。CPU 是出口进程的多线程合计，100% 对应一个逻辑 CPU。测试机为 i9-14900HX、WSL2 Linux、Go 1.27.4。GOMAXPROCS 和每连接缓冲是实验配置的一部分。
+
+在 150 ms / 0.5% 验收中，使用示例配置，将以下字段合并进对应段落，另有 96 条并发下载连接。这里的 500 Mbps 是整台对端设备的目标。
+
+```yaml
+runtime:
+  max_procs: 6
+tailscale:
+  tcp_send_buffer_bytes: 1048576
+congestion:
+  type: brutal
+  brutal:
+    target_mbps_per_peer: 500
+    cwnd_gain: 2.0
+tcp:
+  receive_buffer_bytes: 262144
+```
+
+| 出口 | RTT ms | 每方向丢包 % | 目标 Mbps | 并发流 | Go 并行度 | 种子 | 秒 | 平均 Mbps | 10 秒窗口 Mbps | 出口 CPU | RTT P95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| WARP | 150 | 0.5 | 500 | 96 | 6 | 59 | 60 | 501.93 | 500.85–502.47 | 149.6% | 151.0 |
+| WARP | 150 | 0.5 | 500 | 96 | 1 | 59 | 60 | 144.24 | 61.24–238.36 | 48.0% | 171.0 |
+| WARP | 180 | 1 | 520 | 96 | 6 | 49 | 120 | 521.16 | 519.83–522.68 | 161.9% | 182.0 |
+| direct | 180 | 1 | 520 | 96 | 6 | 53 | 60 | 521.68 | 521.45–521.92 | 83.8% | 183.0 |
+| WARP | 180 | 5 | 560 | 384 | 8 | 53 | 120 | 521.52 | 517.91–523.86 | 207.8% | 183.0 |
+
+发送缓冲为每条客户端方向 TCP 配置的上限。CPU ms/MiB 按出口 CPU 时间除以客户端同期收到的正文计算。
+
+| 场景 | 发送 / 接收缓冲 | 峰值 RSS MiB | CPU ms/MiB |
+|---|---|---:|---:|
+| WARP / 150 ms / 0.5% / 并行度 6 | 1 MiB / 256 KiB | 411.2 | 25.0 |
+| WARP / 150 ms / 0.5% / 并行度 1 | 1 MiB / 256 KiB | 967.2 | 27.9 |
+| WARP / 180 ms / 1% / 并行度 6 | 1 MiB / 256 KiB | 473.3 | 26.1 |
+| direct / 180 ms / 1% / 并行度 6 | 1 MiB / 256 KiB | 251.1 | 13.5 |
+| WARP / 180 ms / 5% / 并行度 8 | 256 KiB / 128 KiB | 577.3 | 33.4 |
+
+在 180 ms RTT、无注入丢包、100 Mbps 组目标、种子 57 的 30 秒测试中，1、4、32、384 条流分别收到 **99.57、100.85、100.22、99.85 Mbps**，每条流都有进展。单流和四流测试分别使用 16 MiB 和 8 MiB 发送缓冲，32 流和 384 流分别使用 1 MiB 和 128 KiB。
+
+另一次固定 CPU 12 且设为单核运行的对照未通过 500 Mbps 门槛，96 条连接中有 93 条在测量窗口内收到正文。上述多核成绩不能作为单核部署的性能保证。
+
+在同种子、相同 96 流和 180 ms / 1% 链路上，未设置速率上限的 BBR 在 30 秒窗口交付 767.02 Mbps，出口 CPU 为 469.4%，负载 RTT P95 为 330 ms。Brutal 使用显式目标速率。选择配置时可以一起比较接收端吞吐、负载 RTT 与 CPU。
+
+## 分组、恢复和回退
+
+- 独立 Linux 7.0.0-14 虚拟机加载固定提交的上游模块。对 loopback TCP socket 设置 100 Mbps 和同一组 ID，预热 2 秒后测量 10 秒，单流得到 100.06 Mbps，四流合计得到 99.95 Mbps。gVisor 的确定性测试另外覆盖上游 50 包样本门槛、80% 确认率下限、1 ms RTT 下限、窗口增益、样本过期、组预约退款与最后一个成员退出。[上游 TCP Brutal v2.0.1](https://github.com/HyNetworks/tcp-brutal/tree/d2397ff8bca04a29fd2de01cf7d2d4b825224de8)
+- 三台 tsnet 设备的测试中，A 的 IPv4 短流结束后，IPv6 长流继续使用共享预算；B 同时使用独立预算。测试检查设备组、成员数、完整字节数和完成时间。另有包级测试丢弃首个发送窗口，等待 RTO 重传及接收方通告零窗口，然后恢复读取并逐字节核对载荷。带发送积压的 TCP 半关闭分别覆盖 Brutal 和 BBR。
+- 对一条保持打开的 HTTP/TCP 连接，先从直连发送请求，再临时阻断对端 UDP，经过 DERP 完成第二次请求，恢复 UDP 后在同一源端口完成第三次请求。发送组保持同一节点 ID。
+- 回退演练保留节点状态目录和客户端的出口选择，将 YAML 改为 `type: bbr` 和 `bbrProfile: standard` 后重启。客户端成功收到源站正文，新连接的 gVisor 诊断报告 `cc=bbr`。
+
+## 复测
+
+从仓库根目录构建，提供含原版 `tailscale` 和 `tailscaled` 的目录。脚本在新命名空间内设置路由、TUN 和 netem，需要 Linux、sudo、iproute2、ethtool、OpenSSL、curl、ping 和 Python 3。下面的 CPU 范围适用于测试机，可换为本机可用 CPU。
+
+```sh
+bash scripts/test-mvp.sh local
+go test -race -count=1 -run 'Test(Brutal|ExitBrutal|ExitTCPDrains)' \
+  ./cmd/exitnode gvisor.dev/gvisor/pkg/tcpip/transport/tcp tailscale.com/tsnet
+
+bench=$(mktemp -d)
+go test -tags exitbench -c -o "$bench/control" tailscale.com/tsnet
+CGO_ENABLED=0 go build -o "$bench/w2-exit" ./cmd/exitnode
+go build -tags exitbench -o "$bench/w2-peer" ./scripts/warpbench
+
+W2_WARP_BIN_DIR="$bench" W2_EGRESS=warp W2_MAX_PROCS=8 \
+W2_ONE_WAY_MS=90 W2_LOSS_PERCENT=5 W2_BRUTAL_MBPS=560 \
+W2_MIN_MBPS=500 W2_RECEIVE_BYTES=131072 \
+scripts/bench-tailscale-download.sh "$bench/control" /path/to/tailscale-bin \
+  2-15 262144 384 53 120
+```
+
+最后五个位置参数依次是出口 CPU 范围、每流 Tailscale 发送缓冲字节数、并发连接数、下载方向随机种子和测量秒数。反向种子加一。脚本在出现 HTTP 错误、流无进展、整段停顿或平均有效吞吐低于 `W2_MIN_MBPS` 时返回失败。用 `W2_EGRESS=direct` 可测宿主机 TCP 出站，省略 `W2_BRUTAL_MBPS` 可测原有 BBR。

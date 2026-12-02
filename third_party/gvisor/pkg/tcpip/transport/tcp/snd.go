@@ -1939,17 +1939,11 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 		}
 	}
 
-	// Every time a packet containing data is sent (including a
-	// retransmission), if SACK is enabled and we are retransmitting data
-	// then use the conservative timer described in RFC6675 Section 6.0,
-	// otherwise follow the standard time described in RFC6298 Section 5.1.
-	if err != nil && seg.payloadSize() != 0 {
-		if s.FastRecovery.Active && seg.xmitCount > 1 && s.ep.SACKPermitted {
+	// RFC 6675 section 6 permits a full RTO for a successful SACK repair.
+	// Ordinary sends start the timer only if it is not already running.
+	if err == nil && seg.payloadSize() != 0 {
+		if !s.resendTimer.enabled() || (s.FastRecovery.Active && seg.xmitCount > 1 && s.ep.SACKPermitted) {
 			s.resendTimer.enable(s.RTO)
-		} else {
-			if !s.resendTimer.enabled() {
-				s.resendTimer.enable(s.RTO)
-			}
 		}
 	}
 

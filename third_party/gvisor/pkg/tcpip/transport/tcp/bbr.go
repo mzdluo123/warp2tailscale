@@ -60,6 +60,7 @@ func (sample *deliverySnapshot) consider(seg *segment) {
 }
 
 type bbrController struct {
+	deliverySACK                        *SACKScoreboard
 	settings                            BBRSettings
 	s                                   *sender
 	mode                                string
@@ -91,8 +92,26 @@ func newBBR(s *sender) *bbrController {
 	s.SndCwnd = cfg.InitialCwnd
 	return &bbrController{settings: cfg, s: s, mode: "STARTUP", minStamp: now, nextRound: s.SndNxt, lastACK: now, firstSent: now, rate: cfg.limitRate(2.885 * float64(cfg.InitialCwnd*s.MaxPayloadSize) / .1)}
 }
-func (b *bbrController) HandleLossDetected()       { b.s.Ssthresh = max(4, b.s.SndCwnd) }
-func (b *bbrController) HandleRTOExpired()         { b.HandleLossDetected() }
+
+// deliverySequence counts cumulative and selective delivery in sequence space.
+func (b *bbrController) deliverySequence() seqnum.Value {
+	s := b.s
+	if b.deliverySACK != nil {
+		return s.SndUna.Add(b.deliverySACK.Sacked())
+	}
+	return s.SndUna.Add(s.ep.scoreboard.Sacked())
+}
+
+func (b *bbrController) HandleLossDetected() { b.s.Ssthresh = max(4, b.s.SndCwnd) }
+func (b *bbrController) HandleRTOExpired() {
+	b.HandleLossDetected()
+	if !b.settings.Quiet {
+		s := b.s
+		log.Printf("flow=%v cc=bbr event=rto rto_count=%d next_rto=%s delivered_bytes=%d bytes_in_flight=%d sacked_bytes=%d snd_wnd_bytes=%d",
+			s.ep.TransportEndpointInfo.ID, s.ep.stats.SendErrors.Timeouts.Value(), s.RTO, b.delivered,
+			s.SndUna.Size(s.SndNxt), s.ep.scoreboard.Sacked(), s.SndWnd)
+	}
+}
 func (b *bbrController) PostRecovery()             {}
 func (b *bbrController) Update(int, time.Duration) {} // ack() samples delivery during recovery.
 func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
@@ -191,7 +210,12 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 	}
 	b.rate = b.settings.limitRate(rate)
 	if !b.settings.Quiet && (previous != b.mode || b.acks == 1 || now.Sub(b.lastLog) >= time.Second) {
-		log.Printf("flow=%v cc=bbr initial_cwnd=%d burst_mss=%d mode=%s min_rtt=%s btlbw_Bps=%.0f pacing_rate_Bps=%.0f cwnd=%d bytes_in_flight=%d acks=%d retransmits=%d paced_waits=%d last_send_gap=%s", b.s.ep.TransportEndpointInfo.ID, b.settings.InitialCwnd, b.settings.PacingBurst, b.mode, b.minRTT, b.bw, b.rate, b.s.SndCwnd, b.s.SndUna.Size(b.s.SndNxt), b.acks, b.retransmits, b.waits, b.gap)
+		log.Printf("flow=%v cc=bbr initial_cwnd=%d burst_mss=%d mode=%s min_rtt=%s btlbw_Bps=%.0f pacing_rate_Bps=%.0f "+
+			"cwnd=%d bytes_in_flight=%d acks=%d retransmits=%d paced_waits=%d last_send_gap=%s "+
+			"delivered_bytes=%d rto_count=%d outstanding_packets=%d snd_wnd_bytes=%d",
+			b.s.ep.TransportEndpointInfo.ID, b.settings.InitialCwnd, b.settings.PacingBurst, b.mode, b.minRTT, b.bw, b.rate,
+			b.s.SndCwnd, b.s.SndUna.Size(b.s.SndNxt), b.acks, b.retransmits, b.waits, b.gap,
+			b.delivered, b.s.ep.stats.SendErrors.Timeouts.Value(), b.s.Outstanding, b.s.SndWnd)
 		b.lastLog = now
 	}
 }

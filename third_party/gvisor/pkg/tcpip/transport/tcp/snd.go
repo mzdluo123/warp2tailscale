@@ -635,7 +635,7 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// NOTE: We take the stricter interpretation and just expunge all
 	// information as we lack more rigorous checks to validate if the SACK
 	// information is usable after an RTO.
-	s.ep.scoreboard.Reset()
+	s.resetSACKAfterRTO()
 	if b, ok := s.cc.(*brutalController); ok {
 		b.sackCredit = 0
 	}
@@ -687,10 +687,8 @@ func (s *sender) splitSeg(seg *segment, size int) {
 	}
 	// Split this segment up.
 	nSeg := seg.clone()
-	if _, ok := s.cc.(*brutalController); ok {
-		nSeg.lost = seg.lost
-		nSeg.acked = seg.acked
-	}
+	nSeg.lost = seg.lost
+	nSeg.acked = seg.acked
 	nSeg.TrimFront(seqnum.Size(size))
 	nSeg.sequenceNumber.UpdateForward(seqnum.Size(size))
 	s.writeList.InsertAfter(seg, nSeg)
@@ -705,7 +703,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
 	// ref: net/ipv4/tcp_output.c::tcp_write_xmit(), tcp_mss_split_point()
 	// ref: net/ipv4/tcp_output.c::tcp_write_wakeup(), tcp_snd_wnd_test()
 	if seg.payloadSize() > s.MaxPayloadSize {
-		seg.flags ^= header.TCPFlagPsh
+		seg.flags &^= header.TCPFlagPsh
 	}
 	seg.pkt.Data().CapLength(size)
 	seg.refreshTxSize()
@@ -1427,11 +1425,35 @@ func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot) bool {
 	return hasDSACK
 }
 
-// deliveredSequence includes out-of-order bytes reported by SACK. As the
-// cumulative ACK advances, Delete removes the corresponding SACKed bytes,
-// so a repaired hole does not count the same delivery twice.
-func (s *sender) deliveredSequence() seqnum.Value {
-	return s.SndUna.Add(s.ep.scoreboard.sacked)
+// resetSACKAfterRTO drops all SACK evidence used for retransmission. BBR
+// keeps the old ranges solely to recognize bytes it has already credited.
+func (s *sender) resetSACKAfterRTO() {
+	board := s.ep.scoreboard
+	if b, ok := s.cc.(*bbrController); ok && s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 && b.deliverySACK == nil && !board.Empty() {
+		b.deliverySACK = board
+		s.ep.scoreboard = NewSACKScoreboard(board.SMSS(), board.MaxSACKED())
+		return
+	}
+	board.Reset()
+}
+
+// While BBR holds pre-timeout credit, record new delivery in both boards.
+// Only the live board is used to decide what to retransmit.
+func (s *sender) insertSACK(block header.SACKBlock) {
+	s.ep.scoreboard.Insert(block)
+	if b, ok := s.cc.(*bbrController); ok && b.deliverySACK != nil {
+		b.deliverySACK.Insert(block)
+	}
+}
+
+func (s *sender) retireSACK() {
+	s.ep.scoreboard.Delete(s.SndUna)
+	if b, ok := s.cc.(*bbrController); ok && b.deliverySACK != nil {
+		b.deliverySACK.Delete(s.SndUna)
+		if b.deliverySACK.Empty() && s.ep.scoreboard.Empty() {
+			b.deliverySACK = nil
+		}
+	}
 }
 
 // checkDSACK checks if a DSACK is reported.
@@ -1590,7 +1612,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	var deliveredBefore seqnum.Value
 	if bbr != nil && s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
 		rackSample = &snapshot
-		deliveredBefore = s.deliveredSequence()
+		deliveredBefore = bbr.deliverySequence()
 	}
 	// Insert SACKBlock information into our scoreboard.
 	hasDSACK := false
@@ -1610,7 +1632,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// indicate spurious retransmissions.
 			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
 				before := s.ep.scoreboard.Sacked()
-				s.ep.scoreboard.Insert(sb)
+				s.insertSACK(sb)
 				if brutal != nil {
 					brutal.sackChange(before, s.ep.scoreboard.Sacked())
 				}
@@ -1778,7 +1800,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		}
 		// Clear SACK information for all acked data.
 		before := s.ep.scoreboard.Sacked()
-		s.ep.scoreboard.Delete(s.SndUna)
+		s.retireSACK()
 		if brutal != nil {
 			// Cumulative ACKs retire credit already recorded from SACK blocks.
 			credit := brutal.takeSACKCredit(before-s.ep.scoreboard.Sacked(), ackedPackets)
@@ -1830,7 +1852,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	}
 
 	if rackSample != nil {
-		if after := s.deliveredSequence(); deliveredBefore.LessThan(after) {
+		if after := bbr.deliverySequence(); deliveredBefore.LessThan(after) {
 			if !rackSample.valid {
 				rackSample = nil
 			} else if bestRTT <= 0 {

@@ -25,8 +25,8 @@ import (
 
 const (
 	// maxSACKBlocks is the maximum number of distinct SACKBlocks the
-	// scoreboard will track. Once there are 100 distinct blocks, new
-	// insertions will fail.
+	// scoreboard will track. At capacity, existing blocks can still
+	// grow or merge.
 	maxSACKBlocks = 100
 
 	// defaultBtreeDegree is set to 2 as btree.New(2) results in a 2-3-4
@@ -74,15 +74,8 @@ func (s *SACKScoreboard) Reset() {
 
 // Insert inserts/merges the provided SACKBlock into the scoreboard.
 func (s *SACKScoreboard) Insert(r header.SACKBlock) {
-	if s.ranges.Len() >= maxSACKBlocks {
-		return
-	}
-
 	// Check if we can merge the new range with a range before or after it.
 	var toDelete []header.SACKBlock
-	if s.maxSACKED.LessThan(r.End - 1) {
-		s.maxSACKED = r.End - 1
-	}
 	s.ranges.AscendGreaterOrEqual(r, func(sacked header.SACKBlock) bool {
 		if sacked == r {
 			return true
@@ -133,6 +126,12 @@ func (s *SACKScoreboard) Insert(r header.SACKBlock) {
 		toDelete = append(toDelete, sacked)
 		return true
 	})
+	if len(toDelete) == 0 && s.ranges.Len() >= maxSACKBlocks {
+		return
+	}
+	if s.maxSACKED.LessThan(r.End - 1) {
+		s.maxSACKED = r.End - 1
+	}
 	for _, sb := range toDelete {
 		if _, ok := s.ranges.Delete(sb); ok {
 			s.sacked -= sb.Start.Size(sb.End)
@@ -185,7 +184,7 @@ func (s *SACKScoreboard) Delete(seq seqnum.Value) {
 	}
 	var toDelete []header.SACKBlock
 	var toInsert []header.SACKBlock
-	r := header.SACKBlock{seq, seq.Add(1)}
+	r := header.SACKBlock{Start: seq, End: seq.Add(1)}
 	s.ranges.DescendLessOrEqual(r, func(sb header.SACKBlock) bool {
 		if sb == r {
 			return true
@@ -194,7 +193,7 @@ func (s *SACKScoreboard) Delete(seq seqnum.Value) {
 		if sb.End.LessThanEq(seq) {
 			s.sacked -= sb.Start.Size(sb.End)
 		} else {
-			newSB := header.SACKBlock{seq, sb.End}
+			newSB := header.SACKBlock{Start: seq, End: sb.End}
 			toInsert = append(toInsert, newSB)
 			s.sacked -= sb.Start.Size(seq)
 		}
@@ -280,7 +279,7 @@ func (s *SACKScoreboard) IsRangeLost(r header.SACKBlock) bool {
 // bytes with sequence numbers greater than 'SeqNum' have been SACKed.
 // Otherwise, the routine returns false.
 func (s *SACKScoreboard) IsLost(seq seqnum.Value) bool {
-	return s.IsRangeLost(header.SACKBlock{seq, seq.Add(1)})
+	return s.IsRangeLost(header.SACKBlock{Start: seq, End: seq.Add(1)})
 }
 
 // Empty returns true if the SACK scoreboard has no entries, false otherwise.
@@ -321,11 +320,30 @@ func (s *SACKScoreboard) scan(scratch []header.SACKBlock) sackScan {
 	return scan
 }
 
-func (s *sackScan) classify(r header.SACKBlock) (sacked, lost bool) {
-	for len(s.remaining) > 0 && s.remaining[0].End.LessThanEq(r.Start) {
+func (s *sackScan) advance(start seqnum.Value) {
+	for len(s.remaining) > 0 && s.remaining[0].End.LessThanEq(start) {
 		s.bytes -= s.remaining[0].Start.Size(s.remaining[0].End)
 		s.remaining = s.remaining[1:]
 	}
+}
+
+// prefix returns the initial contiguous run of acknowledged or missing bytes
+// in r. Recovery can skip or retransmit this run without crossing a SACK edge.
+func (s *sackScan) prefix(r header.SACKBlock) (seqnum.Size, bool) {
+	s.advance(r.Start)
+	size := r.Start.Size(r.End)
+	if len(s.remaining) == 0 {
+		return size, false
+	}
+	first := s.remaining[0]
+	if r.Start.LessThan(first.Start) {
+		return min(size, r.Start.Size(first.Start)), false
+	}
+	return min(size, r.Start.Size(first.End)), true
+}
+
+func (s *sackScan) classify(r header.SACKBlock) (sacked, lost bool) {
+	s.advance(r.Start)
 	count, bytes := len(s.remaining), s.bytes
 	if count > 0 && s.remaining[0].Start.LessThanEq(r.Start) {
 		first := s.remaining[0]

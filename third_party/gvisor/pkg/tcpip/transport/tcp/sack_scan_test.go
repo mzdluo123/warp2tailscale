@@ -73,3 +73,56 @@ func BenchmarkSACKScan(b *testing.B) {
 		})
 	}
 }
+
+func TestSACKMergeAtCapacity(t *testing.T) {
+	const mss = 1200
+	base := seqnum.Value(0xfffffc00)
+	board := NewSACKScoreboard(mss, base)
+	block := func(first, end int) header.SACKBlock {
+		return header.SACKBlock{Start: base.Add(seqnum.Size(first * mss)), End: base.Add(seqnum.Size(end * mss))}
+	}
+	for i := range maxSACKBlocks {
+		board.Insert(block(2*i, 2*i+1))
+	}
+	// A disjoint range exceeds the budget, but filling an existing hole
+	// releases a slot for the next report.
+	extra := block(2*maxSACKBlocks, 2*maxSACKBlocks+1)
+	high := board.MaxSACKED()
+	board.Insert(extra)
+	if board.IsSACKED(extra) || board.MaxSACKED() != high {
+		t.Fatal("accepted a disjoint range beyond capacity")
+	}
+	board.Insert(block(1, 2))
+	if !board.IsSACKED(block(0, 3)) {
+		t.Fatal("full scoreboard ignored a hole repair")
+	}
+	board.Insert(extra)
+	if !board.IsSACKED(extra) || board.Sacked() != (maxSACKBlocks+2)*mss {
+		t.Fatalf("failed to reuse merged slot, SACKed bytes = %d", board.Sacked())
+	}
+}
+
+func TestSACKPrefixAcrossWrap(t *testing.T) {
+	base := seqnum.Value(0xfffffff0)
+	board := NewSACKScoreboard(16, base)
+	board.Insert(header.SACKBlock{Start: base.Add(5), End: base.Add(21)})
+	board.Insert(header.SACKBlock{Start: base.Add(28), End: base.Add(30)})
+	var blocks [maxSACKBlocks]header.SACKBlock
+	scan := board.scan(blocks[:0])
+	for _, test := range []struct {
+		start, end, length seqnum.Size
+		covered            bool
+	}{
+		{0, 32, 5, false},
+		{5, 19, 14, true},
+		{19, 32, 2, true},
+		{21, 32, 7, false},
+		{28, 32, 2, true},
+		{30, 32, 2, false},
+	} {
+		length, covered := scan.prefix(header.SACKBlock{Start: base.Add(test.start), End: base.Add(test.end)})
+		if length != test.length || covered != test.covered {
+			t.Fatalf("[%d,%d) prefix length=%d covered=%t, want %d/%t", test.start, test.end, length, covered, test.length, test.covered)
+		}
+	}
+}

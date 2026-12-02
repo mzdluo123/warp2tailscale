@@ -432,6 +432,8 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 	}
 
 	var dataSent bool
+	var blocks [maxSACKBlocks]header.SACKBlock
+	var scan sackScan
 	// Iterate the writeList and retransmit the segments which are marked
 	// as lost by RACK.
 	for seg := snd.writeList.Front(); seg != nil && seg.xmitCount > 0; seg = seg.Next() {
@@ -443,8 +445,15 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 			continue
 		}
 
-		// Reset seg.lost as it is already SACKed.
-		if snd.ep.scoreboard.IsSACKED(seg.sackBlock()) {
+		// A GSO aggregate may straddle several holes. Split at SACK
+		// boundaries so the acknowledged prefix is skipped in one step
+		// and the unsent part of a repair stays marked for the next pass.
+		if scan.remaining == nil {
+			scan = snd.ep.scoreboard.scan(blocks[:0])
+		}
+		size, covered := scan.prefix(seg.sackBlock())
+		if covered {
+			snd.splitSeg(seg, int(size))
 			seg.lost = false
 			continue
 		}
@@ -454,7 +463,8 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 			break
 		}
 
-		if sent := snd.maybeSendSegment(seg, int(snd.ep.scoreboard.SMSS()), snd.SndUna.Add(snd.SndWnd)); !sent {
+		limit := min(int(size), int(snd.ep.scoreboard.SMSS()))
+		if sent := snd.maybeSendSegment(seg, limit, snd.SndUna.Add(snd.SndWnd)); !sent {
 			break
 		}
 		dataSent = true

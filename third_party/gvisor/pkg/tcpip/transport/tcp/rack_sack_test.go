@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
@@ -80,16 +81,64 @@ func TestBBRSelectiveDeliveryAcrossWrap(t *testing.T) {
 	base := seqnum.Value(0xfffffc00)
 	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
 	s.SndUna = base
-	prev := s.deliveredSequence()
+	b := &bbrController{s: s}
+	prev := b.deliverySequence()
 	block := header.SACKBlock{Start: base.Add(mss), End: base.Add(4 * mss)}
 	s.ep.scoreboard.Insert(block)
-	if n := prev.Size(s.deliveredSequence()); n != 3*mss {
+	if n := prev.Size(b.deliverySequence()); n != 3*mss {
 		t.Fatalf("newly reported SACK bytes %d", n)
 	}
-	prev = s.deliveredSequence()
+	prev = b.deliverySequence()
 	s.SndUna = block.End
 	s.ep.scoreboard.Delete(s.SndUna)
-	if n := prev.Size(s.deliveredSequence()); n != mss {
+	if n := prev.Size(b.deliverySequence()); n != mss {
 		t.Fatalf("hole repair counted %d bytes, want only the missing MSS", n)
 	}
+}
+
+func TestBBRSelectiveDeliveryAcrossRTO(t *testing.T) {
+	const mss = 1200
+	base := seqnum.Value(0xfffffc00)
+	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
+	s.ep.SACKPermitted = true
+	s.ep.tcpRecovery = tcpip.TCPRACKLossDetection
+	s.SndUna = base
+	b := &bbrController{s: s}
+	s.cc = b
+	check := func(want seqnum.Size, update func()) {
+		t.Helper()
+		before := b.deliverySequence()
+		update()
+		if got := before.Size(b.deliverySequence()); got != want {
+			t.Fatalf("delivery advance = %d bytes, want %d", got, want)
+		}
+	}
+	block := header.SACKBlock{Start: base.Add(mss), End: base.Add(3 * mss)}
+	check(2*mss, func() { s.insertSACK(block) })
+	timeout := func() {
+		t.Helper()
+		s.resetSACKAfterRTO()
+		if !s.ep.scoreboard.Empty() {
+			t.Fatal("retransmission still uses pre-timeout SACK ranges")
+		}
+	}
+	timeout()
+	check(0, func() { s.insertSACK(block) })
+	// The next report repeats one MSS and adds one new MSS.
+	block = header.SACKBlock{Start: base.Add(2 * mss), End: base.Add(4 * mss)}
+	check(mss, func() { s.insertSACK(block) })
+	timeout()
+	// A partial cumulative ACK covers the hole and half of an already
+	// credited segment. Then a single ACK retires all remaining credit.
+	ack := func(n seqnum.Size) {
+		s.SndUna = base.Add(n)
+		s.retireSACK()
+	}
+	check(mss, func() { ack(mss + mss/2) })
+	check(mss, func() { ack(5 * mss) })
+	if b.deliverySACK != nil {
+		t.Fatal("delivery scoreboard retained after all ranges retired")
+	}
+	block = header.SACKBlock{Start: base.Add(6 * mss), End: base.Add(7 * mss)}
+	check(mss, func() { s.insertSACK(block) })
 }

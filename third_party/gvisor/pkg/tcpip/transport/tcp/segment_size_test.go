@@ -110,3 +110,48 @@ func BenchmarkSetPipeActiveFlows(b *testing.B) {
 		i = (i + 1) % len(flows)
 	}
 }
+
+func TestRACKRepairOfPartiallySACKedAggregate(t *testing.T) {
+	const mss = 1200
+	base := seqnum.Value(0xfffffc00)
+	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
+	s.ep.SACKPermitted = true
+	s.MaxPayloadSize = mss
+	s.SndUna = base - 1
+	s.SndNxt = base.Add(4 * mss)
+	s.SndCwnd = 4
+	s.rc.init(s, base)
+	s.cc = &bbrController{s: s}
+	s.writeList.set = make(map[*segment]struct{})
+	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)))
+	seg.flags = header.TCPFlagAck
+	seg.sequenceNumber = base
+	seg.xmitCount = 1
+	seg.lost = true
+	s.writeList.PushBack(seg)
+	defer func() {
+		for seg := s.writeList.Front(); seg != nil; seg = s.writeList.Front() {
+			s.writeList.Remove(seg)
+			seg.DecRef()
+		}
+	}()
+	s.ep.scoreboard.Insert(header.SACKBlock{Start: base, End: base.Add(2 * mss)})
+	// A closed receiver window prevents retransmission. Recovery should
+	// skip the acknowledged prefix and leave the missing suffix pending.
+	s.rc.DoRecovery(nil, false)
+	var missing seqnum.Size
+	for part := s.writeList.Front(); part != nil; part = part.Next() {
+		if part.flags&header.TCPFlagPsh != 0 {
+			t.Fatal("split introduced a PUSH flag")
+		}
+		if part.lost {
+			if part.sequenceNumber.LessThan(base.Add(2 * mss)) {
+				t.Fatal("SACKed prefix still marked for retransmission")
+			}
+			missing += seqnum.Size(part.payloadSize())
+		}
+	}
+	if missing != 2*mss {
+		t.Fatalf("pending repair = %d bytes, want %d", missing, 2*mss)
+	}
+}

@@ -155,3 +155,33 @@ func TestRACKRepairOfPartiallySACKedAggregate(t *testing.T) {
 		t.Fatalf("pending repair = %d bytes, want %d", missing, 2*mss)
 	}
 }
+
+func TestNextSegRepairsOnlyMissingBytes(t *testing.T) {
+	const mss = 1200
+	base := seqnum.Value(0xffffff00)
+	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
+	s.writeList.set = make(map[*segment]struct{})
+	s.SndNxt = base.Add(4 * mss)
+	s.FastRecovery.HighRxt = base - 1
+	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)))
+	seg.sequenceNumber = base
+	seg.flags = header.TCPFlagAck
+	s.writeList.PushBack(seg)
+	defer func() {
+		for part := s.writeList.Front(); part != nil; part = s.writeList.Front() {
+			s.writeList.Remove(part)
+			part.DecRef()
+		}
+	}()
+	// The only hole falls within the first MSS and crosses sequence zero.
+	s.ep.scoreboard.Insert(header.SACKBlock{Start: base, End: base.Add(200)})
+	s.ep.scoreboard.Insert(header.SACKBlock{Start: base.Add(700), End: s.SndNxt})
+	var blocks [maxSACKBlocks]header.SACKBlock
+	got, _, _ := s.NextSeg(seg, s.ep.scoreboard.scan(blocks[:0]))
+	if got == nil {
+		t.Fatal("skipped a partially acknowledged segment with a known hole")
+	}
+	if got.sequenceNumber != base.Add(200) || got.payloadSize() != 500 {
+		t.Fatalf("repair starts at %v and covers %d bytes, want %v and 500", got.sequenceNumber, got.payloadSize(), base.Add(200))
+	}
+}

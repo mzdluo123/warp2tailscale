@@ -735,69 +735,60 @@ func (s *sender) NextSeg(nextSegHint *segment, scan sackScan) (nextSeg, hint *se
 			break
 		}
 		segSeq := seg.sequenceNumber
-		if smss := s.ep.scoreboard.SMSS(); seg.payloadSize() > int(smss) {
-			// All constituent MSS ranges are already acknowledged. Preserve the
-			// aggregate instead of cloning a PacketBuffer for every range.
-			if sacked, _ := scan.classify(seg.sackBlock()); sacked {
-				continue
-			}
-			s.splitSeg(seg, int(smss))
+		// SACK edges need not align to the original MSS. Skip the entire
+		// covered prefix, or return at most one MSS from the first hole.
+		size, covered := scan.prefix(seg.sackBlock())
+		if covered {
+			s.splitSeg(seg, int(size))
+			continue
 		}
-
-		// See RFC 6675 Section 4
+		s.splitSeg(seg, min(int(size), int(s.ep.scoreboard.SMSS())))
+		_, lost := scan.classify(header.SACKBlock{Start: segSeq, End: segSeq.Add(1)})
+		// NextSeg():
 		//
-		//     1. If there exists a smallest unSACKED sequence number
-		//     'S2' that meets the following 3 criteria for determinig
-		//     loss, the sequence range of one segment of up to SMSS
-		//     octets starting with S2 MUST be returned.
-		sacked, lost := scan.classify(header.SACKBlock{Start: segSeq, End: segSeq.Add(1)})
-		if !sacked {
+		//    (1.a) S2 is greater than HighRxt
+		//    (1.b) S2 is less than highest octet covered by
+		//    any received SACK.
+		if s.FastRecovery.HighRxt.LessThan(segSeq) && segSeq.LessThan(s.ep.scoreboard.maxSACKED) {
 			// NextSeg():
-			//
-			//    (1.a) S2 is greater than HighRxt
-			//    (1.b) S2 is less than highest octet covered by
-			//    any received SACK.
-			if s.FastRecovery.HighRxt.LessThan(segSeq) && segSeq.LessThan(s.ep.scoreboard.maxSACKED) {
-				// NextSeg():
-				//     (1.c) IsLost(S2) returns true.
-				if lost {
-					return seg, seg.Next(), false
-				}
-
-				// NextSeg():
-				//
-				// (3): If the conditions for rules (1) and (2)
-				// fail, but there exists an unSACKed sequence
-				// number S3 that meets the criteria for
-				// detecting loss given in steps 1.a and 1.b
-				// above (specifically excluding (1.c)) then one
-				// segment of upto SMSS octets starting with S3
-				// SHOULD be returned.
-				if s3 == nil {
-					s3 = seg
-					hint = seg.Next()
-				}
+			//     (1.c) IsLost(S2) returns true.
+			if lost {
+				return seg, seg.Next(), false
 			}
+
 			// NextSeg():
 			//
-			//     (4) If the conditions for (1), (2) and (3) fail,
-			//     but there exists outstanding unSACKED data, we
-			//     provide the opportunity for a single "rescue"
-			//     retransmission per entry into loss recovery. If
-			//     HighACK is greater than RescueRxt (or RescueRxt
-			//     is undefined), then one segment of upto SMSS
-			//     octets that MUST include the highest outstanding
-			//     unSACKed sequence number SHOULD be returned, and
-			//     RescueRxt set to RecoveryPoint. HighRxt MUST NOT
-			//     be updated.
-			if s.FastRecovery.RescueRxt.LessThan(s.SndUna - 1) {
-				if s4 != nil {
-					if s4.sequenceNumber.LessThan(segSeq) {
-						s4 = seg
-					}
-				} else {
+			// (3): If the conditions for rules (1) and (2)
+			// fail, but there exists an unSACKed sequence
+			// number S3 that meets the criteria for
+			// detecting loss given in steps 1.a and 1.b
+			// above (specifically excluding (1.c)) then one
+			// segment of upto SMSS octets starting with S3
+			// SHOULD be returned.
+			if s3 == nil {
+				s3 = seg
+				hint = seg.Next()
+			}
+		}
+		// NextSeg():
+		//
+		//     (4) If the conditions for (1), (2) and (3) fail,
+		//     but there exists outstanding unSACKED data, we
+		//     provide the opportunity for a single "rescue"
+		//     retransmission per entry into loss recovery. If
+		//     HighACK is greater than RescueRxt (or RescueRxt
+		//     is undefined), then one segment of upto SMSS
+		//     octets that MUST include the highest outstanding
+		//     unSACKed sequence number SHOULD be returned, and
+		//     RescueRxt set to RecoveryPoint. HighRxt MUST NOT
+		//     be updated.
+		if s.FastRecovery.RescueRxt.LessThan(s.SndUna - 1) {
+			if s4 != nil {
+				if s4.sequenceNumber.LessThan(segSeq) {
 					s4 = seg
 				}
+			} else {
+				s4 = seg
 			}
 		}
 	}

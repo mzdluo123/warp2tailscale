@@ -5,6 +5,7 @@
 # W2_EGRESS selects warp/direct. W2_BRUTAL_MBPS selects a per-peer target.
 # W2_ONE_WAY_MS and W2_LOSS_PERCENT apply to both WAN directions.
 # W2_MIN_MBPS gates mean application goodput after warmup.
+# W2_MIN_INTERVAL_MBPS gates the slowest measured interval (up to 10 seconds).
 # W2_MAX_PROCS and W2_RECEIVE_BYTES configure the full exit process.
 set -euo pipefail
 if (( $# < 5 || $# > 7 )); then
@@ -17,6 +18,7 @@ if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
     W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
     W2_ONE_WAY_MS="${W2_ONE_WAY_MS:-90}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" \
     W2_MAX_PROCS="${W2_MAX_PROCS:-1}" W2_MIN_MBPS="${W2_MIN_MBPS:-0}" \
+    W2_MIN_INTERVAL_MBPS="${W2_MIN_INTERVAL_MBPS:-0}" \
     W2_RECEIVE_BYTES="${W2_RECEIVE_BYTES:-4194304}" W2_WARP_BIN_DIR="${W2_WARP_BIN_DIR:-}" bash "$0" "$@"
 fi
 if [[ $(ip -o link show | wc -l) -ne 1 ]] || ! ip link show lo >/dev/null; then
@@ -190,6 +192,7 @@ else
 fi
 result=0
 "${client[@]}" python3 - "${target:-${info[1]}}" "$server_pid" "$flows" "$seconds" "$target" <<'PY' || result=$?
+import datetime
 import http.client
 import os
 import math
@@ -201,6 +204,18 @@ import time
 
 peer, pid, count, seconds, warp_origin = sys.argv[1:]
 seconds = int(seconds)
+
+def minimum_mbps(name):
+    try:
+        value = float(os.environ.get(name, 0))
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        raise SystemExit(f"{name} must be a finite, nonnegative number")
+    return value
+
+minimum_mean = minimum_mbps("W2_MIN_MBPS")
+minimum_interval = minimum_mbps("W2_MIN_INTERVAL_MBPS")
 received = [0] * int(count)
 errors = []
 def download(i):
@@ -233,18 +248,22 @@ time.sleep(18)
 before = received.copy()
 start = time.monotonic()
 cpu_start = cpu_seconds()
+print(f"measurement start {datetime.datetime.now().astimezone().isoformat()}", flush=True)
 ping = subprocess.Popen(["ping", "-n", "-i", "0.25", "-w", str(seconds), peer],
                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 last_bytes = sum(before)
 last_time = start
 stalled_intervals = 0
+slowest_mbps = math.inf
 for offset in range(0, seconds, 10):
     time.sleep(min(10, seconds-offset))
     now = time.monotonic()
     current = sum(received)
     if current == last_bytes:
         stalled_intervals += 1
-    print(f"interval {(current-last_bytes)*8/1e6/(now-last_time):.2f} Mbit/s", flush=True)
+    mbps = (current-last_bytes)*8/1e6/(now-last_time)
+    slowest_mbps = min(slowest_mbps, mbps)
+    print(f"interval {mbps:.2f} Mbit/s", flush=True)
     last_time, last_bytes = now, current
 elapsed = time.monotonic() - start
 cpu = cpu_seconds() - cpu_start
@@ -258,14 +277,19 @@ ping_output, _ = ping.communicate(timeout=5)
 rtts = sorted(float(x) for x in re.findall(r"time=([0-9.]+) ms", ping_output))
 if rtts:
     print(f"loaded ICMP RTT P95 {rtts[math.ceil(.95*len(rtts))-1]:.1f} ms ({len(rtts)} replies)")
-if total*8/1e6/elapsed < float(os.environ.get("W2_MIN_MBPS", 0)):
+print(f"slowest interval {slowest_mbps:.2f} Mbit/s")
+if total*8/1e6/elapsed < minimum_mean:
     raise SystemExit("Receiver throughput below requested threshold")
+if slowest_mbps < minimum_interval:
+    raise SystemExit(f"Slowest interval {slowest_mbps:.2f} Mbit/s below requested {minimum_interval:g} Mbit/s")
 if errors or min(deltas) == 0 or stalled_intervals:
     raise SystemExit(f"Download failed: {errors}, {deltas.count(0)} inactive streams, "
                      f"{stalled_intervals} intervals without payload")
 PY
 "${ts[@]}" status
 if [[ -n $target ]]; then
+  # The profile controls per-flow logging through logging.quiet_flows.
+  grep -F ' cc=bbr ' "$work/server.log" || true
   ip -n gateway -s link show origin0
   "${gateway[@]}" nstat -az TcpOutSegs TcpRetransSegs UdpRcvbufErrors
 fi

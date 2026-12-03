@@ -91,9 +91,9 @@ curl --proxy http://warp-bbr-exit-mvp:1080 --proxy-user 'speed:500@2.5' http://e
 curl --proxy socks5h://warp-bbr-exit-mvp:1080 --proxy-user 'speed:12.5' https://example.com/
 ```
 
-使用 HTTP Basic 代理凭据或 SOCKS5 用户名密码时，用户名 `speed` 将本条客户端侧 TCP 连接切换到 Brutal。密码指定十进制 Mbps，可用 `k` / `kbps`、`m` / `mbps`、`g` / `gbps`（忽略大小写），例如 `500k`、`12.5`、`1Gbps`。可选后缀如 `@2.5` 指定窗口增益，范围 0.5–8.0，步长 0.1，默认继承 `congestion.brutal.cwnd_gain`（缺省 2.0）。速率下限 0.5 Mbps，上限为 `proxy.max_brutal_mbps`，设为 0 或省略时使用 1,000,000 Mbps。非法参数会收到 HTTP 400 或 SOCKS5 子协商失败。
+代理连接默认使用 BBR，与出口节点的全局 `congestion.type` 独立。免认证、使用其他用户名，或通过 `speed:bbr` 显式选择时，均使用 BBR（密码 `bbr` 忽略大小写）。通过 HTTP Basic 或 SOCKS5 提交 `speed:<rate>[@gain]` 可将本条客户端侧 TCP 连接切换到 Brutal。速率默认以十进制 Mbps 表示，可用 `k` / `kbps`、`m` / `mbps`、`g` / `gbps`（忽略大小写），例如 `500k`、`12.5`、`1Gbps`。可选后缀如 `@2.5` 指定窗口增益，范围 0.5–8.0，步长 0.1，默认继承 `congestion.brutal.cwnd_gain`（缺省 2.0）。速率下限 0.5 Mbps，上限为 `proxy.max_brutal_mbps`，设为 0 或省略时使用 1,000,000 Mbps。非法参数会收到 HTTP 400 或 SOCKS5 子协商失败。
 
-同一设备请求相同速率的 TCP 连接共享发送预算，设备身份查询失败时按客户端 IP 分组。免认证及其他用户名沿用全局拥塞控制。使用 SOCKS5 时客户端可同时提供两种认证方法，节点优先选择用户名密码以读取调速参数。可设置 `logging.quiet_flows: false` 查看流日志及 TCP 指标。
+同一设备请求相同速率的 TCP 连接共享发送预算，设备身份查询失败时按客户端 IP 分组。使用 SOCKS5 时客户端可同时提供两种认证方法，节点优先选择用户名密码以读取调速参数。可设置 `logging.quiet_flows: false` 查看流日志及 TCP 指标。
 
 ## TCP 调优
 

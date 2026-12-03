@@ -74,15 +74,13 @@ func (b *countedBody) Read(p []byte) (int, error) {
 
 func (f *session) proxyAuthorization(ctx context.Context, header string) error {
 	scheme, token, _ := strings.Cut(header, " ")
-	if !strings.EqualFold(scheme, "Basic") {
-		return nil
+	var user, password string
+	if strings.EqualFold(scheme, "Basic") {
+		if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(token)); err == nil {
+			user, password, _ = strings.Cut(string(raw), ":")
+		}
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(token))
-	if err != nil {
-		return nil
-	}
-	user, password, _ := strings.Cut(string(raw), ":")
-	return f.speed(ctx, user, password)
+	return f.selectCongestionControl(ctx, user, password)
 }
 
 func (f *session) request(w http.ResponseWriter, r *http.Request) {

@@ -744,3 +744,12 @@ func (c *TCPConn) SetBrutal(key string, rate int64, gain int) error {
 	}
 	return ep.SetBrutal(key, rate, gain)
 }
+
+// SetCongestionControl selects a congestion controller for this TCP socket.
+func (c *TCPConn) SetCongestionControl(cc string) error {
+	ep, ok := c.ep.(*tcp.Endpoint)
+	if !ok {
+		return errors.New("expected TCP endpoint")
+	}
+	return ep.SetCongestionControl(cc)
+}

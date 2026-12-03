@@ -20,7 +20,7 @@ import (
 	"io"
 	"math"
 	"runtime"
-	"strings"
+	"slices"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -1970,6 +1970,40 @@ func (e *Endpoint) HasNIC(id int32) bool {
 	return id == 0 || e.stack.HasNIC(tcpip.NICID(id))
 }
 
+// SetCongestionControl selects a registered algorithm, preserving the sender
+// state when the requested controller is already active.
+func (e *Endpoint) SetCongestionControl(cc string) error {
+	if err := e.setCongestionControl(tcpip.CongestionControlOption(cc)); err != nil {
+		return fmt.Errorf("set congestion control %q: %s", cc, err)
+	}
+	return nil
+}
+
+func (e *Endpoint) setCongestionControl(cc tcpip.CongestionControlOption) tcpip.Error {
+	e.LockUser()
+	defer e.UnlockUser()
+	if e.cc == cc {
+		return nil
+	}
+	if e.closed {
+		return &tcpip.ErrInvalidEndpointState{}
+	}
+	if !slices.Contains(e.protocol.availableCongestionControl, string(cc)) {
+		return &tcpip.ErrNoSuchFile{}
+	}
+	e.cc = cc
+	if e.snd != nil && e.EndpointState().connected() {
+		if old, ok := e.snd.cc.(*brutalController); ok {
+			old.leave()
+		}
+		e.snd.cc = e.snd.initCongestionControl(e.cc)
+		if e.snd.pacingTimer.enabled() {
+			e.snd.pacingTimer.enable(0)
+		}
+	}
+	return nil
+}
+
 // SetSockOpt sets a socket option.
 func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 	switch v := opt.(type) {
@@ -1995,36 +2029,7 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
 		e.UnlockUser()
 
 	case *tcpip.CongestionControlOption:
-		// Query the available cc algorithms in the stack and
-		// validate that the specified algorithm is actually
-		// supported in the stack.
-		var avail tcpip.TCPAvailableCongestionControlOption
-		if err := e.stack.TransportProtocolOption(ProtocolNumber, &avail); err != nil {
-			return err
-		}
-		availCC := strings.Split(string(avail), " ")
-		for _, cc := range availCC {
-			if *v == tcpip.CongestionControlOption(cc) {
-				e.LockUser()
-				state := e.EndpointState()
-				e.cc = *v
-				switch state {
-				case StateEstablished:
-					if e.EndpointState() == state {
-						if b, ok := e.snd.cc.(*brutalController); ok {
-							b.leave()
-						}
-						e.snd.cc = e.snd.initCongestionControl(e.cc)
-					}
-				}
-				e.UnlockUser()
-				return nil
-			}
-		}
-
-		// Linux returns ENOENT when an invalid congestion
-		// control algorithm is specified.
-		return &tcpip.ErrNoSuchFile{}
+		return e.setCongestionControl(*v)
 
 	case *tcpip.TCPLingerTimeoutOption:
 		e.LockUser()

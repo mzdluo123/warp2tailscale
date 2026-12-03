@@ -144,8 +144,11 @@ func parseSpeed(password string, limit float64, gain int) (int64, int, error) {
 	}
 	return int64(math.Round(mbps * 125000)), gain, nil
 }
-func (f *session) speed(ctx context.Context, user, password string) error {
-	if user != "speed" {
+func (f *session) selectCongestionControl(ctx context.Context, user, password string) error {
+	if user != "speed" || strings.EqualFold(password, "bbr") {
+		if ep, ok := f.Conn.(interface{ SetCongestionControl(string) error }); ok {
+			return ep.SetCongestionControl("bbr")
+		}
 		return nil
 	}
 	rate, gain, err := parseSpeed(password, f.MaxMbps, f.Gain)

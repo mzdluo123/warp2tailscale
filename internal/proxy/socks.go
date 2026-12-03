@@ -85,6 +85,9 @@ func (f *session) socks(ctx context.Context) {
 		method = 2
 	} else if bytes.IndexByte(methods, 0) >= 0 {
 		method = 0
+		if err := f.selectCongestionControl(ctx, "", ""); err != nil {
+			method = 255
+		}
 	}
 	if _, err = f.Write([]byte{5, method}); err != nil || method == 255 {
 		return
@@ -99,7 +102,7 @@ func (f *session) socks(ctx context.Context) {
 			return
 		}
 		pass, err := field(f)
-		if err != nil || f.speed(ctx, string(user), string(pass)) != nil {
+		if err != nil || f.selectCongestionControl(ctx, string(user), string(pass)) != nil {
 			f.Write([]byte{1, 1})
 			return
 		}

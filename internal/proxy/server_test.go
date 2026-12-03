@@ -54,6 +54,10 @@ type recordingConn struct {
 	changes chan setting
 }
 
+func (c recordingConn) SetCongestionControl(cc string) error {
+	c.changes <- setting{key: cc}
+	return nil
+}
 func (c recordingConn) SetBrutal(k string, r int64, g int) error {
 	c.changes <- setting{k, r, g}
 	return nil
@@ -99,6 +103,17 @@ func serveTest(t *testing.T, s Server) fixture {
 	})
 	return f
 }
+func (f fixture) expectSetting(t *testing.T, want setting) {
+	t.Helper()
+	select {
+	case got := <-f.changes:
+		if got != want {
+			t.Fatalf("got setting %+v, want %+v", got, want)
+		}
+	default:
+		t.Fatalf("missing setting %+v", want)
+	}
+}
 func (f fixture) connect(t *testing.T) net.Conn {
 	t.Helper()
 	c, e := net.Dial("tcp", f.addr)
@@ -128,6 +143,7 @@ func TestCONNECT(t *testing.T) {
 	c := f.connect(t)
 	io.WriteString(c, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\nearly data")
 	expect(t, c, []byte("HTTP/1.1 200 Connection Established\r\n\r\nearly data"))
+	f.expectSetting(t, setting{key: "bbr"})
 	f.cancel()
 	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("shutdown: %v", err)
@@ -187,7 +203,7 @@ func TestHTTPReject(t *testing.T) {
 	for _, tc := range []struct {
 		host, auth string
 		status     int
-	}{{"1.1.1.1", "speed:101", 400}, {"1.1.1.1", "speed:fast", 400}, {"127.0.0.1", "", 502}, {"[::1]", "other:any", 502}} {
+	}{{"1.1.1.1", "speed:101", 400}, {"1.1.1.1", "speed:fast", 400}, {"127.0.0.1", "", 502}, {"127.0.0.1", "speed:BBR", 502}, {"[::1]", "other:any", 502}} {
 		c := f.connect(t)
 		fmt.Fprintf(c, "GET http://%s/ HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n", tc.host, tc.host, base64.StdEncoding.EncodeToString([]byte(tc.auth)))
 		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
@@ -198,12 +214,15 @@ func TestHTTPReject(t *testing.T) {
 			t.Error(resp.Status)
 		}
 		resp.Body.Close()
+		if tc.status == 502 {
+			f.expectSetting(t, setting{key: "bbr"})
+		}
 		c.Close()
 	}
 }
 func TestSOCKS(t *testing.T) {
 	f := serveTest(t, Server{DialTCP: echoDial, PeerID: func(context.Context, netip.AddrPort) string { return "device" }, MaxMbps: 500})
-	for _, auth := range []string{"", "other:bad", "speed:500", "speed:501"} {
+	for _, auth := range []string{"", "other:bad", "speed:BbR", "speed:500", "speed:501"} {
 		c := f.connect(t)
 		if auth == "" {
 			c.Write([]byte{5, 1, 0})
@@ -229,9 +248,14 @@ func TestSOCKS(t *testing.T) {
 		}
 		expect(t, c, []byte("test"))
 		c.Close()
+		want := setting{key: "bbr"}
+		if auth == "speed:500" {
+			want = setting{"device#speed=62500000", 62500000, 20}
+		}
+		f.expectSetting(t, want)
 	}
-	if len(f.changes) != 1 || <-f.changes != (setting{"device#speed=62500000", 62500000, 20}) {
-		t.Fatal("unexpected speed settings")
+	if len(f.changes) != 0 {
+		t.Fatal("invalid credentials changed the algorithm")
 	}
 	c := f.connect(t)
 	c.Write([]byte{5, 1, 1})

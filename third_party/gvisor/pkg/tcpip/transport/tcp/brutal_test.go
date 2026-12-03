@@ -108,16 +108,7 @@ func TestBrutalSetOnConnectedSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := protocolFromStack(st)
-	endpoint := func(cc string) *Endpoint {
-		e := newEndpoint(st, p, 0, new(waiter.Queue))
-		e.cc = tcpip.CongestionControlOption(cc)
-		e.setEndpointState(StateEstablished)
-		e.snd = &sender{ep: e}
-		e.snd.MaxPayloadSize = 1250
-		e.snd.cc = e.snd.initCongestionControl(e.cc)
-		return e
-	}
-	a, b := endpoint("bbr"), endpoint("brutal")
+	a, b := testConnectedSender(st, "bbr"), testConnectedSender(st, "brutal")
 	for _, e := range []*Endpoint{a, b} {
 		if err := e.SetBrutal("node#speed=62500000", 62500000, 25); err != nil {
 			t.Fatal(err)
@@ -157,5 +148,62 @@ func TestBrutalSetOnConnectedSender(t *testing.T) {
 	}
 	if len(p.brutalGroups) != 0 {
 		t.Fatal("groups leaked after close")
+	}
+}
+
+func testConnectedSender(st *stack.Stack, cc string) *Endpoint {
+	e := newEndpoint(st, protocolFromStack(st), 0, new(waiter.Queue))
+	e.cc = tcpip.CongestionControlOption(cc)
+	e.setEndpointState(StateEstablished)
+	e.snd = &sender{ep: e}
+	e.snd.MaxPayloadSize = 1250
+	e.snd.cc = e.snd.initCongestionControl(e.cc)
+	return e
+}
+
+func TestBrutalSwitchToBBR(t *testing.T) {
+	clock := faketime.NewManualClock()
+	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
+	defer st.Close()
+	if err := ConfigureBrutal(st, 125000, 20); err != nil {
+		t.Fatal(err)
+	}
+	p := protocolFromStack(st)
+	a, b := testConnectedSender(st, "brutal"), testConnectedSender(st, "brutal")
+	for _, e := range []*Endpoint{a, b} {
+		defer func() { e.setEndpointState(StateClose); e.Close() }()
+	}
+	a.snd.pacingTimer.init(clock, func() {})
+	a.snd.pacingTimer.enable(time.Second)
+	if err := a.SetCongestionControl("unknown"); err == nil {
+		t.Fatal("accepted unknown algorithm")
+	}
+	if err := a.SetCongestionControl("bbr"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.snd.cc.(*bbrController); !ok || a.cc != "bbr" {
+		t.Fatalf("controller %T, algorithm %q", a.snd.cc, a.cc)
+	}
+	if a.snd.pacingTimer.target != clock.NowMonotonic() {
+		t.Fatal("old pacing deadline survived switch")
+	}
+	if m, ok := b.BrutalMetrics(); !ok || m.Members != 1 {
+		t.Fatal(m)
+	}
+	prev := a.snd.cc
+	a.snd.SndCwnd = 123
+	if err := a.SetCongestionControl("bbr"); err != nil || a.snd.cc != prev || a.snd.SndCwnd != 123 {
+		t.Fatal("BBR selection reset sender state", err)
+	}
+	if err := b.SetCongestionControl("bbr"); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.brutalGroups) != 0 {
+		t.Fatal("group survived last member switching out")
+	}
+	for _, cc := range []string{"cubic", "reno"} {
+		if err := a.SetCongestionControl(cc); err != nil || string(a.cc) != cc {
+			t.Fatal(cc, err)
+		}
 	}
 }

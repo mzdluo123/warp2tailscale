@@ -27,7 +27,7 @@ const (
 	// maxSACKBlocks is the maximum number of distinct SACKBlocks the
 	// scoreboard will track. At capacity, existing blocks can still
 	// grow or merge.
-	maxSACKBlocks = 100
+	maxSACKBlocks = 512
 
 	// defaultBtreeDegree is set to 2 as btree.New(2) results in a 2-3-4
 	// tree.

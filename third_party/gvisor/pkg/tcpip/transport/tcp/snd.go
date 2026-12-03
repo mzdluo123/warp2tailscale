@@ -1380,6 +1380,9 @@ func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot) bool {
 	// Look for DSACK block.
 	hasDSACK := false
 	if checkDSACK(rcvdSeg) {
+		if b, ok := s.cc.(*brutalController); ok {
+			b.dsackReports++
+		}
 		dsackBlock := rcvdSeg.parsedOptions.SACKBlocks[0]
 		numDSACK := uint64(dsackBlock.End-dsackBlock.Start) / uint64(s.MaxPayloadSize)
 		// numDSACK can be zero when DSACK is sent for subsegments.

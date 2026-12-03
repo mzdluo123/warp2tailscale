@@ -4,6 +4,7 @@
 # W2_BENCH_CONFIG selects a local template for congestion and TCP settings.
 # W2_EGRESS selects warp/direct. W2_BRUTAL_MBPS selects a per-peer target.
 # W2_ONE_WAY_MS and W2_LOSS_PERCENT apply to both WAN directions.
+# W2_DOWN_LOSS_PERCENT and W2_UP_LOSS_PERCENT override loss per direction.
 # W2_MIN_MBPS gates mean application goodput after warmup.
 # W2_MIN_INTERVAL_MBPS gates the slowest measured interval (up to 10 seconds).
 # W2_MAX_PROCS and W2_RECEIVE_BYTES configure the full exit process.
@@ -17,6 +18,7 @@ if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
     W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
     W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
     W2_ONE_WAY_MS="${W2_ONE_WAY_MS:-90}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" \
+    W2_DOWN_LOSS_PERCENT="${W2_DOWN_LOSS_PERCENT:-}" W2_UP_LOSS_PERCENT="${W2_UP_LOSS_PERCENT:-}" \
     W2_MAX_PROCS="${W2_MAX_PROCS:-1}" W2_MIN_MBPS="${W2_MIN_MBPS:-0}" \
     W2_MIN_INTERVAL_MBPS="${W2_MIN_INTERVAL_MBPS:-0}" \
     W2_RECEIVE_BYTES="${W2_RECEIVE_BYTES:-4194304}" W2_WARP_BIN_DIR="${W2_WARP_BIN_DIR:-}" bash "$0" "$@"
@@ -79,9 +81,11 @@ client=(ip netns exec client)
 ethtool -K wan tx-udp-segmentation off
 "${client[@]}" ethtool -K wan tx-udp-segmentation off
 for dev in east west; do
+  loss=${W2_DOWN_LOSS_PERCENT:-${W2_LOSS_PERCENT:-5}}
+  if [[ $dev == west ]]; then loss=${W2_UP_LOSS_PERCENT:-${W2_LOSS_PERCENT:-5}}; fi
   "${router[@]}" ethtool -K "$dev" gro off
   "${router[@]}" tc qdisc add dev "$dev" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-  "${router[@]}" tc qdisc add dev "$dev" parent 1:3 handle 30: netem delay "${W2_ONE_WAY_MS:-90}ms" loss random "${W2_LOSS_PERCENT:-5}%" rate 1gbit limit 24000 seed "$seed"
+  "${router[@]}" tc qdisc add dev "$dev" parent 1:3 handle 30: netem delay "${W2_ONE_WAY_MS:-90}ms" loss random "${loss}%" rate 1gbit limit 24000 seed "$seed"
   "${router[@]}" tc filter add dev "$dev" parent 1: protocol ip prio 1 u32 match ip protocol 17 0xff flowid 1:3
   seed=$((seed+1))
 done

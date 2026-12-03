@@ -381,6 +381,7 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
 			timeRemaining := seg.xmitTime.Sub(rcvTime) + rc.RTT + rc.ReoWnd
 			if timeRemaining <= 0 {
 				if b, ok := rc.snd.cc.(*brutalController); ok && !seg.lost {
+					b.rackLossMarks++
 					b.record(0, rc.snd.pCount(seg, rc.snd.MaxPayloadSize))
 				}
 				seg.lost = true

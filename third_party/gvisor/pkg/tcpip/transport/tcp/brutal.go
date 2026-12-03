@@ -41,18 +41,20 @@ type brutalSlot struct {
 }
 
 type brutalController struct {
-	s            *sender
-	key          string
-	group        *brutalGroup
-	target, rate int64
-	gain         int
-	quiet        bool
-	lastLog      tcpip.MonotonicTime
-	ackPercent   int64
-	sackCredit   int
-	slots        [4]brutalSlot
-	start        tcpip.MonotonicTime
-	reserved     time.Duration
+	s             *sender
+	key           string
+	group         *brutalGroup
+	target, rate  int64
+	gain          int
+	quiet         bool
+	lastLog       tcpip.MonotonicTime
+	ackPercent    int64
+	sackCredit    int
+	rackLossMarks uint64
+	dsackReports  uint64
+	slots         [4]brutalSlot
+	start         tcpip.MonotonicTime
+	reserved      time.Duration
 }
 
 func newBrutal(s *sender) *brutalController {
@@ -122,7 +124,8 @@ func (b *brutalController) refresh() {
 	if !b.quiet && now.Sub(b.lastLog) >= time.Second {
 		b.lastLog = now
 		m := b.metrics()
-		log.Printf("cc=brutal peer=%q group_members=%d group_sent_bytes=%d target_bytes_per_second=%d pacing_bytes_per_second=%d ack_percent=%d cwnd=%d retransmits=%d", m.Peer, m.Members, m.SentBytes, m.Target, m.Rate, m.AckPercent, m.Cwnd, b.s.ep.stats.SendErrors.Retransmits.Value())
+		log.Printf("cc=brutal peer=%q group_members=%d group_sent_bytes=%d target_bytes_per_second=%d pacing_bytes_per_second=%d ack_percent=%d cwnd=%d retransmits=%d client_port=%d rack_loss_marks=%d dsack_reports=%d rto=%d", m.Peer, m.Members, m.SentBytes, m.Target, m.Rate, m.AckPercent, m.Cwnd, b.s.ep.stats.SendErrors.Retransmits.Value(),
+			b.s.ep.TransportEndpointInfo.ID.RemotePort, b.rackLossMarks, b.dsackReports, b.s.ep.stats.SendErrors.Timeouts.Value())
 	}
 }
 

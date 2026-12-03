@@ -48,6 +48,7 @@ import (
 	"tailscale.com/net/sockopts"
 	"tailscale.com/net/sockstats"
 	"tailscale.com/net/stun"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
@@ -155,6 +156,10 @@ type metrics struct {
 
 // A Conn routes UDP packets and actively manages a list of its endpoints.
 type Conn struct {
+	// Optional per-process underlay settings, immutable after construction.
+	bindIPv6      netip.Addr
+	redundantPeer netip.Addr
+
 	// This block mirrors the contents and field order of the Options
 	// struct. Initialized once at construction, then constant.
 
@@ -643,7 +648,23 @@ func NewConn(opts Options) (*Conn, error) {
 		return nil, errors.New("magicsock.Options.EventBus must be non-nil")
 	}
 
+	var bindIPv6, redundantPeer netip.Addr
+	if value := envknob.String("W2_BIND_IPV6"); value != "" {
+		ip, err := netip.ParseAddr(value)
+		if err != nil || !ip.Is6() || ip.Is4In6() || !ip.IsGlobalUnicast() {
+			return nil, fmt.Errorf("invalid W2_BIND_IPV6 %q", value)
+		}
+		bindIPv6 = ip
+	}
+	if value := envknob.String("W2_REDUNDANT_PEER"); value != "" {
+		ip, err := netip.ParseAddr(value)
+		if err != nil || !tsaddr.IsTailscaleIP(ip) {
+			return nil, fmt.Errorf("invalid W2_REDUNDANT_PEER %q", value)
+		}
+		redundantPeer = ip
+	}
 	c := newConn(opts.logf())
+	c.bindIPv6, c.redundantPeer = bindIPv6, redundantPeer
 	if !opts.ForceDiscoKey.IsZero() {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
 	}
@@ -1380,6 +1401,11 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		addAddr(ep, tailcfg.EndpointExplicitConf)
 	}
 
+	if c.bindIPv6.IsValid() {
+		if addr := c.pconn6.LocalAddr(); addr != nil && addr.AddrPort().Addr() == c.bindIPv6 {
+			addAddr(addr.AddrPort(), tailcfg.EndpointLocal)
+		}
+	}
 	if localAddr := c.pconn4.LocalAddr(); localAddr.IP.IsUnspecified() {
 		ips, loopback, err := netmon.LocalAddresses()
 		if err != nil {
@@ -1394,6 +1420,9 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 			ips = loopback
 		}
 		for _, ip := range ips {
+			if ip.Is6() && c.bindIPv6.IsValid() {
+				continue // The bound IPv6 socket was advertised with its own port.
+			}
 			addAddr(netip.AddrPortFrom(ip, uint16(localAddr.Port)), tailcfg.EndpointLocal)
 		}
 	} else {
@@ -3679,8 +3708,15 @@ func (c *Conn) listenPacket(network string, port uint16) (nettype.PacketConn, er
 		ctx = sockstats.WithSockStats(ctx, sockstats.LabelMagicsockConnUDP6, c.logf)
 	}
 	addr := net.JoinHostPort("", fmt.Sprint(port))
+	if network == "udp6" && c.bindIPv6.IsValid() {
+		addr = netip.AddrPortFrom(c.bindIPv6, port).String()
+	}
 	if c.testOnlyPacketListener != nil {
 		return nettype.MakePacketListenerWithNetIP(c.testOnlyPacketListener).ListenPacket(ctx, network, addr)
+	}
+	if network == "udp6" && c.bindIPv6.IsValid() {
+		// Let the host route this source address through its own interface.
+		return nettype.MakePacketListenerWithNetIP(&net.ListenConfig{}).ListenPacket(ctx, network, addr)
 	}
 	return nettype.MakePacketListenerWithNetIP(netns.Listener(c.logf, c.netMon)).ListenPacket(ctx, network, addr)
 }

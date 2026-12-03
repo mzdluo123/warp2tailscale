@@ -1049,6 +1049,23 @@ var (
 	errPingTooBig  = errors.New("ping size too big")
 )
 
+// alternateDirectPathLocked selects a recently verified path of the other
+// address family for one extra copy of a bulk WireGuard batch.
+func (de *endpoint) alternateDirectPathLocked(primary epAddr, now mono.Time) (alternate epAddr) {
+	var latest mono.Time
+	for ap, state := range de.endpointState {
+		candidate := epAddr{ap: ap}
+		if !candidate.isDirect() || ap.Addr().Is4() == primary.ap.Addr().Is4() || len(state.recentPongs) == 0 {
+			continue
+		}
+		at := state.recentPongs[state.recentPong].pongAt
+		if now.Sub(at) < time.Minute && at.After(latest) {
+			latest, alternate = at, candidate
+		}
+	}
+	return alternate
+}
+
 func (de *endpoint) send(buffs [][]byte, offset int) error {
 	de.mu.Lock()
 	if de.expired {
@@ -1068,6 +1085,10 @@ func (de *endpoint) send(buffs [][]byte, offset int) error {
 		if de.wantUDPRelayPathDiscoveryLocked(now) {
 			de.discoverUDPRelayPathsLocked(now)
 		}
+	}
+	var alternate epAddr
+	if de.c.redundantPeer.IsValid() && de.nodeAddr == de.c.redundantPeer && udpAddr.isDirect() && len(buffs) > 0 && len(buffs[0])-offset > 900 {
+		alternate = de.alternateDirectPathLocked(udpAddr, now)
 	}
 	de.noteTxActivityExtTriggerLocked(now)
 	de.lastSendAny = now
@@ -1116,6 +1137,24 @@ func (de *endpoint) send(buffs [][]byte, offset int) error {
 			} else {
 				de.c.metrics.outboundPacketsIPv6Total.Add(int64(len(buffs)))
 				de.c.metrics.outboundBytesIPv6Total.Add(int64(txBytes))
+			}
+		}
+
+		if alternate.ap.IsValid() {
+			if sent, _ := de.c.sendUDPBatch(alternate, buffs, offset); sent {
+				if alternate.ap.Addr().Is4() {
+					de.c.metrics.outboundPacketsIPv4Total.Add(int64(len(buffs)))
+					de.c.metrics.outboundBytesIPv4Total.Add(int64(txBytes))
+				} else {
+					de.c.metrics.outboundPacketsIPv6Total.Add(int64(len(buffs)))
+					de.c.metrics.outboundBytesIPv6Total.Add(int64(txBytes))
+				}
+				if update := de.c.connCounter.Load(); update != nil {
+					update(0, netip.AddrPortFrom(de.nodeAddr, 0), alternate.ap, len(buffs), txBytes, false)
+				}
+				if err != nil && !derpAddr.IsValid() {
+					return nil
+				}
 			}
 		}
 

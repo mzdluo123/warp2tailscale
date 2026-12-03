@@ -687,3 +687,19 @@ func Test_endpoint_handlePongConnLocked(t *testing.T) {
 		})
 	}
 }
+
+func TestAlternateDirectPath(t *testing.T) {
+	now := mono.Now()
+	primary := epAddr{ap: netip.MustParseAddrPort("192.0.2.1:1234")}
+	alternate := netip.MustParseAddrPort("[2001:db8::1]:1234")
+	de := &endpoint{endpointState: map[netip.AddrPort]*endpointState{
+		primary.ap: {recentPongs: []pongReply{{pongAt: now}}},
+		alternate:  {recentPongs: []pongReply{{pongAt: now.Add(-time.Second)}}},
+	}}
+	if got := de.alternateDirectPathLocked(primary, now); got.ap != alternate {
+		t.Fatalf("selected %v, want %v", got, alternate)
+	}
+	if got := de.alternateDirectPathLocked(primary, now.Add(time.Minute)); got.ap.IsValid() {
+		t.Fatalf("selected expired path %v", got)
+	}
+}

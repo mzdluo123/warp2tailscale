@@ -11,6 +11,8 @@ import (
 	"github.com/quic-go/quic-go/quicvarint"
 	"tailscale.com/net/packet"
 	"tailscale.com/tsnet"
+
+	"warp2tailscale/internal/exit"
 )
 
 func TestExitQUIC443(t *testing.T) {
@@ -105,7 +107,7 @@ func TestQUICClientLongHeader(t *testing.T) {
 		{"length beyond datagram", testQUICLongHeader(0xe0, quic.Version1, false)[:27], false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isQUICClientLongHeader(tc.data); got != tc.want {
+			if got := exit.IsQUICClientLongHeader(tc.data); got != tc.want {
 				t.Fatalf("detected QUIC=%t, want %t", got, tc.want)
 			}
 		})

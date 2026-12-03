@@ -1,0 +1,239 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSpeed(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		rate  int64
+		gain  int
+	}{
+		{".5@.5", 62500, 5}, {"500", 62500000, 23}, {"12.5", 1562500, 23}, {"500K", 62500, 23}, {"500KBPS@0.5", 62500, 5},
+		{"1m", 125000, 23}, {"2Mbps", 250000, 23}, {"0.001g", 125000, 23}, {"1GbPs@8.0", 125000000, 80}, {"500@2.5", 62500000, 25},
+	} {
+		r, g, e := parseSpeed(tc.input, 1000, 23)
+		if e != nil || r != tc.rate || g != tc.gain {
+			t.Errorf("%q: %d %d %v", tc.input, r, g, e)
+		}
+	}
+	for _, s := range []string{"", "0", "499k", "1.001g", "NaN", "Inf", "+1", "1e2", "12mb", "500@", "10@2.55", "10@0.4", "10@8.1", "10@2@2", " 12"} {
+		if _, _, err := parseSpeed(s, 1000, 0); err == nil {
+			t.Errorf("accepted %q", s)
+		}
+	}
+	if r, g, e := parseSpeed("1000g", 0, 0); r != 125000000000 || g != 20 || e != nil {
+		t.Fatal(r, g, e)
+	}
+}
+
+type setting struct {
+	key  string
+	rate int64
+	gain int
+}
+type recordingListener struct {
+	net.Listener
+	changes chan setting
+}
+type recordingConn struct {
+	*net.TCPConn
+	changes chan setting
+}
+
+func (c recordingConn) SetBrutal(k string, r int64, g int) error {
+	c.changes <- setting{k, r, g}
+	return nil
+}
+func (l recordingListener) Accept() (net.Conn, error) {
+	c, e := l.Listener.Accept()
+	if e != nil {
+		return nil, e
+	}
+	return recordingConn{c.(*net.TCPConn), l.changes}, nil
+}
+
+type fixture struct {
+	addr    string
+	cancel  context.CancelFunc
+	changes chan setting
+}
+
+func serveTest(t *testing.T, s Server) fixture {
+	t.Helper()
+	ln, e := net.Listen("tcp4", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	f := fixture{ln.Addr().String(), cancel, make(chan setting, 16)}
+	if s.Ready == nil {
+		s.Ready = func() bool { return true }
+	}
+	s.ListenPacket = net.ListenPacket
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx, recordingListener{ln, f.changes}) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("proxy did not stop")
+		}
+	})
+	return f
+}
+func (f fixture) connect(t *testing.T) net.Conn {
+	t.Helper()
+	c, e := net.Dial("tcp", f.addr)
+	if e != nil {
+		t.Fatal(e)
+	}
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+func expect(t *testing.T, r io.Reader, want []byte) {
+	t.Helper()
+	b, err := readBytes(r, len(want))
+	if err != nil || !bytes.Equal(b, want) {
+		t.Fatalf("got %x (%v), want %x", b, err, want)
+	}
+}
+
+func echoDial(context.Context, netip.AddrPort) (net.Conn, error) {
+	c, u := net.Pipe()
+	go func() { defer u.Close(); io.Copy(u, u) }()
+	return c, nil
+}
+
+func TestCONNECT(t *testing.T) {
+	f := serveTest(t, Server{DialTCP: echoDial})
+	c := f.connect(t)
+	io.WriteString(c, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\nearly data")
+	expect(t, c, []byte("HTTP/1.1 200 Connection Established\r\n\r\nearly data"))
+	f.cancel()
+	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("shutdown: %v", err)
+	}
+}
+
+func TestHTTPForward(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	f := serveTest(t, Server{DialTCP: func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+		if dst.String() != "1.1.1.1:80" {
+			return nil, fmt.Errorf("wrong target %s", dst)
+		}
+		c, u := net.Pipe()
+		go func() {
+			defer u.Close()
+			req, err := http.ReadRequest(bufio.NewReader(u))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if req.RequestURI != "/path?q=1" || req.Host != "1.1.1.1" {
+				t.Error(req.RequestURI, req.Host)
+			}
+			for _, h := range []string{"Proxy-Authorization", "Keep-Alive", "X-Hop", "Proxy-Connection", "TE", "Upgrade", "Trailers"} {
+				if req.Header.Get(h) != "" {
+					t.Errorf("leaked %s", h)
+				}
+			}
+			body, err := io.ReadAll(req.Body)
+			if err != nil || string(body) != "abc" {
+				t.Error(string(body), err)
+			}
+			io.WriteString(u, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\none")
+			<-release
+			io.WriteString(u, "two")
+		}()
+		return c, nil
+	}, MaxMbps: 1000})
+	c := f.connect(t)
+	fmt.Fprintf(c, "POST http://1.1.1.1/path?q=1 HTTP/1.1\r\nHost: elsewhere\r\nContent-Length: 3\r\nProxy-Authorization: Basic %s\r\nConnection: X-Hop, Keep-Alive\r\nX-Hop: hidden\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nTrailers: hidden\r\nProxy-Connection: keep-alive\r\n\r\nabc", base64.StdEncoding.EncodeToString([]byte("speed:12.5@2.5")))
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	expect(t, resp.Body, []byte("one"))
+	if got := <-f.changes; got != (setting{"127.0.0.1#speed=1562500", 1562500, 25}) {
+		t.Fatal(got)
+	}
+}
+func TestHTTPReject(t *testing.T) {
+	f := serveTest(t, Server{MaxMbps: 100, DialTCP: func(context.Context, netip.AddrPort) (net.Conn, error) {
+		t.Error("dialed rejected target")
+		return nil, errors.New("unexpected dial")
+	}})
+	for _, tc := range []struct {
+		host, auth string
+		status     int
+	}{{"1.1.1.1", "speed:101", 400}, {"1.1.1.1", "speed:fast", 400}, {"127.0.0.1", "", 502}, {"[::1]", "other:any", 502}} {
+		c := f.connect(t)
+		fmt.Fprintf(c, "GET http://%s/ HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n", tc.host, tc.host, base64.StdEncoding.EncodeToString([]byte(tc.auth)))
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != tc.status {
+			t.Error(resp.Status)
+		}
+		resp.Body.Close()
+		c.Close()
+	}
+}
+func TestSOCKS(t *testing.T) {
+	f := serveTest(t, Server{DialTCP: echoDial, PeerID: func(context.Context, netip.AddrPort) string { return "device" }, MaxMbps: 500})
+	for _, auth := range []string{"", "other:bad", "speed:500", "speed:501"} {
+		c := f.connect(t)
+		if auth == "" {
+			c.Write([]byte{5, 1, 0})
+			expect(t, c, []byte{5, 0})
+		} else {
+			c.Write([]byte{5, 2, 0, 2})
+			expect(t, c, []byte{5, 2})
+			user, pass, _ := strings.Cut(auth, ":")
+			msg := append([]byte{1, byte(len(user))}, user...)
+			msg = append(msg, byte(len(pass)))
+			c.Write(append(msg, pass...))
+			if auth == "speed:501" {
+				expect(t, c, []byte{1, 1})
+				continue
+			}
+			expect(t, c, []byte{1, 0})
+		}
+		msg := appendAddress([]byte{5, 1, 0}, netip.MustParseAddrPort("[2606:4700:4700::1111]:443"))
+		c.Write(append(msg, "test"...))
+		expect(t, c, []byte{5, 0, 0})
+		if _, err := readTarget(c); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, c, []byte("test"))
+		c.Close()
+	}
+	if len(f.changes) != 1 || <-f.changes != (setting{"device#speed=62500000", 62500000, 20}) {
+		t.Fatal("unexpected speed settings")
+	}
+	c := f.connect(t)
+	c.Write([]byte{5, 1, 1})
+	expect(t, c, []byte{5, 255})
+}

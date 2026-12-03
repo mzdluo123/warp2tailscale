@@ -11,6 +11,11 @@ tailscale:
   tcp_send_buffer_bytes: 0  # 131072 for the 384-stream WAN benchmark in docs/single-core.md
 egress:
   mode: warp  # warp / direct; omit the warp section in direct mode
+proxy:
+  enabled: false
+  listen: ":1080"
+  max_brutal_mbps: 1000  # 0 uses the global ceiling of 1,000,000 Mbps
+  idle_timeout: 5m  # SOCKS5 UDP association; 0 uses 5m
 warp:
   config_path: ./state/warp/config.json
   transport: masque-h3

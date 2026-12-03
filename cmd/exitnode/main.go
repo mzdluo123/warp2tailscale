@@ -9,6 +9,8 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
@@ -20,6 +22,8 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
+
+	"warp2tailscale/internal/proxy"
 )
 
 const (
@@ -28,6 +32,12 @@ const (
 )
 
 type config struct {
+	Proxy struct {
+		Enabled     bool
+		Listen      string
+		MaxMbps     float64       `yaml:"max_brutal_mbps"`
+		IdleTimeout time.Duration `yaml:"idle_timeout"`
+	}
 	Egress struct {
 		Mode string
 	}
@@ -82,6 +92,7 @@ type config struct {
 func load(path string) (config, error) {
 	var cfg config
 	cfg.Policy.BlockQUIC443 = true
+	cfg.Proxy.Listen = ":1080"
 	f, e := os.Open(path)
 	if e != nil {
 		return cfg, e
@@ -118,6 +129,25 @@ func (cfg config) validate() error {
 		return fmt.Errorf("unsupported egress.mode %q (expected warp or direct)", cfg.Egress.Mode)
 	}
 
+	if cfg.Proxy.Enabled {
+		host, port, err := net.SplitHostPort(cfg.Proxy.Listen)
+		n, perr := strconv.ParseUint(port, 10, 16)
+		if err != nil || perr != nil || n == 0 {
+			return errors.New("proxy.listen requires a valid TCP port")
+		}
+		if host != "" {
+			ip, err := netip.ParseAddr(host)
+			if err != nil || !(ip.IsUnspecified() || tsaddr.IsTailscaleIP(ip)) {
+				return errors.New("proxy.listen requires a Tailnet IP or wildcard")
+			}
+		}
+	}
+	if m := cfg.Proxy.MaxMbps; m != 0 && !(m >= 0.5 && m <= 1e6) {
+		return errors.New("proxy.max_brutal_mbps must be 0 or 0.5..1000000")
+	}
+	if cfg.Proxy.IdleTimeout < 0 {
+		return errors.New("proxy.idle_timeout must be nonnegative")
+	}
 	if cfg.TCP.ShutdownGrace < 0 {
 		return errors.New("tcp.shutdown_grace_period must be nonnegative")
 	}
@@ -141,14 +171,16 @@ func (cfg config) validate() error {
 			return fmt.Errorf("TCP buffer must be 0 or 4096..67108864 bytes (got %d)", size)
 		}
 	}
+	if cfg.Congestion.Type == "brutal" || cfg.Proxy.Enabled {
+		if g := cfg.Congestion.Brutal.Gain; g != nil && (!(*g >= .5 && *g <= 8) || math.Round(*g*10) != *g*10) {
+			return errors.New("brutal.cwnd_gain must be 0.5..8.0 in tenths")
+		}
+	}
 	switch cfg.Congestion.Type {
 	case "brutal":
 		b := cfg.Congestion.Brutal
 		if !(b.Target >= .5 && b.Target <= 1e6) {
 			return errors.New("brutal.target_mbps_per_peer must be 0.5..1000000")
-		}
-		if b.Gain != nil && (!(*b.Gain >= .5 && *b.Gain <= 8) || math.Round(*b.Gain*10) != *b.Gain*10) {
-			return errors.New("brutal.cwnd_gain must be 0.5..8.0 in tenths")
 		}
 	case "bbr", "cubic", "reno":
 		if cfg.Congestion.Profile != "standard" {
@@ -212,6 +244,7 @@ func run(ctx context.Context, cfg config) error {
 	if backend.close != nil {
 		defer backend.close()
 	}
+	var proxyDone chan error
 	defer func() {
 		if ctx.Err() != nil {
 			count := s.BeginExitTCPShutdown()
@@ -224,6 +257,9 @@ func run(ctx context.Context, cfg config) error {
 			time.Sleep(grace)
 		}
 		stopFlows()
+		if proxyDone != nil {
+			<-proxyDone
+		}
 	}()
 	registerEgressHandlers(flowCtx, cfg, s, backend)
 	if _, e = s.Up(ctx); e != nil {
@@ -240,8 +276,40 @@ func run(ctx context.Context, cfg config) error {
 	}
 	watchTestCC(ctx, s)
 	log.Printf("advertised exit routes hostname=%s egress=%s cc=%s", cfg.Tailscale.Hostname, cfg.egressMode(), cfg.Congestion.Type)
-	<-ctx.Done()
-	return nil
+	if cfg.Proxy.Enabled {
+		ln, err := s.Listen("tcp", cfg.Proxy.Listen)
+		if err != nil {
+			return err
+		}
+		server := proxy.Server{
+			DialTCP:      backend.dialTCP,
+			DialUDP:      backend.dialUDP,
+			Ready:        backend.ready,
+			ListenPacket: s.ListenPacket,
+			PeerID: func(ctx context.Context, src netip.AddrPort) string {
+				peer, err := lc.WhoIsProto(ctx, "tcp", src.String())
+				if err == nil && peer.Node != nil {
+					return string(peer.Node.StableID)
+				}
+				return ""
+			},
+			MaxMbps:     cfg.Proxy.MaxMbps,
+			Gain:        gain,
+			IdleTimeout: cfg.Proxy.IdleTimeout,
+			DNSOnly:     cfg.Policy.UDP == "dns-only",
+			BlockQUIC:   cfg.Policy.BlockQUIC443,
+			Quiet:       cfg.Logging.QuietFlows,
+		}
+		proxyDone = make(chan error, 1)
+		go func() { defer close(proxyDone); proxyDone <- server.Serve(flowCtx, ln) }()
+		log.Printf("Tailnet HTTP/SOCKS5 proxy listening on %s", ln.Addr())
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-proxyDone:
+		return err
+	}
 }
 func main() {
 	path := flag.String("config", "config.example.yaml", "YAML configuration")

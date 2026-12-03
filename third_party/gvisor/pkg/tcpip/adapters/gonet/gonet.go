@@ -735,3 +735,12 @@ func (c *TCPConn) BrutalMetrics() (tcp.BrutalMetrics, bool) {
 	}
 	return ep.BrutalMetrics()
 }
+
+// SetBrutal sets the pacing group, payload bytes per second and cwnd gain in tenths.
+func (c *TCPConn) SetBrutal(key string, rate int64, gain int) error {
+	ep, ok := c.ep.(*tcp.Endpoint)
+	if !ok {
+		return errors.New("expected TCP endpoint")
+	}
+	return ep.SetBrutal(key, rate, gain)
+}

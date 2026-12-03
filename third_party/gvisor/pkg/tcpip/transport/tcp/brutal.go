@@ -18,13 +18,20 @@ import (
 // ConfigureBrutal sets the payload delivery target in bytes/s and cwnd gain
 // in tenths. Groups belong to this stack and live until the last socket leaves.
 func ConfigureBrutal(st *stack.Stack, rate int64, gain int) error {
-	if rate < 62500 || rate > 125000000000 || gain < 5 || gain > 80 {
-		return fmt.Errorf("invalid Brutal rate %d bytes/s or gain %d/10", rate, gain)
+	if err := validateBrutal(rate, gain); err != nil {
+		return err
 	}
 	p := protocolFromStack(st)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.brutalRate, p.brutalGain = rate, gain
+	return nil
+}
+
+func validateBrutal(rate int64, gain int) error {
+	if rate < 62500 || rate > 125000000000 || gain < 5 || gain > 80 {
+		return fmt.Errorf("invalid Brutal rate %d bytes/s or gain %d/10", rate, gain)
+	}
 	return nil
 }
 
@@ -111,6 +118,30 @@ func (e *Endpoint) BindBrutalPeer(key string) {
 			b.join(key)
 		}
 	}
+}
+
+// SetBrutal changes this connected sender's pacing group and target.
+func (e *Endpoint) SetBrutal(key string, rate int64, gain int) error {
+	if err := validateBrutal(rate, gain); err != nil {
+		return err
+	}
+	e.LockUser()
+	defer e.UnlockUser()
+	if !e.EndpointState().connected() || e.snd == nil || e.closed {
+		return fmt.Errorf("Brutal requires a connected sender")
+	}
+	if old, ok := e.snd.cc.(*brutalController); ok {
+		old.leave()
+	}
+	b := &brutalController{s: e.snd, lastLog: e.stack.Clock().NowMonotonic()}
+	b.join(key)
+	b.target, b.gain = rate, gain
+	e.snd.cc, e.cc, e.brutalPeer = b, "brutal", key
+	b.refresh()
+	if e.snd.pacingTimer.enabled() {
+		e.snd.pacingTimer.enable(0)
+	}
+	return nil
 }
 
 func (b *brutalController) refresh() {

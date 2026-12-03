@@ -15,6 +15,7 @@
 package tcp
 
 import (
+	"math"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -303,21 +304,22 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	//   RACK.rtt_seq = SND.NXT
 	//   RACK.reo_wnd_persist = 16
 	if dsackSeen {
-		rc.ReoWndIncr++
-		dsackSeen = false
+		if rc.ReoWndIncr < math.MaxUint8 {
+			rc.ReoWndIncr++
+		}
 		rc.RTTSeq = snd.SndNxt
 		rc.ReoWndPersist = tcpRACKRecoveryThreshold
-	} else if rc.exitedRecovery {
+	} else if rc.exitedRecovery && rc.ReoWndPersist > 0 {
 		// Else if exiting loss recovery:
 		//   RACK.reo_wnd_persist -= 1
 		//   If RACK.reo_wnd_persist <= 0:
 		//      RACK.reo_wnd_incr = 1
 		rc.ReoWndPersist--
-		if rc.ReoWndPersist <= 0 {
+		if rc.ReoWndPersist == 0 {
 			rc.ReoWndIncr = 1
 		}
-		rc.exitedRecovery = false
 	}
+	rc.exitedRecovery = false
 
 	// Reorder window is zero during loss recovery, or when the number of
 	// DUPACKs exceeds the classic DUPACKthreshold.

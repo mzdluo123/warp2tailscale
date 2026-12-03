@@ -142,3 +142,32 @@ func TestBBRSelectiveDeliveryAcrossRTO(t *testing.T) {
 	block = header.SACKBlock{Start: base.Add(6 * mss), End: base.Add(7 * mss)}
 	check(mss, func() { s.insertSACK(block) })
 }
+
+func TestRACKRepeatedDSACK(t *testing.T) {
+	s := &sender{}
+	s.rc.init(s, 0)
+	s.rc.minRTT = 100 * time.Millisecond
+	s.rtt.SRTT = 150 * time.Millisecond
+	for i := 0; i < 300; i++ {
+		s.SndUna = s.SndNxt
+		s.SndNxt++
+		s.rc.setDSACKSeen(true)
+		s.rc.exitRecovery()
+		s.rc.updateRACKReorderWindow()
+		if s.rc.ReoWnd == 0 {
+			t.Fatalf("DSACK round %d reset reorder window", i)
+		}
+	}
+	s.rc.setDSACKSeen(false)
+	s.rc.updateRACKReorderWindow()
+	if s.rc.ReoWndPersist != tcpRACKRecoveryThreshold {
+		t.Fatalf("ordinary ACK consumed recovery budget: %d", s.rc.ReoWndPersist)
+	}
+	for i := 0; i < tcpRACKRecoveryThreshold; i++ {
+		s.rc.exitRecovery()
+		s.rc.updateRACKReorderWindow()
+	}
+	if s.rc.ReoWndIncr != 1 || s.rc.ReoWndPersist != 0 {
+		t.Fatalf("recovery budget expired with multiplier %d, budget %d", s.rc.ReoWndIncr, s.rc.ReoWndPersist)
+	}
+}

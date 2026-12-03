@@ -1811,13 +1811,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		if !s.FastRecovery.Active {
 			s.cc.Update(originalOutstanding-s.Outstanding, bestRTT)
 			if s.FastRecovery.Last.LessThan(s.SndUna) {
-				s.state = tcpip.Open
 				// Update RACK when we are exiting fast or RTO
 				// recovery as described in the RFC
 				// draft-ietf-tcpm-rack-08 Section-7.2 Step 4.
-				if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
+				if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 && s.inRecovery() {
 					s.rc.exitRecovery()
 				}
+				s.state = tcpip.Open
 				s.reorderTimer.disable()
 			}
 		}

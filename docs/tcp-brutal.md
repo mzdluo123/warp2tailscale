@@ -101,3 +101,7 @@ direct 出口，Brutal 目标 120 Mbit/s，RACK 开启，使用 16 MiB 发送缓
 - `W2_REDUNDANT_PEER` 指定一个客户端的主 Tailscale IP。向这个客户端发送大包时，如果另一地址族的直连路径在最近一分钟响应过探测，就额外发一份相同的 WireGuard 密文。接收端沿用原版 Tailscale。两条路径都可用时，大流量下载的出口线速带宽开销可接近单发的两倍。
 
 在长 RTT 链路上，同时检查客户端 ACK 的窗口缩放值、实际通告窗口、服务端发送缓冲和应用有效吞吐。以 380 ms RTT 为例，80 Mbit/s 对应约 3.8 MB 在途数据，乱序与补洞还会占用接收缓冲。512 个 SACK 区间描述不连续的字节范围，每个范围可包含许多段。DSACK 帮助 RACK 调整等待乱序的时间；TLP 用探测包恢复尾部丢包后的确认反馈。两者均保留标准的超时重传回退。
+
+## 公网单流与 Windows 乱序恢复
+
+在 s2 的原版 Tailscale IPv4 直连上，分别对照了 Brutal 速率补偿与发送批次。记录包含 Windows、Linux 的应用吞吐与 CPU，以及用 Windows 内外两层抓包核对的 SACK 区间、补洞耗时和 WireGuard 大包丢失。[实验结果与可复测数据](research/2026-12-03-tcp/README.md)

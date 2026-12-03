@@ -1,0 +1,1610 @@
+[
+  {
+    "elapsed": 125.00808689999394,
+    "ttfb": 2.271995399991283,
+    "body_bytes": 121667315,
+    "mbps": 7.78620442994754,
+    "python_cpu_seconds": 0.171875,
+    "estats": {
+      "enable_status": 5,
+      "read_status": 0,
+      "available": false
+    },
+    "samples": [
+      [
+        10.0049,
+        4095731
+      ],
+      [
+        20.001,
+        9928435
+      ],
+      [
+        30.0042,
+        18759411
+      ],
+      [
+        40.0043,
+        29916915
+      ],
+      [
+        50.0053,
+        37306099
+      ],
+      [
+        60.001,
+        43400947
+      ],
+      [
+        70.0065,
+        56737523
+      ],
+      [
+        80.0062,
+        67616499
+      ],
+      [
+        90.0065,
+        80281331
+      ],
+      [
+        100.013,
+        91045619
+      ],
+      [
+        110.0035,
+        105758451
+      ],
+      [
+        120.0076,
+        116260595
+      ],
+      [
+        125.0081,
+        121667315
+      ]
+    ],
+    "name": "winI",
+    "utc": "2026-12-03T15:52:24.463313+00:00",
+    "target_mbps": 40,
+    "compensation": true,
+    "cpu_interval_s": 132.06141777400626,
+    "server_cpu_seconds": 31.810173,
+    "client_tailscaled_cpu_seconds": 20.484375,
+    "direct_ping_ms": 182.0,
+    "source_port": 54543,
+    "batch": "default",
+    "inner": {
+      "tcp_payload": 313548334,
+      "repeated_payload": 187514622,
+      "beyond_window_bytes": 1024,
+      "already_sacked_bytes": 1122430,
+      "first_island_next_ack_eligible_reported": {
+        "below48": [
+          6502,
+          6502
+        ],
+        "at48": [
+          58479,
+          0
+        ]
+      },
+      "stall_start_window_bytes_p50": 2096896,
+      "acks": 270722,
+      "max_ranges": 48,
+      "acks_at_48": 179885,
+      "zero_window_acks": 0,
+      "min_window_bytes": 64256,
+      "median_window_bytes": 4193024,
+      "p95_sack_span_bytes": 4161280,
+      "qualified_stalls": 306,
+      "stall_ms_p50": 233.402,
+      "fill_to_ack_ms_p50": 0.0764,
+      "ack_advance_bytes_p50": 33048,
+      "dumpcap_received": 541467,
+      "dumpcap_dropped": 0
+    },
+    "outer": {
+      "large_tx": 304031,
+      "large_unmatched_rx": 48265,
+      "rx_missing_tx": 0,
+      "oversized_tx": 0,
+      "active_ms_p50": 5,
+      "active_ms_p99": 13,
+      "max_per_ms": 25,
+      "batches_tx_missing": {
+        "1-2": [
+          10731,
+          1608
+        ],
+        "6+": [
+          202296,
+          32439
+        ],
+        "3-5": [
+          91004,
+          14218
+        ]
+      },
+      "missing_run_p95": 2,
+      "missing_run_max": 15,
+      "dumpcap_received": 270690,
+      "dumpcap_dropped": 0
+    }
+  },
+  {
+    "elapsed": 125.00423670001328,
+    "ttfb": 1.8569329000019934,
+    "body_bytes": 61669107,
+    "mbps": 3.9466890804985617,
+    "python_cpu_seconds": 0.140625,
+    "estats": {
+      "enable_status": 5,
+      "read_status": 0,
+      "available": false
+    },
+    "samples": [
+      [
+        10.0147,
+        4439795
+      ],
+      [
+        20.0097,
+        11730675
+      ],
+      [
+        30.0099,
+        17301235
+      ],
+      [
+        40.0019,
+        22445811
+      ],
+      [
+        50.0042,
+        28180211
+      ],
+      [
+        60.0107,
+        31719155
+      ],
+      [
+        70.0051,
+        35929843
+      ],
+      [
+        80.0051,
+        41598707
+      ],
+      [
+        90.0017,
+        45104883
+      ],
+      [
+        100.0022,
+        48824051
+      ],
+      [
+        110.0016,
+        54738675
+      ],
+      [
+        120.0052,
+        56278771
+      ],
+      [
+        125.0042,
+        61669107
+      ]
+    ],
+    "name": "winJ",
+    "utc": "2026-12-03T15:54:45.972608+00:00",
+    "target_mbps": 40,
+    "compensation": false,
+    "cpu_interval_s": 129.82433013999253,
+    "server_cpu_seconds": 21.046555000000012,
+    "client_tailscaled_cpu_seconds": 12.90625,
+    "direct_ping_ms": 182.0,
+    "source_port": 56978,
+    "batch": "default",
+    "inner": {
+      "tcp_payload": 173934604,
+      "repeated_payload": 108513830,
+      "beyond_window_bytes": 0,
+      "already_sacked_bytes": 0,
+      "first_island_next_ack_eligible_reported": {
+        "below48": [
+          3461,
+          3461
+        ],
+        "at48": [
+          31115,
+          0
+        ]
+      },
+      "stall_start_window_bytes_p50": 2095872,
+      "acks": 153580,
+      "max_ranges": 48,
+      "acks_at_48": 101950,
+      "zero_window_acks": 0,
+      "min_window_bytes": 64256,
+      "median_window_bytes": 2096896,
+      "p95_sack_span_bytes": 4161682,
+      "qualified_stalls": 179,
+      "stall_ms_p50": 546.4015,
+      "fill_to_ack_ms_p50": 0.1308,
+      "ack_advance_bytes_p50": 37648,
+      "dumpcap_received": 312771,
+      "dumpcap_dropped": 0
+    },
+    "outer": {
+      "large_tx": 168159,
+      "large_unmatched_rx": 26173,
+      "rx_missing_tx": 0,
+      "oversized_tx": 0,
+      "active_ms_p50": 5,
+      "active_ms_p99": 11,
+      "max_per_ms": 19,
+      "batches_tx_missing": {
+        "1-2": [
+          7325,
+          1149
+        ],
+        "6+": [
+          66814,
+          10528
+        ],
+        "3-5": [
+          94020,
+          14496
+        ]
+      },
+      "missing_run_p95": 2,
+      "missing_run_max": 9,
+      "dumpcap_received": 156541,
+      "dumpcap_dropped": 0
+    }
+  },
+  {
+    "elapsed": 125.00852859998122,
+    "ttfb": 3.368441400001757,
+    "body_bytes": 40287987,
+    "mbps": 2.5782552567381267,
+    "python_cpu_seconds": 0.109375,
+    "estats": {
+      "enable_status": 5,
+      "read_status": 0,
+      "available": false
+    },
+    "samples": [
+      [
+        10.0012,
+        1490675
+      ],
+      [
+        20.0148,
+        6815475
+      ],
+      [
+        30.006,
+        13909747
+      ],
+      [
+        40.0053,
+        18775795
+      ],
+      [
+        50.013,
+        21823219
+      ],
+      [
+        60.0065,
+        24100595
+      ],
+      [
+        70.0032,
+        24887027
+      ],
+      [
+        80.0038,
+        26951411
+      ],
+      [
+        90.0035,
+        27672307
+      ],
+      [
+        100.0005,
+        32128755
+      ],
+      [
+        110.014,
+        36683507
+      ],
+      [
+        120.0039,
+        40140531
+      ],
+      [
+        125.0085,
+        40287987
+      ]
+    ],
+    "name": "winK",
+    "utc": "2026-12-03T15:57:04.503714+00:00",
+    "target_mbps": 40,
+    "compensation": false,
+    "cpu_interval_s": 129.688184884988,
+    "server_cpu_seconds": 8.729096999999996,
+    "client_tailscaled_cpu_seconds": 7.140625,
+    "direct_ping_ms": 182.0,
+    "source_port": 57152,
+    "batch": "default",
+    "inner": {
+      "tcp_payload": 87419696,
+      "repeated_payload": 44965826,
+      "beyond_window_bytes": 0,
+      "already_sacked_bytes": 0,
+      "first_island_next_ack_eligible_reported": {
+        "below48": [
+          2442,
+          2442
+        ],
+        "at48": [
+          17311,
+          0
+        ]
+      },
+      "stall_start_window_bytes_p50": 1048320,
+      "acks": 76651,
+      "max_ranges": 48,
+      "acks_at_48": 40742,
+      "zero_window_acks": 0,
+      "min_window_bytes": 64256,
+      "median_window_bytes": 2096896,
+      "p95_sack_span_bytes": 2045736,
+      "qualified_stalls": 133,
+      "stall_ms_p50": 548.8412,
+      "fill_to_ack_ms_p50": 0.1359,
+      "ack_advance_bytes_p50": 60356,
+      "dumpcap_received": 153266,
+      "dumpcap_dropped": 0
+    },
+    "outer": {
+      "large_tx": 82719,
+      "large_unmatched_rx": 12453,
+      "rx_missing_tx": 0,
+      "oversized_tx": 0,
+      "active_ms_p50": 5,
+      "active_ms_p99": 11,
+      "max_per_ms": 18,
+      "batches_tx_missing": {
+        "1-2": [
+          2883,
+          421
+        ],
+        "3-5": [
+          45805,
+          6846
+        ],
+        "6+": [
+          34031,
+          5186
+        ]
+      },
+      "missing_run_p95": 2,
+      "missing_run_max": 33,
+      "dumpcap_received": 76723,
+      "dumpcap_dropped": 0
+    }
+  },
+  {
+    "elapsed": 125.01480899998569,
+    "ttfb": 1.1999820999917574,
+    "body_bytes": 39681779,
+    "mbps": 2.5393330161392025,
+    "python_cpu_seconds": 0.109375,
+    "estats": {
+      "enable_status": 5,
+      "read_status": 0,
+      "available": false
+    },
+    "samples": [
+      [
+        10.0119,
+        2506483
+      ],
+      [
+        20.0022,
+        8224499
+      ],
+      [
+        30.0078,
+        14221043
+      ],
+      [
+        40.0111,
+        19119859
+      ],
+      [
+        50.0061,
+        19250931
+      ],
+      [
+        60.0004,
+        22150899
+      ],
+      [
+        70.0028,
+        24329971
+      ],
+      [
+        80.0034,
+        27131635
+      ],
+      [
+        90.0114,
+        29622003
+      ],
+      [
+        100.0039,
+        32833267
+      ],
+      [
+        110.0078,
+        35389171
+      ],
+      [
+        120.0081,
+        37420787
+      ],
+      [
+        125.0148,
+        39681779
+      ]
+    ],
+    "name": "winL",
+    "utc": "2026-12-03T15:59:22.970549+00:00",
+    "target_mbps": 40,
+    "compensation": true,
+    "cpu_interval_s": 128.73697389601148,
+    "server_cpu_seconds": 6.756304999999998,
+    "client_tailscaled_cpu_seconds": 6.21875,
+    "direct_ping_ms": 182.0,
+    "source_port": 54506,
+    "batch": "default",
+    "inner": {
+      "tcp_payload": 71495508,
+      "repeated_payload": 31742850,
+      "beyond_window_bytes": 332,
+      "already_sacked_bytes": 782560,
+      "first_island_next_ack_eligible_reported": {
+        "below48": [
+          2437,
+          2436
+        ],
+        "at48": [
+          14892,
+          0
+        ]
+      },
+      "stall_start_window_bytes_p50": 1048320,
+      "acks": 62351,
+      "max_ranges": 48,
+      "acks_at_48": 27607,
+      "zero_window_acks": 0,
+      "min_window_bytes": 64256,
+      "median_window_bytes": 1048320,
+      "p95_sack_span_bytes": 2028250,
+      "qualified_stalls": 131,
+      "stall_ms_p50": 514.3158,
+      "fill_to_ack_ms_p50": 0.1286,
+      "ack_advance_bytes_p50": 73820,
+      "dumpcap_received": 127794,
+      "dumpcap_dropped": 0
+    },
+    "outer": {
+      "large_tx": 64550,
+      "large_unmatched_rx": 9785,
+      "rx_missing_tx": 0,
+      "oversized_tx": 0,
+      "active_ms_p50": 6,
+      "active_ms_p99": 15,
+      "max_per_ms": 27,
+      "batches_tx_missing": {
+        "1-2": [
+          1534,
+          217
+        ],
+        "6+": [
+          47181,
+          7205
+        ],
+        "3-5": [
+          15835,
+          2363
+        ]
+      },
+      "missing_run_p95": 2,
+      "missing_run_max": 7,
+      "dumpcap_received": 59054,
+      "dumpcap_dropped": 0
+    }
+  },
+  {
+    "elapsed": 125.00042317691259,
+    "ttfb": 3.000043008942157,
+    "body_bytes": 184614643,
+    "mbps": 11.815297152312239,
+    "python_cpu_seconds": 0.62500759,
+    "estats": {
+      "available": false
+    },
+    "samples": [
+      [
+        10.0004,
+        229107
+      ],
+      [
+        20.0001,
+        11206387
+      ],
+      [
+        30.0001,
+        24936179
+      ],
+      [
+        40.0004,
+        40648435
+      ],
+      [
+        50.0002,
+        57753331
+      ],
+      [
+        60.0002,
+        74104563
+      ],
+      [
+        70.0001,
+        91209459
+      ],
+      [
+        80.0001,
+        109231859
+      ],
+      [
+        90.0004,
+        124829427
+      ],
+      [
+        100.0002,
+        140623603
+      ],
+      [
+        110.0001,
+        159366899
+      ],
+      [
+        120.0001,
+        175390451
+      ],
+      [
+        125.0004,
+        184614643
+      ]
+    ],
+    "name": "linuxI",
+    "utc": "2026-12-03T16:02:46.678090+00:00",
+    "batch": "default",
+    "target_mbps": 40,
+    "compensation": true,
+    "cpu_interval_s": 130.26059907500166,
+    "server_cpu_seconds": 13.587547999999998,
+    "client_tailscaled_cpu_seconds": 12.240000000000236,
+    "direct_ping_ms": 193.0,
+    "source_port": 43728
+  },
+  {
+    "elapsed": 125.00043435010593,
+    "ttfb": 2.563880075002089,
+    "body_bytes": 125992691,
+    "mbps": 8.063504204928755,
+    "python_cpu_seconds": 0.423957673,
+    "estats": {
+      "available": false
+    },
+    "samples": [
+      [
+        10.0005,
+        4685555
+      ],
+      [
+        20.0004,
+        11304691
+      ],
+      [
+        30.0004,
+        20446963
+      ],
+      [
+        40.0004,
+        31882995
+      ],
+      [
+        50.0001,
+        43417331
+      ],
+      [
+        60.0001,
+        55541491
+      ],
+      [
+        70.0001,
+        67043059
+      ],
+      [
+        80.0001,
+        78069491
+      ],
+      [
+        90.0001,
+        88358643
+      ],
+      [
+        100.0001,
+        101039859
+      ],
+      [
+        110.0001,
+        113377011
+      ],
+      [
+        120.0002,
+        123666163
+      ],
+      [
+        125.0004,
+        125992691
+      ]
+    ],
+    "name": "linuxJ",
+    "utc": "2026-12-03T16:05:07.312489+00:00",
+    "batch": "default",
+    "target_mbps": 40,
+    "compensation": false,
+    "cpu_interval_s": 129.9181823040126,
+    "server_cpu_seconds": 15.395206000000002,
+    "client_tailscaled_cpu_seconds": 13.970000000000255,
+    "direct_ping_ms": 248.0,
+    "source_port": 56160
+  },
+  {
+    "elapsed": 125.00014756002929,
+    "ttfb": 10.95991153002251,
+    "body_bytes": 115506931,
+    "mbps": 7.392434857376767,
+    "python_cpu_seconds": 0.41636612500000003,
+    "estats": {
+      "available": false
+    },
+    "samples": [
+      [
+        10.9603,
+        16115
+      ],
+      [
+        20.0005,
+        1933043
+      ],
+      [
+        30.0002,
+        9846515
+      ],
+      [
+        40.0004,
+        19627763
+      ],
+      [
+        50.0004,
+        32440051
+      ],
+      [
+        60.0001,
+        42614515
+      ],
+      [
+        70.0004,
+        53608179
+      ],
+      [
+        80.0004,
+        64339699
+      ],
+      [
+        90.0001,
+        77528819
+      ],
+      [
+        100.0004,
+        88407795
+      ],
+      [
+        110.0002,
+        99516147
+      ],
+      [
+        120.0001,
+        110771955
+      ],
+      [
+        125.0001,
+        115506931
+      ]
+    ],
+    "name": "linuxK",
+    "utc": "2026-12-03T16:07:25.974683+00:00",
+    "batch": "default",
+    "target_mbps": 40,
+    "compensation": false,
+    "cpu_interval_s": 128.24446394699044,
+    "server_cpu_seconds": 12.104412000000025,
+    "client_tailscaled_cpu_seconds": 11.360000000000127,
+    "direct_ping_ms": 249.0,
+    "source_port": 51700
+  },
+  {
+    "elapsed": 125.0000908470247,
+    "ttfb": 3.4855467029847205,
+    "body_bytes": 147865331,
+    "mbps": 9.463374306244805,
+    "python_cpu_seconds": 0.513950338,
+    "estats": {
+      "available": false
+    },
+    "samples": [
+      [
+        10.0001,
+        5947123
+      ],
+      [
+        20.0004,
+        19627763
+      ],
+      [
+        30.0004,
+        31604467
+      ],
+      [
+        40.0001,
+        43958003
+      ],
+      [
+        50.0001,
+        57753331
+      ],
+      [
+        60.0001,
+        68894451
+      ],
+      [
+        70.0004,
+        80477939
+      ],
+      [
+        80.0001,
+        92520179
+      ],
+      [
+        90.0004,
+        105774835
+      ],
+      [
+        100.0001,
+        120389363
+      ],
+      [
+        110.0001,
+        129875699
+      ],
+      [
+        120.0001,
+        140738291
+      ],
+      [
+        125.0001,
+        147865331
+      ]
+    ],
+    "name": "linuxL",
+    "utc": "2026-12-03T16:09:42.069411+00:00",
+    "batch": "default",
+    "target_mbps": 40,
+    "compensation": true,
+    "cpu_interval_s": 137.4097836399742,
+    "server_cpu_seconds": 14.737859000000014,
+    "client_tailscaled_cpu_seconds": 13.739999999999782,
+    "direct_ping_ms": 251.0,
+    "source_port": 42116
+  },
+  {
+    "elapsed": 125.00043139999616,
+    "ttfb": 1.5026314999850001,
+    "body_bytes": 106741491,
+    "mbps": 6.831431847362618,
+    "python_cpu_seconds": 0.046875,
+    "estats": {
+      "enable_status": 5,
+      "read_status": 0,
+      "available": false
+    },
+    "samples": [
+      [
+        10.0099,
+        3374835
+      ],
+      [
+        20.0073,
+        13369075
+      ],
+      [
+        30.0035,
+        28196595
+      ],
+      [
+        40.0131,
+        33734387
+      ],
+      [
+        50.006,
+        43761395
+      ],
+      [
+        60.0083,
+        58261235
+      ],
+      [
+        70.0073,
+        72482547
+      ],
+      [
+        80.0142,
+        83033843
+      ],
+      [
+        90.0107,
+        97107699
+      ],
+      [
+        100.0078,
+        106708723
+      ],
+      [
+        110.0092,
+        106741491
+      ],
+      [
+        120.0024,
+        106741491
+      ],
+      [
+        125.0004,
+        106741491
+      ]
+    ],
+    "name": "winP1",
+    "utc": "2026-12-03T16:12:46.595604+00:00",
+    "batch": "default",
+    "target_mbps": 40,
+    "compensation": false,
+    "cpu_interval_s": 130.59395601198776,
+    "server_cpu_seconds": 33.530899999999995,
+    "client_tailscaled_cpu_seconds": 16.296875,
+    "direct_ping_ms": 184.0,
+    "source_port": 57156,
+    "inner": {
+      "tcp_payload": 271078810,
+      "repeated_payload": 155798506,
+      "beyond_window_bytes": 1280,
+      "already_sacked_bytes": 5636,
+      "first_island_next_ack_eligible_reported": {
+        "below48": [
+          7046,
+          6936
+        ],
+        "at48": [
+          43532,
+          0
+        ]
+      },
+      "stall_start_window_bytes_p50": 4194048,
+      "acks": 236451,
+      "max_ranges": 48,
+      "acks_at_48": 158666,
+      "zero_window_acks": 0,
+      "min_window_bytes": 64256,
+      "median_window_bytes": 4194048,
+      "p95_sack_span_bytes": 7276604,
+      "qualified_stalls": 285,
+      "stall_ms_p50": 235.9819,
+      "fill_to_ack_ms_p50": 0.0348,
+      "ack_advance_bytes_p50": 3612,
+      "dumpcap_received": 472945,
+      "dumpcap_dropped": 0
+    },
+    "outer": {
+      "tx_10s_ipbytes_large_missing": [
+        [
+          3854068,
+          2655,
+          433
+        ],
+        [
+          22002816,
+          16224,
+          2422
+        ],
+        [
+          44320920,
+          32902,
+          4790
+        ],
+        [
+          31502428,
+          23586,
+          3452
+        ],
+        [
+          18804324,
+          13973,
+          1936
+        ],
+        [
+          41633464,
+          30857,
+          4488
+        ],
+        [
+          42290696,
+          31477,
+          4544
+        ],
+        [
+          39540128,
+          29901,
+          4453
+        ],
+        [
+          43599520,
+          31380,
+          4316
+        ],
+        [
+          48097396,
+          35768,
+          5110
+        ],
+        [
+          10098816,
+          7635,
+          1130
+        ],
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      "large_tx": 256358,
+      "large_unmatched_rx": 37074,
+      "rx_missing_tx": 0,
+      "oversized_tx": 0,
+      "active_ms_p50": 4,
+      "active_ms_p99": 10,
+      "max_per_ms": 33,
+      "batches_tx_missing": {
+        "1-2": [
+          12668,
+          1810
+        ],
+        "6+": [
+          104697,
+          15009
+        ],
+        "3-5": [
+          138993,
+          20255
+        ]
+      },
+      "missing_run_p95": 2,
+      "missing_run_max": 9,
+      "dumpcap_received": 236515,
+      "dumpcap_dropped": 0
+    }
+  },
+  {
+    "elapsed": 125.0127352999989,
+    "ttfb": 1.9059693999879528,
+    "body_bytes": 76300019,
+    "mbps": 4.882703754423053,
+    "python_cpu_seconds": 0.125,
+    "estats": {
+      "enable_status": 5,
+      "read_status": 0,
+      "available": false
+    },
+    "samples": [
+      [
+        10.0014,
+        3899123
+      ],
+      [
+        20.0143,
+        12107507
+      ],
+      [
+        30.0149,
+        18726643
+      ],
+      [
+        40.016,
+        23363315
+      ],
+      [
+        50.0081,
+        28458739
+      ],
+      [
+        60.0116,
+        34324211
+      ],
+      [
+        70.0094,
+        41680627
+      ],
+      [
+        80.0043,
+        48119539
+      ],
+      [
+        90.0028,
+        56016627
+      ],
+      [
+        100.0007,
+        63127283
+      ],
+      [
+        110.0029,
+        67534579
+      ],
+      [
+        120.0014,
+        73744115
+      ],
+      [
+        125.0127,
+        76300019
+      ]
+    ],
+    "name": "winP2",
+    "utc": "2026-12-03T16:15:04.999698+00:00",
+    "batch": "small",
+    "target_mbps": 40,
+    "compensation": false,
+    "cpu_interval_s": 133.88335679200827,
+    "server_cpu_seconds": 16.03696,
+    "client_tailscaled_cpu_seconds": 11.5,
+    "direct_ping_ms": 184.0,
+    "source_port": 55262,
+    "inner": {
+      "tcp_payload": 154061422,
+      "repeated_payload": 75598466,
+      "beyond_window_bytes": 0,
+      "already_sacked_bytes": 197712,
+      "first_island_next_ack_eligible_reported": {
+        "below48": [
+          4230,
+          4230
+        ],
+        "at48": [
+          34224,
+          0
+        ]
+      },
+      "stall_start_window_bytes_p50": 1048320,
+      "acks": 136506,
+      "max_ranges": 48,
+      "acks_at_48": 70979,
+      "zero_window_acks": 0,
+      "min_window_bytes": 64256,
+      "median_window_bytes": 2096896,
+      "p95_sack_span_bytes": 2094488,
+      "qualified_stalls": 210,
+      "stall_ms_p50": 419.1553,
+      "fill_to_ack_ms_p50": 0.1212,
+      "ack_advance_bytes_p50": 69148,
+      "dumpcap_received": 272981,
+      "dumpcap_dropped": 0
+    },
+    "outer": {
+      "tx_10s_ipbytes_large_missing": [
+        [
+          4612844,
+          3112,
+          450
+        ],
+        [
+          16345636,
+          11964,
+          1671
+        ],
+        [
+          12327908,
+          9095,
+          1364
+        ],
+        [
+          8995732,
+          6616,
+          947
+        ],
+        [
+          9901920,
+          7302,
+          1003
+        ],
+        [
+          10749080,
+          7854,
+          1107
+        ],
+        [
+          12748464,
+          9340,
+          1315
+        ],
+        [
+          18628088,
+          13620,
+          2003
+        ],
+        [
+          26513064,
+          19430,
+          2887
+        ],
+        [
+          24686344,
+          18076,
+          2695
+        ],
+        [
+          20105580,
+          14922,
+          2140
+        ],
+        [
+          18309396,
+          13834,
+          1956
+        ]
+      ],
+      "large_tx": 143811,
+      "large_unmatched_rx": 20773,
+      "rx_missing_tx": 0,
+      "oversized_tx": 0,
+      "active_ms_p50": 5,
+      "active_ms_p99": 8,
+      "max_per_ms": 14,
+      "batches_tx_missing": {
+        "1-2": [
+          7442,
+          1063
+        ],
+        "6+": [
+          58786,
+          8583
+        ],
+        "3-5": [
+          77583,
+          11127
+        ]
+      },
+      "missing_run_p95": 2,
+      "missing_run_max": 9,
+      "dumpcap_received": 135700,
+      "dumpcap_dropped": 0
+    }
+  },
+  {
+    "elapsed": 125.01331019998179,
+    "ttfb": 1.452120100002503,
+    "body_bytes": 37060339,
+    "mbps": 2.371609163262067,
+    "python_cpu_seconds": 0.109375,
+    "estats": {
+      "enable_status": 5,
+      "read_status": 0,
+      "available": false
+    },
+    "samples": [
+      [
+        10.006,
+        2146035
+      ],
+      [
+        20.0126,
+        7438067
+      ],
+      [
+        30.0034,
+        11943667
+      ],
+      [
+        40.0069,
+        14270195
+      ],
+      [
+        50.0161,
+        19119859
+      ],
+      [
+        60.0122,
+        22216435
+      ],
+      [
+        70.0156,
+        25100019
+      ],
+      [
+        80.007,
+        27213555
+      ],
+      [
+        90.0127,
+        28884723
+      ],
+      [
+        100.0108,
+        31817459
+      ],
+      [
+        110.0094,
+        34225907
+      ],
+      [
+        120.0043,
+        37060339
+      ],
+      [
+        125.0133,
+        37060339
+      ]
+    ],
+    "name": "winP3",
+    "utc": "2026-12-03T16:17:27.727528+00:00",
+    "batch": "small",
+    "target_mbps": 40,
+    "compensation": false,
+    "cpu_interval_s": 130.3563142240164,
+    "server_cpu_seconds": 4.791142999999998,
+    "client_tailscaled_cpu_seconds": 4.875,
+    "direct_ping_ms": 184.0,
+    "source_port": 51263,
+    "inner": {
+      "tcp_payload": 51179708,
+      "repeated_payload": 13006842,
+      "beyond_window_bytes": 0,
+      "already_sacked_bytes": 242494,
+      "first_island_next_ack_eligible_reported": {
+        "below48": [
+          2975,
+          2975
+        ],
+        "at48": [
+          10192,
+          0
+        ]
+      },
+      "stall_start_window_bytes_p50": 524032,
+      "acks": 45938,
+      "max_ranges": 48,
+      "acks_at_48": 11828,
+      "zero_window_acks": 0,
+      "min_window_bytes": 64256,
+      "median_window_bytes": 1048320,
+      "p95_sack_span_bytes": 1035960,
+      "qualified_stalls": 132,
+      "stall_ms_p50": 545.0228,
+      "fill_to_ack_ms_p50": 0.134,
+      "ack_advance_bytes_p50": 53736,
+      "dumpcap_received": 91842,
+      "dumpcap_dropped": 0
+    },
+    "outer": {
+      "tx_10s_ipbytes_large_missing": [
+        [
+          2499852,
+          1653,
+          256
+        ],
+        [
+          7208336,
+          5287,
+          858
+        ],
+        [
+          6301724,
+          4630,
+          670
+        ],
+        [
+          3362432,
+          2490,
+          373
+        ],
+        [
+          9624120,
+          7058,
+          1026
+        ],
+        [
+          4718068,
+          3461,
+          519
+        ],
+        [
+          5861432,
+          4325,
+          635
+        ],
+        [
+          4296604,
+          3169,
+          429
+        ],
+        [
+          2587776,
+          1906,
+          295
+        ],
+        [
+          6054816,
+          4483,
+          652
+        ],
+        [
+          5126780,
+          3717,
+          571
+        ],
+        [
+          4783492,
+          3458,
+          493
+        ]
+      ],
+      "large_tx": 47310,
+      "large_unmatched_rx": 7009,
+      "rx_missing_tx": 0,
+      "oversized_tx": 0,
+      "active_ms_p50": 5,
+      "active_ms_p99": 8,
+      "max_per_ms": 23,
+      "batches_tx_missing": {
+        "1-2": [
+          1750,
+          272
+        ],
+        "6+": [
+          20550,
+          3015
+        ],
+        "3-5": [
+          25010,
+          3722
+        ]
+      },
+      "missing_run_p95": 2,
+      "missing_run_max": 8,
+      "dumpcap_received": 45338,
+      "dumpcap_dropped": 0
+    }
+  },
+  {
+    "elapsed": 125.01485330000287,
+    "ttfb": 1.3748098000069149,
+    "body_bytes": 51527411,
+    "mbps": 3.2973624902857086,
+    "python_cpu_seconds": 0.09375,
+    "estats": {
+      "enable_status": 5,
+      "read_status": 0,
+      "available": false
+    },
+    "samples": [
+      [
+        10.0093,
+        2080499
+      ],
+      [
+        20.0014,
+        4538099
+      ],
+      [
+        30.0052,
+        6094579
+      ],
+      [
+        40.0032,
+        8896243
+      ],
+      [
+        50.0087,
+        13074163
+      ],
+      [
+        60.0016,
+        23412467
+      ],
+      [
+        70.0074,
+        29818611
+      ],
+      [
+        80.0053,
+        31670003
+      ],
+      [
+        90.0137,
+        35962611
+      ],
+      [
+        100.0115,
+        41467635
+      ],
+      [
+        110.0151,
+        46006003
+      ],
+      [
+        120.0087,
+        50888435
+      ],
+      [
+        125.0149,
+        51527411
+      ]
+    ],
+    "name": "winP4",
+    "utc": "2026-12-03T16:19:47.012006+00:00",
+    "batch": "default",
+    "target_mbps": 40,
+    "compensation": false,
+    "cpu_interval_s": 130.28525676301797,
+    "server_cpu_seconds": 9.352905,
+    "client_tailscaled_cpu_seconds": 8.203125,
+    "direct_ping_ms": 183.0,
+    "source_port": 59615,
+    "inner": {
+      "tcp_payload": 99018680,
+      "repeated_payload": 45335500,
+      "beyond_window_bytes": 0,
+      "already_sacked_bytes": 0,
+      "first_island_next_ack_eligible_reported": {
+        "below48": [
+          3303,
+          3303
+        ],
+        "at48": [
+          18933,
+          0
+        ]
+      },
+      "stall_start_window_bytes_p50": 1048320,
+      "acks": 86697,
+      "max_ranges": 48,
+      "acks_at_48": 40579,
+      "zero_window_acks": 0,
+      "min_window_bytes": 64256,
+      "median_window_bytes": 2095872,
+      "p95_sack_span_bytes": 2088506,
+      "qualified_stalls": 169,
+      "stall_ms_p50": 465.7772,
+      "fill_to_ack_ms_p50": 0.1311,
+      "ack_advance_bytes_p50": 68564,
+      "dumpcap_received": 173408,
+      "dumpcap_dropped": 0
+    },
+    "outer": {
+      "tx_10s_ipbytes_large_missing": [
+        [
+          2421596,
+          1634,
+          239
+        ],
+        [
+          3600420,
+          2595,
+          301
+        ],
+        [
+          1752888,
+          1279,
+          160
+        ],
+        [
+          3714608,
+          2719,
+          345
+        ],
+        [
+          8181016,
+          6040,
+          819
+        ],
+        [
+          16024664,
+          11874,
+          1705
+        ],
+        [
+          13528028,
+          10042,
+          1508
+        ],
+        [
+          6650456,
+          4936,
+          697
+        ],
+        [
+          10631028,
+          7859,
+          1121
+        ],
+        [
+          18588616,
+          13723,
+          2018
+        ],
+        [
+          14036384,
+          10340,
+          1456
+        ],
+        [
+          18600728,
+          13755,
+          2009
+        ]
+      ],
+      "large_tx": 92928,
+      "large_unmatched_rx": 13249,
+      "rx_missing_tx": 0,
+      "oversized_tx": 0,
+      "active_ms_p50": 5,
+      "active_ms_p99": 11,
+      "max_per_ms": 18,
+      "batches_tx_missing": {
+        "1-2": [
+          3795,
+          524
+        ],
+        "6+": [
+          39134,
+          5573
+        ],
+        "3-5": [
+          49999,
+          7152
+        ]
+      },
+      "missing_run_p95": 2,
+      "missing_run_max": 13,
+      "dumpcap_received": 86865,
+      "dumpcap_dropped": 0
+    }
+  }
+]

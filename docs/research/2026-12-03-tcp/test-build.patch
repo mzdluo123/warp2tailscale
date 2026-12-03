@@ -1,0 +1,63 @@
+--- a/internal/proxy/server.go
++++ b/internal/proxy/server.go
+@@ -145,7 +145,7 @@
+ 	return int64(math.Round(mbps * 125000)), gain, nil
+ }
+ func (f *session) selectCongestionControl(ctx context.Context, user, password string) error {
+-	if user != "speed" || strings.EqualFold(password, "bbr") {
++	if (user != "speed" && user != "study-fixed") || strings.EqualFold(password, "bbr") {
+ 		if ep, ok := f.Conn.(interface{ SetCongestionControl(string) error }); ok {
+ 			return ep.SetCongestionControl("bbr")
+ 		}
+@@ -170,7 +170,11 @@
+ 	if peer == "" {
+ 		peer = f.src.Addr().String()
+ 	}
+-	err = ep.SetBrutal(fmt.Sprintf("%s#speed=%d", peer, rate), rate, gain)
++	key := fmt.Sprintf("%s#speed=%d", peer, rate)
++	if user == "study-fixed" {
++		key += "#study-fixed"
++	}
++	err = ep.SetBrutal(key, rate, gain)
+ 	if err == nil && !f.Quiet {
+ 		log.Printf("proxy=%s src=%s brutal_bytes_per_second=%d gain_tenths=%d", f.protocol, f.src, rate, gain)
+ 	}
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
+@@ -7,6 +7,7 @@
+ 	"log"
+ 	"math"
+ 	"math/bits"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -138,6 +139,9 @@
+ 	b := &brutalController{s: e.snd, lastLog: e.stack.Clock().NowMonotonic()}
+ 	b.join(key)
+ 	b.target, b.gain = rate, gain
++	if rate == 5000000 || rate == 6250000 {
++		b.quiet = false
++	}
+ 	e.snd.cc, e.cc, e.brutalPeer = b, "brutal", key
+ 	b.refresh()
+ 	if e.snd.pacingTimer.enabled() {
+@@ -150,13 +154,16 @@
+ 	now := b.s.ep.stack.Clock().NowMonotonic()
+ 	b.ackPercent = b.ackRatio(now.Milliseconds() / 1000)
+ 	b.rate = b.target * 100 / b.ackPercent
++	if strings.HasSuffix(b.key, "#study-fixed") {
++		b.rate = b.target
++	}
+ 	b.s.SndCwnd = brutalWindow(b.rate, b.s.RTTState.SRTT, b.gain, max(1, b.s.MaxPayloadSize))
+ 	b.s.Ssthresh = b.s.SndCwnd
+ 	if !b.quiet && now.Sub(b.lastLog) >= time.Second {
+ 		b.lastLog = now
+ 		m := b.metrics()
+-		log.Printf("cc=brutal peer=%q group_members=%d group_sent_bytes=%d target_bytes_per_second=%d pacing_bytes_per_second=%d ack_percent=%d cwnd=%d retransmits=%d client_port=%d rack_loss_marks=%d dsack_reports=%d rto=%d", m.Peer, m.Members, m.SentBytes, m.Target, m.Rate, m.AckPercent, m.Cwnd, b.s.ep.stats.SendErrors.Retransmits.Value(),
+-			b.s.ep.TransportEndpointInfo.ID.RemotePort, b.rackLossMarks, b.dsackReports, b.s.ep.stats.SendErrors.Timeouts.Value())
++		log.Printf("cc=brutal peer=%q group_members=%d group_sent_bytes=%d target_bytes_per_second=%d pacing_bytes_per_second=%d ack_percent=%d cwnd=%d retransmits=%d client_port=%d rack_loss_marks=%d dsack_reports=%d rto=%d srtt_ms=%d peer_rwnd_bytes=%d", m.Peer, m.Members, m.SentBytes, m.Target, m.Rate, m.AckPercent, m.Cwnd, b.s.ep.stats.SendErrors.Retransmits.Value(),
++			b.s.ep.TransportEndpointInfo.ID.RemotePort, b.rackLossMarks, b.dsackReports, b.s.ep.stats.SendErrors.Timeouts.Value(), b.s.RTTState.SRTT.Milliseconds(), b.s.SndWnd)
+ 	}
+ }
+ 

@@ -1,0 +1,74 @@
+--- a/internal/proxy/server.go
++++ b/internal/proxy/server.go
+@@ -145,7 +145,7 @@
+ 	return int64(math.Round(mbps * 125000)), gain, nil
+ }
+ func (f *session) selectCongestionControl(ctx context.Context, user, password string) error {
+-	if (user != "speed" && user != "study-fixed") || strings.EqualFold(password, "bbr") {
++	if (user != "speed" && user != "study-fixed" && user != "study-smooth") || strings.EqualFold(password, "bbr") {
+ 		if ep, ok := f.Conn.(interface{ SetCongestionControl(string) error }); ok {
+ 			return ep.SetCongestionControl("bbr")
+ 		}
+@@ -171,8 +171,8 @@
+ 		peer = f.src.Addr().String()
+ 	}
+ 	key := fmt.Sprintf("%s#speed=%d", peer, rate)
+-	if user == "study-fixed" {
+-		key += "#study-fixed"
++	if user == "study-fixed" || user == "study-smooth" {
++		key += "#" + user
+ 	}
+ 	err = ep.SetBrutal(key, rate, gain)
+ 	if err == nil && !f.Quiet {
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
+@@ -55,6 +55,7 @@
+ 	target, rate  int64
+ 	gain          int
+ 	quiet         bool
++	smooth        bool
+ 	lastLog       tcpip.MonotonicTime
+ 	ackPercent    int64
+ 	sackCredit    int
+@@ -139,6 +140,7 @@
+ 	b := &brutalController{s: e.snd, lastLog: e.stack.Clock().NowMonotonic()}
+ 	b.join(key)
+ 	b.target, b.gain = rate, gain
++	b.smooth = strings.HasSuffix(key, "#study-smooth")
+ 	if rate == 5000000 || rate == 6250000 {
+ 		b.quiet = false
+ 	}
+@@ -154,7 +156,7 @@
+ 	now := b.s.ep.stack.Clock().NowMonotonic()
+ 	b.ackPercent = b.ackRatio(now.Milliseconds() / 1000)
+ 	b.rate = b.target * 100 / b.ackPercent
+-	if strings.HasSuffix(b.key, "#study-fixed") {
++	if b.smooth || strings.HasSuffix(b.key, "#study-fixed") {
+ 		b.rate = b.target
+ 	}
+ 	b.s.SndCwnd = brutalWindow(b.rate, b.s.RTTState.SRTT, b.gain, max(1, b.s.MaxPayloadSize))
+@@ -247,7 +249,11 @@
+ 		g := b.group
+ 		g.mu.Lock()
+ 		b.start = g.next
+-		if floor := now.Add(-2 * time.Millisecond); b.start.Before(floor) {
++		lag := 2 * time.Millisecond
++		if b.smooth {
++			lag = time.Millisecond
++		}
++		if floor := now.Add(-lag); b.start.Before(floor) {
+ 			b.start = floor
+ 		}
+ 		b.reserved = max(time.Nanosecond, b.duration(n))
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
+@@ -828,6 +828,9 @@
+ 		// Match a roughly one-millisecond TCP segmentation batch at this rate.
+ 		mss := s.MaxPayloadSize
+ 		quantum := max(2, b.rate/1024/int64(mss)) * int64(mss)
++		if b.smooth {
++			quantum = max(1, b.rate/2048/int64(mss)) * int64(mss)
++		}
+ 		limit = int(min(int64(limit), quantum))
+ 	}
+ 	wasAssigned := s.isAssignedSequenceNumber(seg)

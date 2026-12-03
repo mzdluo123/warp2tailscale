@@ -342,6 +342,19 @@ func (s *sackScan) prefix(r header.SACKBlock) (seqnum.Size, bool) {
 	return min(size, r.Start.Size(first.End)), true
 }
 
+// missingBytes uses a private cursor so the caller can continue scanning.
+func (s sackScan) missingBytes(r header.SACKBlock) seqnum.Size {
+	var missing seqnum.Size
+	for r.Start.LessThan(r.End) {
+		n, covered := s.prefix(r)
+		if !covered {
+			missing += n
+		}
+		r.Start = r.Start.Add(n)
+	}
+	return missing
+}
+
 func (s *sackScan) classify(r header.SACKBlock) (sacked, lost bool) {
 	s.advance(r.Start)
 	count, bytes := len(s.remaining), s.bytes

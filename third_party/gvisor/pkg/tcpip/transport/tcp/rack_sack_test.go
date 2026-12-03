@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -141,4 +142,59 @@ func TestBBRSelectiveDeliveryAcrossRTO(t *testing.T) {
 	}
 	block = header.SACKBlock{Start: base.Add(6 * mss), End: base.Add(7 * mss)}
 	check(mss, func() { s.insertSACK(block) })
+}
+
+func TestBrutalRACKPartialLossCredit(t *testing.T) {
+	const mss = 1200
+	base := seqnum.Value(0xfffffc00)
+	s, clock, link := routedTestSender(t)
+	board := NewSACKScoreboard(mss, base)
+	s.ep.scoreboard = board
+	s.SndUna, s.SndNxt, s.SndWnd, s.SndCwnd = base, base.Add(4*mss), 4*mss, 4
+	s.writeList.set = make(map[*segment]struct{})
+	s.MaxPayloadSize = mss
+	s.rc.init(s, base)
+	b := &brutalController{s: s, group: new(brutalGroup), rate: 10000000}
+	s.cc = b
+	seg := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.MakeWithData(make([]byte, 4*mss)))
+	seg.sequenceNumber, seg.flags, seg.xmitCount = base, header.TCPFlagAck, 1
+	s.writeList.PushBack(seg)
+	defer func() {
+		for part := s.writeList.Front(); part != nil; part = s.writeList.Front() {
+			s.writeList.Remove(part)
+			part.DecRef()
+		}
+	}()
+	s.rc.EndSequence = base.Add(5 * mss)
+	// Overlapping and duplicated SACKs leave a one-MSS hole straddling wrap.
+	for _, offsets := range [][2]int{{0, 600}, {1800, 3600}, {2400, 4800}, {1800, 3600}} {
+		before := board.Sacked()
+		board.Insert(header.SACKBlock{Start: base.Add(seqnum.Size(offsets[0])), End: base.Add(seqnum.Size(offsets[1]))})
+		b.sackChange(before, board.Sacked())
+	}
+	s.rc.detectLoss(s.rc.XmitTime)
+	s.rc.detectLoss(s.rc.XmitTime)
+	if got := b.slots[0].losses; got != 1 {
+		t.Fatalf("counted %d lost packets for one missing MSS", got)
+	}
+	s.rc.DoRecovery(nil, false)
+	pkt := link.Read()
+	if pkt == nil {
+		t.Fatal("RACK sent no repair")
+	}
+	defer pkt.DecRef()
+	if seq, n := header.TCP(pkt.TransportHeader().Slice()).SequenceNumber(), pkt.Data().Size(); seq != uint32(base.Add(600)) || n != mss {
+		t.Fatalf("repair sequence=%d length=%d, want %d/%d", seq, n, base.Add(600), mss)
+	}
+	if extra := link.Read(); extra != nil {
+		extra.DecRef()
+		t.Fatal("RACK retransmitted data outside the hole")
+	}
+
+	before := board.Sacked()
+	board.Delete(base.Add(4 * mss))
+	b.record(4-b.takeSACKCredit(before-board.Sacked(), 4), 0)
+	if got := b.slots[0].acked; got != 4 {
+		t.Fatalf("credited %d packets across selective and cumulative ACKs, want 4", got)
+	}
 }

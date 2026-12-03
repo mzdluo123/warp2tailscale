@@ -382,7 +382,8 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
 			if timeRemaining <= 0 {
 				if b, ok := rc.snd.cc.(*brutalController); ok && !seg.lost {
 					b.rackLossMarks++
-					b.record(0, rc.snd.pCount(seg, rc.snd.MaxPayloadSize))
+					// Only the holes in this aggregate are eligible for repair.
+					b.record(0, b.packetUnits(scan.missingBytes(seg.sackBlock())))
 				}
 				seg.lost = true
 				numLost++

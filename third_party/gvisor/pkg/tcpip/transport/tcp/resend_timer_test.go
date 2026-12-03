@@ -13,12 +13,13 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-func TestSACKRepairRestartsResendTimer(t *testing.T) {
+func routedTestSender(t *testing.T) (*sender, *faketime.ManualClock, *channel.Endpoint) {
+	t.Helper()
 	clock := faketime.NewManualClock()
 	st := stack.New(stack.Options{Clock: clock, NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
-	defer st.Close()
+	t.Cleanup(st.Close)
 	link := channel.New(8, 1500, "")
-	defer link.Close()
+	t.Cleanup(link.Close)
 	if err := st.CreateNIC(1, link); err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +33,7 @@ func TestSACKRepairRestartsResendTimer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer route.Release()
+	t.Cleanup(route.Release)
 	ep := &Endpoint{stack: st, route: route}
 	ep.SACKPermitted = true
 	ep.rcv = &receiver{ep: ep}
@@ -41,7 +42,12 @@ func TestSACKRepairRestartsResendTimer(t *testing.T) {
 	s.MaxPayloadSize = 1200
 	s.RTO = 200 * time.Millisecond
 	s.resendTimer.init(clock, func() {})
-	defer s.resendTimer.cleanup()
+	t.Cleanup(s.resendTimer.cleanup)
+	return s, clock, link
+}
+
+func TestSACKRepairRestartsResendTimer(t *testing.T) {
+	s, clock, _ := routedTestSender(t)
 	seg := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.MakeWithData([]byte("payload")))
 	defer seg.DecRef()
 	seg.flags = header.TCPFlagAck
@@ -69,7 +75,7 @@ func TestSACKRepairRestartsResendTimer(t *testing.T) {
 	}
 	deadline := s.resendTimer.target
 	clock.Advance(10 * time.Millisecond)
-	if err := st.DisableNIC(1); err != nil {
+	if err := s.ep.stack.DisableNIC(1); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.sendSegment(seg); err == nil {

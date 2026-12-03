@@ -247,7 +247,7 @@ func (b *backend) dial(ctx context.Context, dst netip.AddrPort, tcp bool) (net.C
 	g.dials.Add(1)
 	b.mu.Unlock()
 	defer g.dials.Done()
-	if !destination.Allowed(dst) || dst.Addr() == b.local[0] || dst.Addr() == b.local[1] || (!tcp && dst.Port() != 53) {
+	if !destination.Allowed(dst) || dst.Addr() == b.local[0] || dst.Addr() == b.local[1] {
 		return nil, fmt.Errorf("unsupported destination %v", dst)
 	}
 	var c net.Conn

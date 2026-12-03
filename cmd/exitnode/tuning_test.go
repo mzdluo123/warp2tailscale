@@ -126,3 +126,32 @@ func TestBrutalConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyConfiguration(t *testing.T) {
+	example, err := load("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if example.Proxy.Enabled || example.Proxy.Listen != ":1080" {
+		t.Fatal(example.Proxy)
+	}
+	for _, tc := range []struct {
+		listen string
+		limit  float64
+		idle   time.Duration
+		ok     bool
+	}{
+		{":1080", 0, 0, true}, {"[::]:65535", 0.5, time.Minute, true}, {"100.64.0.1:1", 1e6, 0, true},
+		{"", 1, 0, false}, {":0", 0, 0, false}, {":65536", 0, 0, false}, {":http", 0, 0, false}, {"invalid:12", 0, 0, false},
+		{":1080", -1, 0, false}, {":1080", 0.49, 0, false}, {":1080", 1e6 + 1, 0, false}, {":1080", 0, -1, false},
+	} {
+		cfg := example
+		cfg.Proxy.Enabled = true
+		cfg.Proxy.Listen = tc.listen
+		cfg.Proxy.MaxMbps = tc.limit
+		cfg.Proxy.IdleTimeout = tc.idle
+		if err := cfg.validate(); (err == nil) != tc.ok {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+}

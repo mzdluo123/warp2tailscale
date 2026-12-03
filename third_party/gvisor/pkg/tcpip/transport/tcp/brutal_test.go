@@ -4,8 +4,10 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 func TestBrutalReferenceWindow(t *testing.T) {
@@ -96,5 +98,64 @@ func TestBrutalPeerClock(t *testing.T) {
 	c.s.ep.BindBrutalPeer("late-lookup")
 	if len(p.brutalGroups) != 0 {
 		t.Fatal("group leaked")
+	}
+}
+
+func TestBrutalSetOnConnectedSender(t *testing.T) {
+	st := stack.New(stack.Options{TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
+	defer st.Close()
+	if err := ConfigureBrutal(st, 125000, 20); err != nil {
+		t.Fatal(err)
+	}
+	p := protocolFromStack(st)
+	endpoint := func(cc string) *Endpoint {
+		e := newEndpoint(st, p, 0, new(waiter.Queue))
+		e.cc = tcpip.CongestionControlOption(cc)
+		e.setEndpointState(StateEstablished)
+		e.snd = &sender{ep: e}
+		e.snd.MaxPayloadSize = 1250
+		e.snd.cc = e.snd.initCongestionControl(e.cc)
+		return e
+	}
+	a, b := endpoint("bbr"), endpoint("brutal")
+	for _, e := range []*Endpoint{a, b} {
+		if err := e.SetBrutal("node#speed=62500000", 62500000, 25); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(e *Endpoint, rate int64, members, cwnd int) {
+		t.Helper()
+		m, ok := e.BrutalMetrics()
+		if !ok || e.cc != "brutal" || m.Target != rate || m.Rate != rate || m.Members != members || m.Cwnd != cwnd {
+			t.Fatal(m)
+		}
+	}
+	check(a, 62500000, 2, 125)
+	for _, arg := range []struct {
+		rate int64
+		gain int
+	}{{62499, 20}, {125000000001, 20}, {62500, 4}, {62500, 81}} {
+		if err := b.SetBrutal("invalid", arg.rate, arg.gain); err == nil {
+			t.Fatal("accepted", arg)
+		}
+	}
+	if err := b.SetBrutal("node#speed=1250000", 1250000, 20); err != nil {
+		t.Fatal(err)
+	}
+	check(b, 1250000, 1, 4)
+	check(a, 62500000, 1, 125)
+	if p.brutalRate != 125000 || p.brutalGain != 20 || len(p.brutalGroups) != 2 {
+		t.Fatal("global settings or group membership changed")
+	}
+	for _, e := range []*Endpoint{a, b} {
+		// Finish the connection through the same closed-state cleanup as a reset.
+		e.setEndpointState(StateClose)
+		e.Close()
+		if err := e.SetBrutal("closed", 62500, 20); err == nil {
+			t.Fatal("closed endpoint switched")
+		}
+	}
+	if len(p.brutalGroups) != 0 {
+		t.Fatal("groups leaked after close")
 	}
 }

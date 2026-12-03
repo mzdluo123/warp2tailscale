@@ -71,6 +71,30 @@ dig @100.100.100.100 example.com AAAA
 
 计划重启时，出口先拒绝新的 TCP 连接，再通过仍在线的 Tailscale 隧道向存续连接发送 RST。`tcp.shutdown_grace_period` 为报文送出和处理客户端响应预留时间，默认 2 秒。正常完成的 TCP 传输继续使用 FIN。断电、强制终止或链路丢包时，客户端仍可能超时。
 
+## Tailnet 单端口 HTTP / SOCKS5 代理
+
+在同一出口节点上设置以下配置并重启。代理默认关闭。启用后，Tailnet 客户端可以在应用中指定节点的 Tailscale IP 或 MagicDNS 名称，无需先将它选作系统出口。
+
+```yaml
+proxy:
+  enabled: true
+  listen: ":1080"
+  max_brutal_mbps: 1000
+  idle_timeout: 5m
+```
+
+同一 TCP 端口接受明文 HTTP 转发、HTTP CONNECT 和 SOCKS5。默认免认证，可用 Tailnet 访问规则限制客户端。目的域名通过当前出口向 `1.1.1.1:53` 做 TCP DNS 查询，仅连接策略允许的公网地址。SOCKS5 UDP ASSOCIATE 在节点同地址族的 Tailnet IP 上分配临时 UDP 端口，客户端需要能访问返回的端口。中继遵守 `policy.udp` 和 `policy.block_quic_443`，控制连接关闭或双向空闲达 `idle_timeout` 时释放。超时设为 0 时使用 5 分钟。
+
+```bash
+curl --proxy http://warp-bbr-exit-mvp:1080 https://example.com/
+curl --proxy http://warp-bbr-exit-mvp:1080 --proxy-user 'speed:500@2.5' http://example.com/
+curl --proxy socks5h://warp-bbr-exit-mvp:1080 --proxy-user 'speed:12.5' https://example.com/
+```
+
+使用 HTTP Basic 代理凭据或 SOCKS5 用户名密码时，用户名 `speed` 将本条客户端侧 TCP 连接切换到 Brutal。密码指定十进制 Mbps，可用 `k` / `kbps`、`m` / `mbps`、`g` / `gbps`（忽略大小写），例如 `500k`、`12.5`、`1Gbps`。可选后缀如 `@2.5` 指定窗口增益，范围 0.5–8.0，步长 0.1，默认继承 `congestion.brutal.cwnd_gain`（缺省 2.0）。速率下限 0.5 Mbps，上限为 `proxy.max_brutal_mbps`，设为 0 或省略时使用 1,000,000 Mbps。非法参数会收到 HTTP 400 或 SOCKS5 子协商失败。
+
+同一设备请求相同速率的 TCP 连接共享发送预算，设备身份查询失败时按客户端 IP 分组。免认证及其他用户名沿用全局拥塞控制。使用 SOCKS5 时客户端可同时提供两种认证方法，节点优先选择用户名密码以读取调速参数。可设置 `logging.quiet_flows: false` 查看流日志及 TCP 指标。
+
 ## TCP 调优
 
 修改 YAML 后重启节点。缓冲区按连接设置，在客户端侧 gVisor 栈及启用 WARP 时的公网侧 gVisor 栈上生效。两种出站模式下，拥塞算法和 BBR 参数都作用于节点向 Tailscale 客户端发送数据的内层 TCP。直连的公网侧 socket 使用宿主机 TCP 设置。[完整示例配置](config.example.yaml)

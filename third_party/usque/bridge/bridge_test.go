@@ -22,7 +22,8 @@ func TestDisconnectDuringDial(t *testing.T) {
 		gctx, stop := context.WithCancel(ctx)
 		g := &generation{ctx: gctx, cancel: stop, network: n, interrupt: dev.(interface{ InterruptPackets() }).InterruptPackets, flows: map[*flow]struct{}{}}
 		b.current = g
-		dst := netip.MustParseAddrPort("1.1.1.1:53")
+		// SOCKS5 UDP associations can use arbitrary allowed public ports.
+		dst := netip.MustParseAddrPort("1.1.1.1:5353")
 		u, err := b.DialUDP(dst)
 		if err != nil {
 			t.Fatal(err)

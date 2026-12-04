@@ -169,16 +169,18 @@ def inner(path, port):
         ack_advance_bytes_p50=quantile([s[2] for s in stalls], .5))
 
 
-def wg(path, until=None):
+def wg(path, until=None, src_port=None):
     for t, proto, total, _, udp in packets(path, until):
         if proto == 17 and len(udp) >= 24 and udp[8:12] == b"\x04\x00\x00\x00":
+            if src_port is not None and int.from_bytes(udp[:2], "big") != src_port:
+                continue
             key, counter = struct.unpack_from("<IQ", udp, 12)
             yield t, key, counter, total
 
 
-def receiver_counters(path):
+def receiver_counters(path, src_port=None):
     seen = collections.defaultdict(set)
-    for _, key, counter, size in wg(path):
+    for _, key, counter, size in wg(path, src_port=src_port):
         if 1100 <= size <= 1500:
             seen[key].add(counter)
     return seen
@@ -203,7 +205,7 @@ def unpack(data):
     return seen
 
 
-def outer(tx, seen, until=None, start=None):
+def outer(tx, seen, until=None, start=None, src_port=None, rolling_peak=False):
     # Scope each receiver index separately to handle key rotations. Use the
     # first and last received large counter to trim capture-boundary censoring.
     limits = {k: (min(v), max(v)) for k, v in seen.items() if len(v) >= 100}
@@ -211,9 +213,19 @@ def outer(tx, seen, until=None, start=None):
     matched = set()
     oversized = 0
     ten_second = collections.defaultdict(lambda: [0, 0, 0])
-    for t, key, counter, size in wg(tx, until):
+    recent = collections.deque()
+    recent_bytes = peak_bytes = 0
+    for t, key, counter, size in wg(tx, until, src_port):
         if key not in limits or not limits[key][0] <= counter <= limits[key][1]:
             continue
+        if rolling_peak:
+            # Interface capture timestamps can be slightly out of order across queues.
+            now = max(t, recent[-1][0]) if recent else t
+            while recent and recent[0][0] <= now - 10_000_000_000:
+                recent_bytes -= recent.popleft()[1]
+            recent.append((now, size))
+            recent_bytes += size
+            peak_bytes = max(peak_bytes, recent_bytes)
         if start is not None:
             index = math.floor((t/1e9-start)/10)
             if 0 <= index < 12:
@@ -252,12 +264,15 @@ def outer(tx, seen, until=None, start=None):
         bucket = "1-2" if n <= 2 else "3-5" if n <= 5 else "6+"
         buckets[bucket][0] += n
         buckets[bucket][1] += n-sum(batch)
-    return dict(tx_10s_ipbytes_large_missing=[ten_second[i] for i in range(12)] if start is not None else [],
+    result = dict(tx_10s_ipbytes_large_missing=[ten_second[i] for i in range(12)] if start is not None else [],
         large_tx=sum(sizes), large_unmatched_rx=sum(v[1] for v in buckets.values()),
         rx_missing_tx=sum((k, c) not in matched for k in limits for c in seen[k]),
         oversized_tx=oversized, active_ms_p50=quantile(sizes,.5), active_ms_p99=quantile(sizes,.99),
         max_per_ms=max(sizes), batches_tx_missing=dict(buckets),
         missing_run_p95=quantile(runs,.95), missing_run_max=max(runs,default=0))
+    if rolling_peak:
+        result["peak_rolling_10s_ipbytes"] = peak_bytes
+    return result
 
 
 if __name__ == "__main__":
@@ -271,6 +286,9 @@ if __name__ == "__main__":
     o.add_argument("rx")
     export = sub.add_parser("pack-rx")
     export.add_argument("pcap")
+    for command in (export, o):
+        command.add_argument("--src-port", type=int, help="match the exit node's observed UDP source port")
+    o.add_argument("--rolling-peak", action="store_true", help="also measure the largest sliding 10-second IPv4 byte count")
     o.add_argument("--bitmap", action="store_true", help="rx is JSON from pack-rx")
     o.add_argument("--until", type=int, help="stop after this server Unix second")
     o.add_argument("--start", type=float, help="client launch Unix time for 10-second buckets")
@@ -278,12 +296,12 @@ if __name__ == "__main__":
     if a.mode == "inner":
         data = inner(a.pcap, a.port)
     elif a.mode == "pack-rx":
-        data = pack(receiver_counters(a.pcap))
+        data = pack(receiver_counters(a.pcap, a.src_port))
     else:
         if a.bitmap:
             with open(a.rx) as stream:
                 seen = unpack(json.load(stream))
         else:
-            seen = receiver_counters(a.rx)
-        data = outer(a.tx, seen, a.until, a.start)
+            seen = receiver_counters(a.rx, a.src_port)
+        data = outer(a.tx, seen, a.until, a.start, a.src_port, a.rolling_peak)
     print(json.dumps(data))

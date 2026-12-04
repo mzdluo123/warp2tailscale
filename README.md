@@ -67,7 +67,7 @@ dig @100.100.100.100 example.com AAAA
 
 `tailscale.port` 可设置 Tailscale UDP 首选监听端口；0 自动选择。Tailnet 若启用了客户端端口随机化，以节点实际通告的端点为准。
 
-经实测需要在单台出口上优先绑定特定 IPv4 UDP 端口时，可为该服务设置环境变量 `W2_BIND_IPV4_PORT`（1–65535）。它在每次 IPv4 绑定时优先于动态端口选择，包括 Tailnet 请求端口随机化时。端口被占用时继续尝试现有或系统分配的端口。未设置或设为 0 时按 Tailscale 的通常规则选端口。IPv6 仍使用自己的端口选择规则。部署后从客户端运行 `tailscale ping` 核对实际端点；更换网络或 NAT 映射后需重新测量。
+经实测需要在单台出口上优先绑定特定 IPv4 UDP 端口时，可为该服务设置环境变量 `W2_BIND_IPV4_PORT`（1–65535）。它在每次 IPv4 绑定时优先于动态端口选择，包括 Tailnet 请求端口随机化时。端口被占用时继续尝试现有或系统分配的端口。未设置或设为 0 时按 Tailscale 的通常规则选端口。IPv6 仍使用自己的端口选择规则。部署后从客户端运行 `tailscale ping` 核对实际端点；更换网络或 NAT 映射后需重新测量。[Windows 单 TCP 的端口选择与重启验收](docs/research/2026-12-04-windows/README.md)
 
 常驻部署可使用仓库中的 systemd 单元。它以 `warp2tailscale` 用户运行，从 `/opt/warp2tailscale/exitnode` 启动，读取 `/etc/warp2tailscale/config.yaml`。配置内的相对路径以工作目录 `/var/lib/warp2tailscale` 为基准。首次注册与后续服务应使用同一个状态目录和服务用户。[systemd 单元](deploy/warp2tailscale.service)
 

@@ -51,7 +51,8 @@ def main():
     start = time.monotonic()
     cpu = time.process_time()
     host, port = a.proxy.rsplit(":", 1)
-    token = base64.b64encode(f"{a.user}:{a.target}@2".encode()).decode()
+    password = a.target if a.target.lower() == "bbr" else f"{a.target}@2"
+    token = base64.b64encode(f"{a.user}:{password}".encode()).decode()
     with socket.create_connection((host, int(port)), timeout=30) as sock:
         port = sock.getsockname()[1]
         stats = receiver_stats(sock)

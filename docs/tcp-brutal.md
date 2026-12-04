@@ -105,3 +105,5 @@ direct 出口，Brutal 目标 120 Mbit/s，RACK 开启，使用 16 MiB 发送缓
 ## 公网单流与 Windows 乱序恢复
 
 在 s2 的原版 Tailscale IPv4 直连上，分别对照了 Brutal 速率补偿与发送批次。记录包含 Windows、Linux 的应用吞吐与 CPU，以及用 Windows 内外两层抓包核对的 SACK 区间、补洞耗时和 WireGuard 大包丢失。[实验结果与可复测数据](research/2026-12-03-tcp/README.md)
+
+后续在 Windows 上逐序号关联了发送端判丢、重传与接收端 ACK。四轮固定端口的直连对照还量出了不同 UDP 端点上的丢失差异。选择速率或调整恢复算法前，可用报告中的方法同时核对正文吞吐和外层流量。[Windows 单流恢复与端口对照](research/2026-12-04-windows/README.md)

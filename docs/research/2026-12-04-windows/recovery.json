@@ -1,0 +1,538 @@
+{
+  "base": {
+    "admission": {
+      "lower-head": [
+        845,
+        844
+      ],
+      "lower-new": [
+        63959,
+        63958
+      ],
+      "lower-left": [
+        46031,
+        46031
+      ]
+    },
+    "prior": {
+      "gaps": 31,
+      "already_seen": 0,
+      "prior_deliveries": 0,
+      "already_seen_before_head": 0,
+      "median_age_ms": null
+    },
+    "sender": {
+      "gaps": 31,
+      "matched": 31,
+      "anchors": 683,
+      "offset_p05_p50_p95_ms": [
+        -3235.85,
+        -3234.07,
+        -3224.91
+      ],
+      "summaries": {
+        "stall": [
+          31,
+          231.24,
+          241.54
+        ],
+        "attempt": [
+          31,
+          2,
+          2
+        ],
+        "delay_after_first": [
+          31,
+          237.25,
+          239.45
+        ],
+        "mark_to_send": [
+          29,
+          0.02,
+          0.03
+        ],
+        "estimated_arrival_err": [
+          31,
+          1.49,
+          8.36
+        ],
+        "rack_at_send": [
+          31,
+          191,
+          192
+        ],
+        "ranges": [
+          31,
+          2,
+          7
+        ]
+      }
+    }
+  },
+  "both": {
+    "admission": {
+      "lower-head": [
+        667,
+        666
+      ],
+      "lower-new": [
+        78312,
+        78310
+      ],
+      "lower-left": [
+        49400,
+        49400
+      ],
+      "lower-bridge": [
+        23,
+        23
+      ]
+    },
+    "prior": {
+      "gaps": 39,
+      "already_seen": 0,
+      "prior_deliveries": 0,
+      "already_seen_before_head": 0,
+      "median_age_ms": null
+    },
+    "sender": {
+      "gaps": 39,
+      "matched": 39,
+      "anchors": 823,
+      "offset_p05_p50_p95_ms": [
+        -3239.14,
+        -3236.92,
+        -3228.11
+      ],
+      "summaries": {
+        "stall": [
+          39,
+          227.85,
+          236.65
+        ],
+        "attempt": [
+          39,
+          2,
+          2
+        ],
+        "delay_after_first": [
+          39,
+          236.87,
+          238.51
+        ],
+        "mark_to_send": [
+          39,
+          0.01,
+          0.04
+        ],
+        "estimated_arrival_err": [
+          39,
+          -0.27,
+          7.43
+        ],
+        "rack_at_send": [
+          39,
+          191,
+          192
+        ],
+        "ranges": [
+          39,
+          3,
+          7
+        ]
+      }
+    }
+  },
+  "stBoth": {
+    "admission": {
+      "lower-head": [
+        519,
+        518
+      ],
+      "lower-new": [
+        3432,
+        3432
+      ],
+      "lower-left": [
+        24326,
+        24326
+      ],
+      "lower-bridge": [
+        2846,
+        2845
+      ],
+      "lower-right": [
+        67,
+        66
+      ],
+      "full-left": [
+        563,
+        563
+      ],
+      "full-new": [
+        7360,
+        0
+      ],
+      "full-head": [
+        30,
+        30
+      ],
+      "full-bridge": [
+        41,
+        41
+      ],
+      "full-right": [
+        13,
+        13
+      ]
+    },
+    "prior": {
+      "gaps": 103,
+      "already_seen": 38,
+      "prior_deliveries": 48,
+      "already_seen_before_head": 38,
+      "median_age_ms": 1353.0
+    },
+    "sender": {
+      "gaps": 103,
+      "matched": 103,
+      "anchors": 83,
+      "offset_p05_p50_p95_ms": [
+        -3242.11,
+        -3240.03,
+        -3230.1
+      ],
+      "summaries": {
+        "stall": [
+          103,
+          365.62,
+          543.5
+        ],
+        "attempt": [
+          103,
+          4,
+          5
+        ],
+        "delay_after_first": [
+          103,
+          955.94,
+          1577.31
+        ],
+        "mark_to_send": [
+          103,
+          0.1,
+          0.26
+        ],
+        "estimated_arrival_err": [
+          103,
+          0.03,
+          8.0
+        ],
+        "rack_at_send": [
+          103,
+          183,
+          190
+        ],
+        "ranges": [
+          103,
+          18,
+          48
+        ]
+      }
+    }
+  },
+  "stBase": {
+    "admission": {
+      "lower-head": [
+        521,
+        521
+      ],
+      "lower-new": [
+        5001,
+        5001
+      ],
+      "lower-left": [
+        32413,
+        32413
+      ],
+      "lower-bridge": [
+        3783,
+        3783
+      ],
+      "lower-right": [
+        109,
+        109
+      ],
+      "full-left": [
+        7010,
+        7010
+      ],
+      "full-new": [
+        49992,
+        0
+      ],
+      "full-head": [
+        276,
+        276
+      ],
+      "full-right": [
+        477,
+        477
+      ],
+      "full-bridge": [
+        607,
+        607
+      ]
+    },
+    "prior": {
+      "gaps": 129,
+      "already_seen": 70,
+      "prior_deliveries": 343,
+      "already_seen_before_head": 70,
+      "median_age_ms": 1564.0
+    },
+    "sender": {
+      "gaps": 129,
+      "matched": 129,
+      "anchors": 94,
+      "offset_p05_p50_p95_ms": [
+        -3245.29,
+        -3243.22,
+        -3235.16
+      ],
+      "summaries": {
+        "stall": [
+          129,
+          237.02,
+          461.7
+        ],
+        "attempt": [
+          129,
+          5,
+          13
+        ],
+        "delay_after_first": [
+          129,
+          933.34,
+          2841.4
+        ],
+        "mark_to_send": [
+          129,
+          0.05,
+          0.51
+        ],
+        "estimated_arrival_err": [
+          129,
+          0.1,
+          6.82
+        ],
+        "rack_at_send": [
+          129,
+          182,
+          188
+        ],
+        "ranges": [
+          129,
+          38,
+          48
+        ]
+      }
+    }
+  },
+  "stEarly": {
+    "admission": {
+      "lower-head": [
+        646,
+        646
+      ],
+      "lower-new": [
+        5546,
+        5546
+      ],
+      "lower-left": [
+        37024,
+        37023
+      ],
+      "lower-bridge": [
+        4405,
+        4405
+      ],
+      "full-left": [
+        4989,
+        4989
+      ],
+      "full-new": [
+        46549,
+        0
+      ],
+      "full-head": [
+        272,
+        272
+      ],
+      "lower-right": [
+        91,
+        91
+      ],
+      "full-bridge": [
+        422,
+        422
+      ],
+      "full-right": [
+        300,
+        300
+      ]
+    },
+    "prior": {
+      "gaps": 116,
+      "already_seen": 71,
+      "prior_deliveries": 257,
+      "already_seen_before_head": 71,
+      "median_age_ms": 1214.9
+    },
+    "sender": {
+      "gaps": 116,
+      "matched": 116,
+      "anchors": 116,
+      "offset_p05_p50_p95_ms": [
+        -3248.05,
+        -3246.06,
+        -3238.87
+      ],
+      "summaries": {
+        "stall": [
+          116,
+          235.04,
+          478.93
+        ],
+        "attempt": [
+          116,
+          5.0,
+          9
+        ],
+        "delay_after_first": [
+          116,
+          956.53,
+          1986.6
+        ],
+        "mark_to_send": [
+          116,
+          0.06,
+          0.34
+        ],
+        "estimated_arrival_err": [
+          116,
+          -0.02,
+          7.29
+        ],
+        "rack_at_send": [
+          116,
+          182.0,
+          188
+        ],
+        "ranges": [
+          116,
+          39.5,
+          48
+        ]
+      }
+    }
+  },
+  "stSpan": {
+    "admission": {
+      "lower-head": [
+        636,
+        635
+      ],
+      "lower-new": [
+        5089,
+        5089
+      ],
+      "lower-left": [
+        35753,
+        35753
+      ],
+      "lower-bridge": [
+        4120,
+        4119
+      ],
+      "lower-right": [
+        82,
+        82
+      ],
+      "full-left": [
+        1944,
+        1944
+      ],
+      "full-new": [
+        26362,
+        0
+      ],
+      "full-head": [
+        140,
+        140
+      ],
+      "full-bridge": [
+        144,
+        144
+      ],
+      "full-right": [
+        38,
+        38
+      ]
+    },
+    "prior": {
+      "gaps": 114,
+      "already_seen": 56,
+      "prior_deliveries": 71,
+      "already_seen_before_head": 56,
+      "median_age_ms": 947.6
+    },
+    "sender": {
+      "gaps": 114,
+      "matched": 114,
+      "anchors": 87,
+      "offset_p05_p50_p95_ms": [
+        -3250.73,
+        -3248.83,
+        -3241.36
+      ],
+      "summaries": {
+        "stall": [
+          114,
+          239.24,
+          461.01
+        ],
+        "attempt": [
+          114,
+          4.0,
+          6
+        ],
+        "delay_after_first": [
+          114,
+          751.53,
+          1183.68
+        ],
+        "mark_to_send": [
+          114,
+          0.04,
+          0.23
+        ],
+        "estimated_arrival_err": [
+          114,
+          -0.05,
+          6.02
+        ],
+        "rack_at_send": [
+          114,
+          182.0,
+          189
+        ],
+        "ranges": [
+          114,
+          31.5,
+          48
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "port": 32938,
+  "elapsed": 75.00010080600623,
+  "ttfb": 1.90755744301714,
+  "body_bytes": 180977395,
+  "mbps": 19.304229520236248,
+  "python_cpu_seconds": 0.563209073,
+  "estats": {
+    "available": false
+  },
+  "samples": [
+    [
+      10.0001,
+      14630643
+    ],
+    [
+      20.0001,
+      47464179
+    ],
+    [
+      30.0004,
+      72826611
+    ],
+    [
+      40.0001,
+      96288499
+    ],
+    [
+      50.0001,
+      116768499
+    ],
+    [
+      60.0004,
+      143261427
+    ],
+    [
+      70.0001,
+      167165683
+    ],
+    [
+      75.0001,
+      180977395
+    ]
+  ],
+  "controller": "bbr",
+  "server_revision": "089b36f",
+  "probe_before": {
+    "family": "IPv6",
+    "server_udp_port": 17072,
+    "rtt_ms": 506
+  },
+  "probe_after": {
+    "family": "IPv6",
+    "server_udp_port": 17072,
+    "rtt_ms": 281
+  },
+  "tcp_rmem_bytes": [
+    4096,
+    131072,
+    6291456
+  ],
+  "server_service_cpu_pct": 12.9,
+  "linux_tailscale_cpu_pct": 12.46,
+  "service_sample_seconds": 77.85,
+  "client_sample_seconds": 80.659
+}

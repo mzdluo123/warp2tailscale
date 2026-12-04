@@ -1,0 +1,17 @@
+candidate,receiver,down_loss_pct,seed,mode,mbps,exit_cpu_pct,zero_intervals,harness_status
+budget,native,15,113,base,32.91,31.7,0,0
+budget,native,1,127,budget,40.41,15.9,0,0
+budget,ack48,15,127,budget,1.24,10.1,1,1
+budget,ack48,15,113,base,0.00,0.2,4,1
+budget,native,1,127,base,40.53,16.5,0,0
+budget,ack48,15,113,budget,0.17,7.0,3,1
+budget,native,15,113,budget,40.90,29.7,0,0
+budget,ack48,15,127,base,0.64,14.6,0,0
+rack,native,1,139,rack,40.74,16.6,0,0
+rack,ack48,15,139,rack,0.31,10.7,3,1
+rack,native,15,137,base,41.52,29.4,0,0
+rack,ack48,15,137,base,0.00,0.2,4,1
+rack,ack48,15,139,base,2.16,18.4,1,1
+rack,native,1,139,base,40.88,15.6,0,0
+rack,native,15,137,rack,37.71,37.1,0,0
+rack,ack48,15,137,rack,0.00,0.2,4,1

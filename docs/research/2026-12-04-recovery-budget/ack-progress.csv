@@ -1,0 +1,11 @@
+trial,stalls,unchanged_acks,new_sack_acks,majority_unchanged_stalls,no_new_sack_stalls,last_progress_to_advance_p50_ms
+winI,306,141815,95169,167,0,28.68
+winJ,179,91102,50269,86,0,121.6
+winK,133,36505,32279,46,0,168.29
+winL,131,25112,32368,35,0,180.63
+portA1,78,170628,81881,52,0,151.27
+portB1,113,67345,42608,62,0,185.79
+portB2,135,130601,56449,87,0,85.81
+portA2,87,148030,88282,52,0,211.36
+productionFirst,139,0,204535,0,0,0.22
+productionRestart,160,1728,269026,1,0,0.24

@@ -1,0 +1,199 @@
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
+@@ -7,6 +7,7 @@
+ 	"log"
+ 	"math"
+ 	"math/bits"
++	"os"
+ 	"sync"
+ 	"time"
+ 
+@@ -47,21 +48,31 @@
+ 	acked, losses int64
+ }
+ 
++var labPartial = os.Getenv("W2_LAB_RECOVERY") == "rack"
++
++var labBudget = os.Getenv("W2_LAB_RECOVERY") == "budget"
++
+ type brutalController struct {
+-	s             *sender
+-	key           string
+-	group         *brutalGroup
+-	target, rate  int64
+-	gain          int
+-	quiet         bool
+-	lastLog       tcpip.MonotonicTime
+-	ackPercent    int64
+-	sackCredit    int
+-	rackLossMarks uint64
+-	dsackReports  uint64
+-	slots         [4]brutalSlot
+-	start         tcpip.MonotonicTime
+-	reserved      time.Duration
++	partialEnds    [4]seqnum.Value
++	partialCount   int
++	partialSamples uint64
++	recoveryCredit int
++	budgetWaits    uint64
++	creditedBytes  uint64
++	s              *sender
++	key            string
++	group          *brutalGroup
++	target, rate   int64
++	gain           int
++	quiet          bool
++	lastLog        tcpip.MonotonicTime
++	ackPercent     int64
++	sackCredit     int
++	rackLossMarks  uint64
++	dsackReports   uint64
++	slots          [4]brutalSlot
++	start          tcpip.MonotonicTime
++	reserved       time.Duration
+ }
+ 
+ func newBrutal(s *sender) *brutalController {
+@@ -155,8 +166,8 @@
+ 	if !b.quiet && now.Sub(b.lastLog) >= time.Second {
+ 		b.lastLog = now
+ 		m := b.metrics()
+-		log.Printf("cc=brutal peer=%q group_members=%d group_sent_bytes=%d target_bytes_per_second=%d pacing_bytes_per_second=%d ack_percent=%d cwnd=%d retransmits=%d client_port=%d rack_loss_marks=%d dsack_reports=%d rto=%d", m.Peer, m.Members, m.SentBytes, m.Target, m.Rate, m.AckPercent, m.Cwnd, b.s.ep.stats.SendErrors.Retransmits.Value(),
+-			b.s.ep.TransportEndpointInfo.ID.RemotePort, b.rackLossMarks, b.dsackReports, b.s.ep.stats.SendErrors.Timeouts.Value())
++		log.Printf("cc=brutal peer=%q group_members=%d group_sent_bytes=%d target_bytes_per_second=%d pacing_bytes_per_second=%d ack_percent=%d cwnd=%d retransmits=%d client_port=%d rack_loss_marks=%d dsack_reports=%d rto=%d budget_waits=%d recovery_credited=%d partial_samples=%d", m.Peer, m.Members, m.SentBytes, m.Target, m.Rate, m.AckPercent, m.Cwnd, b.s.ep.stats.SendErrors.Retransmits.Value(),
++			b.s.ep.TransportEndpointInfo.ID.RemotePort, b.rackLossMarks, b.dsackReports, b.s.ep.stats.SendErrors.Timeouts.Value(), b.budgetWaits, b.creditedBytes, b.partialSamples)
+ 	}
+ }
+ 
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/rack.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/rack.go
+@@ -80,6 +80,10 @@
+ // update will update the RACK related fields when an ACK has been received.
+ // See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-09#section-6.2
+ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
++	rc.updateTo(seg, ackSeg, seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize())))
++}
++
++func (rc *rackControl) updateTo(seg *segment, ackSeg *segment, endSeq seqnum.Value) {
+ 	rtt := rc.snd.ep.stack.Clock().NowMonotonic().Sub(seg.xmitTime)
+ 
+ 	// If the ACK is for a retransmitted packet, do not update if it is a
+@@ -114,7 +118,6 @@
+ 	// Update rc.xmitTime and rc.endSequence to the transmit time and
+ 	// ending sequence number of the packet which has been acknowledged
+ 	// most recently.
+-	endSeq := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
+ 	if rc.XmitTime.Before(seg.xmitTime) || (seg.xmitTime == rc.XmitTime && rc.EndSequence.LessThan(endSeq)) {
+ 		rc.XmitTime = seg.xmitTime
+ 		rc.EndSequence = endSeq
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
+@@ -831,6 +831,13 @@
+ 		limit = int(min(int64(limit), quantum))
+ 	}
+ 	wasAssigned := s.isAssignedSequenceNumber(seg)
++	if b, ok := s.cc.(*brutalController); labBudget && ok && s.FastRecovery.Active && !wasAssigned && seg.payloadSize() > 0 {
++		if b.recoveryCredit < min(seg.payloadSize(), s.MaxPayloadSize) {
++			b.budgetWaits++
++			return false
++		}
++		limit = min(limit, b.recoveryCredit)
++	}
+ 	if !wasAssigned {
+ 		// Merge segments if allowed.
+ 		if seg.payloadSize() != 0 {
+@@ -1157,6 +1164,9 @@
+ 	s.retransmitTS = 0
+ 
+ 	s.FastRecovery.Active = true
++	if b, ok := s.cc.(*brutalController); ok {
++		b.recoveryCredit = 0
++	}
+ 	// Save state to reflect we're now in fast recovery.
+ 	//
+ 	// See : https://tools.ietf.org/html/rfc5681#section-3.2 Step 3.
+@@ -1414,6 +1424,16 @@
+ 				best.consider(seg)
+ 			}
+ 			s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
++		} else if b, ok := s.cc.(*brutalController); labPartial && ok && seg.xmitCount == 1 && b.partialCount > 0 {
++			for _, end := range b.partialEnds[:b.partialCount] {
++				if seg.sequenceNumber.LessThan(end) && end.LessThanEq(seg.sackBlock().End) &&
++					(s.rc.XmitTime.Before(seg.xmitTime) || (s.rc.XmitTime == seg.xmitTime && s.rc.EndSequence.LessThan(end))) {
++					// A new SACK right edge proves that byte was delivered. The
++					// remainder of this aggregate keeps its original loss state.
++					s.rc.updateTo(seg, rcvdSeg, end)
++					b.partialSamples++
++				}
++			}
+ 		}
+ 	}
+ 	return hasDSACK
+@@ -1585,6 +1605,7 @@
+ // updating the send-related state.
+ // +checklocks:s.ep.mu
+ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
++	oldUna, oldSacked := s.SndUna, s.ep.scoreboard.Sacked()
+ 	bestRTT := unknownRTT
+ 	brutal, _ := s.cc.(*brutalController)
+ 
+@@ -1610,6 +1631,9 @@
+ 	}
+ 	// Insert SACKBlock information into our scoreboard.
+ 	hasDSACK := false
++	if brutal != nil {
++		brutal.partialCount = 0
++	}
+ 	if s.ep.SACKPermitted {
+ 		for _, sb := range rcvdSeg.parsedOptions.SACKBlocks {
+ 			// Only insert the SACK block if the following holds
+@@ -1626,6 +1650,10 @@
+ 			// indicate spurious retransmissions.
+ 			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
+ 				before := s.ep.scoreboard.Sacked()
++				if labPartial && brutal != nil && brutal.partialCount < len(brutal.partialEnds) && !s.ep.scoreboard.IsSACKED(header.SACKBlock{Start: sb.End - 1, End: sb.End}) {
++					brutal.partialEnds[brutal.partialCount] = sb.End
++					brutal.partialCount++
++				}
+ 				s.insertSACK(sb)
+ 				if brutal != nil {
+ 					brutal.sackChange(before, s.ep.scoreboard.Sacked())
+@@ -1865,7 +1893,8 @@
+ 		// After the reorder window is calculated, detect any loss by checking
+ 		// if the time elapsed after the segments are sent is greater than the
+ 		// reorder window.
+-		if numLost := s.rc.detectLoss(rcvdSeg.rcvdTime); numLost > 0 && !s.FastRecovery.Active {
++		numLost := s.rc.detectLoss(rcvdSeg.rcvdTime)
++		if numLost > 0 && !s.FastRecovery.Active {
+ 			// If any segment is marked as lost by
+ 			// RACK, enter recovery and retransmit
+ 			// the lost segments.
+@@ -1874,6 +1903,18 @@
+ 			fastRetransmit = true
+ 		}
+ 
++		if labBudget && brutal != nil && s.FastRecovery.Active {
++			// Previously SACKed bytes retired by a cumulative ACK are counted once.
++			delivered := int(oldUna.Size(s.SndUna)) + int(s.ep.scoreboard.Sacked()) - int(oldSacked)
++			if delivered > 0 {
++				credit := delivered
++				if oldUna != s.SndUna && numLost == 0 {
++					credit += s.MaxPayloadSize
++				}
++				brutal.creditedBytes += uint64(delivered)
++				brutal.recoveryCredit = min(brutal.recoveryCredit+credit, s.SndCwnd*s.MaxPayloadSize)
++			}
++		}
+ 		if s.FastRecovery.Active {
+ 			s.rc.DoRecovery(nil, fastRetransmit)
+ 		}
+@@ -1927,6 +1968,9 @@
+ 			b.settle(0)
+ 		} else {
+ 			b.settle(seg.payloadSize())
++			if labBudget && s.FastRecovery.Active {
++				b.recoveryCredit = max(0, b.recoveryCredit-seg.payloadSize())
++			}
+ 			if repair && seg.payloadSize() > 0 {
+ 				b.record(0, s.pCount(seg, s.MaxPayloadSize))
+ 			}

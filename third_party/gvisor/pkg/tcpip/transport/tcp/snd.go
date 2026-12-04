@@ -1390,7 +1390,12 @@ func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot) bool {
 			numDSACK = 1
 		}
 		s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(numDSACK)
-		s.rc.setDSACKSeen(true)
+		// A deliberate duplicate can elicit a DSACK on an ordered path.
+		// Keep all other DSACK accounting and spurious recovery detection.
+		b, paced := s.cc.(*brutalController)
+		if !paced || b.copiedRanges == nil || !b.copiedRanges.IsSACKED(dsackBlock) {
+			s.rc.setDSACKSeen(true)
+		}
 		hasDSACK = true
 	}
 
@@ -1926,7 +1931,16 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 		if err != nil {
 			b.settle(0)
 		} else {
-			b.settle(seg.payloadSize())
+			sent := seg.payloadSize()
+			if b.duplicateData && sent > 0 && seg.flags&header.TCPFlagFin == 0 {
+				// Both wire copies represent one sequence range in the send queue.
+				// Only bytes successfully handed to the link incur pacing debt.
+				if s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber) == nil {
+					b.recordDataCopy(seg)
+					sent += seg.payloadSize()
+				}
+			}
+			b.settle(sent)
 			if repair && seg.payloadSize() > 0 {
 				b.record(0, s.pCount(seg, s.MaxPayloadSize))
 			}

@@ -20,6 +20,11 @@ import (
 // Blackhole the first flight, then hold application reads until the client
 // advertises a zero window. Both paths must resume on the same paced socket.
 func TestBrutalRepairAndWindowReopen(t *testing.T) {
+	t.Run("ordinary", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, false) })
+	t.Run("repair copies", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, true) })
+}
+
+func testBrutalRepairAndWindowReopen(t *testing.T, copies bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	server, tx, ip := pacedTestStack(t, 1)
@@ -51,8 +56,6 @@ func TestBrutalRepairAndWindowReopen(t *testing.T) {
 	forward := func(src, dst *channel.Endpoint, toClient bool) {
 		defer wg.Done()
 		blackhole := true
-		var first uint32
-		seen := false
 		var once sync.Once
 		for {
 			p := src.ReadContext(ctx)
@@ -61,13 +64,7 @@ func TestBrutalRepairAndWindowReopen(t *testing.T) {
 			}
 			h := header.TCP(p.TransportHeader().Slice())
 			if toClient && blackhole && p.Data().Size() > 0 {
-				seq := h.SequenceNumber()
-				if seen && seq == first {
-					blackhole = false
-				}
-				if !seen {
-					first, seen = seq, true
-				}
+				blackhole = server.Stats().TCP.Timeouts.Value() == 0
 				if blackhole {
 					p.DecRef()
 					continue
@@ -96,6 +93,10 @@ func TestBrutalRepairAndWindowReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sender.Close()
+	conn := sender.(*gonet.TCPConn)
+	if err := conn.SetBrutalWithDataCopies("peer", 8<<20, 20, copies); err != nil {
+		t.Fatal(err)
+	}
 	deadline, _ := ctx.Deadline()
 	sender.SetDeadline(deadline)
 	receiver.SetDeadline(deadline)
@@ -113,6 +114,10 @@ func TestBrutalRepairAndWindowReopen(t *testing.T) {
 	}
 	if err := <-sent; err != nil {
 		t.Fatal(err)
+	}
+	metrics, ok := conn.BrutalMetrics()
+	if !ok || (metrics.DataCopies > 0) != copies {
+		t.Fatalf("copies=%v, metrics=%+v", copies, metrics)
 	}
 	if !bytes.Equal(payload, got) || server.Stats().TCP.Timeouts.Value() == 0 {
 		t.Fatal("missing RTO recovery or corrupt transfer")

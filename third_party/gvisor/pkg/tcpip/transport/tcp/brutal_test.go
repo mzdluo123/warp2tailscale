@@ -6,6 +6,8 @@ import (
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -114,6 +116,12 @@ func TestBrutalSetOnConnectedSender(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := a.SetBrutalWithDataCopies("node#speed=62500000", 62500000, 25, true); err != nil {
+		t.Fatal(err)
+	}
+	if !a.snd.cc.(*brutalController).duplicateData || b.snd.cc.(*brutalController).duplicateData {
+		t.Fatal("data-copy selection leaked across connections sharing a pacing group")
+	}
 	check := func(e *Endpoint, rate int64, members, cwnd int) {
 		t.Helper()
 		m, ok := e.BrutalMetrics()
@@ -205,5 +213,64 @@ func TestBrutalSwitchToBBR(t *testing.T) {
 		if err := a.SetCongestionControl(cc); err != nil || string(a.cc) != cc {
 			t.Fatal(cc, err)
 		}
+	}
+}
+
+func TestBrutalDSACKForKnownCopy(t *testing.T) {
+	st := stack.New(stack.Options{TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
+	defer st.Close()
+	ep := testConnectedSender(st, "brutal")
+	b := ep.snd.cc.(*brutalController)
+	defer b.leave()
+	base := seqnum.Value(0xffffff00)
+	b.copiedRanges = NewSACKScoreboard(1250, base)
+	b.copiedRanges.Insert(header.SACKBlock{Start: base, End: base.Add(1250)})
+	for _, tc := range []struct {
+		name         string
+		offset, size seqnum.Size
+		reordered    bool
+	}{
+		{"copy crosses wrap", 100, 1000, false},
+		{"partly covered", 1200, 100, true},
+		{"ordinary retransmission", 1500, 300, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ack := &segment{ackNumber: base.Add(4096)}
+			ack.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: base.Add(tc.offset), End: base.Add(tc.offset + tc.size)}}
+			reports := b.dsackReports
+			if !ep.snd.walkSACK(ack, nil) || b.dsackReports != reports+1 || ep.snd.rc.DSACKSeen != tc.reordered {
+				t.Fatalf("DSACK reports %d -> %d, RACK DSACKSeen=%t", reports, b.dsackReports, ep.snd.rc.DSACKSeen)
+			}
+		})
+	}
+}
+
+func TestBrutalCopyHistoryAcrossReceiveWindow(t *testing.T) {
+	const mss = 1200
+	base := seqnum.Value(0xffffff00)
+	ep := &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}
+	ep.SACKPermitted = true
+	s := &sender{ep: ep}
+	s.SndUna = base
+	s.MaxPayloadSize = mss
+	b := &brutalController{s: s, duplicateData: true}
+	first := segment{sequenceNumber: base, txSizePlusOne: mss + 1}
+	b.recordDataCopy(&first)
+	recordAt := func(una seqnum.Value) {
+		s.SndUna = una
+		next := segment{sequenceNumber: una, txSizePlusOne: mss + 1}
+		b.recordDataCopy(&next)
+	}
+	recordAt(base.Add(8 << 20))
+	if !b.copiedRanges.IsSACKED(first.sackBlock()) {
+		t.Fatal("lost copy history after advancing one receiver window")
+	}
+	hole := header.SACKBlock{Start: base.Add(mss), End: base.Add(2 * mss)}
+	if b.copiedRanges.IsSACKED(hole) {
+		t.Fatal("uncopied bytes classified as intentional duplicates")
+	}
+	recordAt(base.Add(copyDSACKHistory + mss))
+	if b.copiedRanges.IsSACKED(first.sackBlock()) {
+		t.Fatal("expired bytes still classified as copied")
 	}
 }

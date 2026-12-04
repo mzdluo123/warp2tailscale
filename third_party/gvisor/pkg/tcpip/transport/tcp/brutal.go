@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -48,6 +49,9 @@ type brutalSlot struct {
 }
 
 type brutalController struct {
+	duplicateData bool
+	copiedRanges  *SACKScoreboard
+	dataCopies    uint64
 	s             *sender
 	key           string
 	group         *brutalGroup
@@ -124,6 +128,12 @@ func (e *Endpoint) BindBrutalPeer(key string) {
 
 // SetBrutal changes this connected sender's pacing group and target.
 func (e *Endpoint) SetBrutal(key string, rate int64, gain int) error {
+	return e.SetBrutalWithDataCopies(key, rate, gain, false)
+}
+
+// SetBrutalWithDataCopies selects whether each outgoing TCP payload sends
+// an additional copy charged to the same pacing group.
+func (e *Endpoint) SetBrutalWithDataCopies(key string, rate int64, gain int, enabled bool) error {
 	if err := validateBrutal(rate, gain); err != nil {
 		return err
 	}
@@ -137,7 +147,7 @@ func (e *Endpoint) SetBrutal(key string, rate int64, gain int) error {
 	}
 	b := &brutalController{s: e.snd, lastLog: e.stack.Clock().NowMonotonic()}
 	b.join(key)
-	b.target, b.gain = rate, gain
+	b.target, b.gain, b.duplicateData = rate, gain, enabled
 	e.snd.cc, e.cc, e.brutalPeer = b, "brutal", key
 	b.refresh()
 	if e.snd.pacingTimer.enabled() {
@@ -269,8 +279,29 @@ func (b *brutalController) settle(sent int) {
 	b.reserved = 0
 }
 
+// A DSACK may refer to data an entire advertised window behind UNA. Keep
+// one maximum scaled TCP window of history. This and the live send window
+// together span less than half the sequence space, including across wrap.
+// The board stores at most maxSACKBlocks intervals regardless of byte span.
+const copyDSACKHistory = 1 << (16 + header.MaxWndScale)
+
+// Record only payload for which the link accepted both transmissions.
+func (b *brutalController) recordDataCopy(seg *segment) {
+	s := b.s
+	b.dataCopies += uint64(s.pCount(seg, s.MaxPayloadSize))
+	if !s.ep.SACKPermitted {
+		return
+	}
+	if b.copiedRanges == nil {
+		b.copiedRanges = NewSACKScoreboard(s.ep.scoreboard.SMSS(), s.SndUna)
+	}
+	b.copiedRanges.Delete(s.SndUna - copyDSACKHistory)
+	b.copiedRanges.Insert(seg.sackBlock())
+}
+
 // BrutalMetrics reports one sending flow and its peer's aggregate state.
 type BrutalMetrics struct {
+	DataCopies               uint64 // Additional wire segments sent by this connection.
 	Peer                     string
 	Members, Cwnd            int
 	SentBytes                uint64
@@ -285,7 +316,7 @@ func (b *brutalController) metrics() BrutalMetrics {
 	b.group.mu.Lock()
 	sent := b.group.bytes
 	b.group.mu.Unlock()
-	return BrutalMetrics{Peer: b.key, Members: members, Cwnd: b.s.SndCwnd, SentBytes: sent, Target: b.target, Rate: b.rate, AckPercent: b.ackPercent}
+	return BrutalMetrics{DataCopies: b.dataCopies, Peer: b.key, Members: members, Cwnd: b.s.SndCwnd, SentBytes: sent, Target: b.target, Rate: b.rate, AckPercent: b.ackPercent}
 }
 
 // BrutalMetrics reports the active sender state, if configured.

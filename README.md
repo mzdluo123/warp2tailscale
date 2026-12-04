@@ -95,6 +95,10 @@ curl --proxy socks5h://warp-bbr-exit-mvp:1080 --proxy-user 'speed:12.5' https://
 
 代理连接默认使用 BBR，与出口节点的全局 `congestion.type` 独立。免认证、使用其他用户名，或通过 `speed:bbr` 显式选择时，均使用 BBR（密码 `bbr` 忽略大小写）。通过 HTTP Basic 或 SOCKS5 提交 `speed:<rate>[@gain]` 可将本条客户端侧 TCP 连接切换到 Brutal。速率默认以十进制 Mbps 表示，可用 `k` / `kbps`、`m` / `mbps`、`g` / `gbps`（忽略大小写），例如 `500k`、`12.5`、`1Gbps`。可选后缀如 `@2.5` 指定窗口增益，范围 0.5–8.0，步长 0.1，默认继承 `congestion.brutal.cwnd_gain`（缺省 2.0）。速率下限 0.5 Mbps，上限为 `proxy.max_brutal_mbps`，设为 0 或省略时使用 1,000,000 Mbps。非法参数会收到 HTTP 400 或 SOCKS5 子协商失败。
 
+对于能复现高丢包、长 RTT 和 Windows 乱序队列积压的下载，可在该条 HTTP 或 SOCKS5 连接显式使用用户名 `speed-redundant`，密码沿用 `速率@增益` 的格式。例如 `speed-redundant:40@2` 让发送端为每个 TCP 数据段提交两份相同载荷，包含重传。接收端使用原版 TCP。两份都消耗同一个 Brutal 发送预算，40 Mbps 目标在补偿前约有 20 Mbps 的有效载荷上限。低丢包或接收端能充分利用原速率时，使用普通 `speed` 更合适。
+
+发送端按字节区间记录已成功提交过副本的序号。DSACK 落在这些区间内时仍计入统计，RACK 只用其余 DSACK 推断是否需要放宽乱序等待。记录范围覆盖累计 ACK 后方最多 1 GiB 的序号空间，最多保存 512 个区间。普通 `speed` 和默认 BBR 继续沿用各自的发送与恢复设置。
+
 同一设备请求相同速率的 TCP 连接共享发送预算，设备身份查询失败时按客户端 IP 分组。使用 SOCKS5 时客户端可同时提供两种认证方法，节点优先选择用户名密码以读取调速参数。可设置 `logging.quiet_flows: false` 查看流日志及 TCP 指标。
 
 ## TCP 调优

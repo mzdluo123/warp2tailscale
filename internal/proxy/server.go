@@ -145,7 +145,7 @@ func parseSpeed(password string, limit float64, gain int) (int64, int, error) {
 	return int64(math.Round(mbps * 125000)), gain, nil
 }
 func (f *session) selectCongestionControl(ctx context.Context, user, password string) error {
-	if user != "speed" || strings.EqualFold(password, "bbr") {
+	if (user != "speed" && user != "speed-redundant") || strings.EqualFold(password, "bbr") {
 		if ep, ok := f.Conn.(interface{ SetCongestionControl(string) error }); ok {
 			return ep.SetCongestionControl("bbr")
 		}
@@ -170,9 +170,20 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
 	if peer == "" {
 		peer = f.src.Addr().String()
 	}
-	err = ep.SetBrutal(fmt.Sprintf("%s#speed=%d", peer, rate), rate, gain)
+	key := fmt.Sprintf("%s#speed=%d", peer, rate)
+	if user == "speed-redundant" {
+		copies, ok := f.Conn.(interface {
+			SetBrutalWithDataCopies(string, int64, int, bool) error
+		})
+		if !ok {
+			return errors.New("TCP endpoint cannot set Brutal data copies")
+		}
+		err = copies.SetBrutalWithDataCopies(key, rate, gain, true)
+	} else {
+		err = ep.SetBrutal(key, rate, gain)
+	}
 	if err == nil && !f.Quiet {
-		log.Printf("proxy=%s src=%s brutal_bytes_per_second=%d gain_tenths=%d", f.protocol, f.src, rate, gain)
+		log.Printf("proxy=%s src=%s brutal_bytes_per_second=%d gain_tenths=%d data_copies=%t", f.protocol, f.src, rate, gain, user == "speed-redundant")
 	}
 	return err
 }

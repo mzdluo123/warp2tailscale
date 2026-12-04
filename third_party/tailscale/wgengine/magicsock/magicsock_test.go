@@ -409,6 +409,65 @@ func meshStacks(logf logger.Logf, mutateNetmap func(idx int, nm *netmap.NetworkM
 	}
 }
 
+// Observe requested binds without depending on a particular local port being free.
+type portRecordingListener struct {
+	localhostListener
+	requested map[string][]uint16
+}
+
+func (l *portRecordingListener) ListenPacket(ctx context.Context, network, addr string) (net.PacketConn, error) {
+	_, raw, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	l.requested[network] = append(l.requested[network], uint16(port))
+	if port != 0 {
+		return nil, syscall.EADDRINUSE
+	}
+	return l.localhostListener.ListenPacket(ctx, network, addr)
+}
+
+func TestIPv4BindPortFallback(t *testing.T) {
+	t.Setenv("W2_BIND_IPV4_PORT", "49101")
+	bus := eventbustest.NewBus(t)
+	mon, err := netmon.New(bus, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mon.Close()
+	listener := &portRecordingListener{requested: map[string][]uint16{}}
+	opts := Options{NetMon: mon, EventBus: bus, Metrics: new(usermetric.Registry),
+		HealthTracker: health.NewTracker(bus), Logf: t.Logf, DisablePortMapper: true,
+		Port: 49102, TestOnlyPacketListener: listener}
+	conn, err := NewConn(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, port := range []uint16{49102, 0} {
+		clear(listener.requested)
+		conn.port.Store(uint32(port))
+		if err := conn.rebind(dropCurrentPort); err != nil {
+			t.Fatal(err)
+		}
+		if got := listener.requested["udp4"]; !reflect.DeepEqual(got, []uint16{49101, 0}) {
+			t.Errorf("configured port %d: udp4 bind attempts %v", port, got)
+		}
+		if got := listener.requested["udp6"]; len(got) == 0 || got[0] != port {
+			t.Errorf("configured port %d: udp6 bind attempts %v", port, got)
+		}
+	}
+	t.Setenv("W2_BIND_IPV4_PORT", "65536")
+	if invalid, err := NewConn(opts); err == nil {
+		invalid.Close()
+		t.Fatal("accepted out-of-range port")
+	}
+}
+
 func TestNewConn(t *testing.T) {
 	tstest.PanicOnLog()
 	tstest.ResourceCheck(t)

@@ -157,6 +157,7 @@ type metrics struct {
 // A Conn routes UDP packets and actively manages a list of its endpoints.
 type Conn struct {
 	// Optional per-process underlay settings, immutable after construction.
+	bindIPv4Port  uint16
 	bindIPv6      netip.Addr
 	redundantPeer netip.Addr
 
@@ -648,6 +649,14 @@ func NewConn(opts Options) (*Conn, error) {
 		return nil, errors.New("magicsock.Options.EventBus must be non-nil")
 	}
 
+	var bindIPv4Port uint16
+	if value := envknob.String("W2_BIND_IPV4_PORT"); value != "" {
+		port, err := strconv.ParseUint(value, 10, 16)
+		if err != nil {
+			return nil, fmt.Errorf("invalid W2_BIND_IPV4_PORT %q: %w", value, err)
+		}
+		bindIPv4Port = uint16(port)
+	}
 	var bindIPv6, redundantPeer netip.Addr
 	if value := envknob.String("W2_BIND_IPV6"); value != "" {
 		ip, err := netip.ParseAddr(value)
@@ -664,6 +673,7 @@ func NewConn(opts Options) (*Conn, error) {
 		redundantPeer = ip
 	}
 	c := newConn(opts.logf())
+	c.bindIPv4Port = bindIPv4Port
 	c.bindIPv6, c.redundantPeer = bindIPv6, redundantPeer
 	if !opts.ForceDiscoKey.IsZero() {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
@@ -3753,7 +3763,11 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
 	// Second best is the port that is currently in use.
 	// If those fail, fall back to 0.
 	var ports []uint16
-	if port := uint16(c.port.Load()); port != 0 {
+	port := uint16(c.port.Load())
+	if network == "udp4" && c.bindIPv4Port != 0 {
+		port = c.bindIPv4Port
+	}
+	if port != 0 {
 		ports = append(ports, port)
 	}
 	if ruc.pconn != nil && curPortFate == keepCurrentPort {

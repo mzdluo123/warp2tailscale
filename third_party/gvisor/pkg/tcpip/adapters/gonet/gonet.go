@@ -750,6 +750,15 @@ func (c *TCPConn) SetBrutalWithDataCopies(key string, rate int64, gain int, enab
 	return ep.SetBrutalWithDataCopies(key, rate, gain, enabled)
 }
 
+// SetBrutalRepairCopies configures one additional payload copy on retransmission.
+func (c *TCPConn) SetBrutalRepairCopies(key string, rate int64, gain int) error {
+	ep, ok := c.ep.(*tcp.Endpoint)
+	if !ok {
+		return errors.New("expected TCP endpoint")
+	}
+	return ep.SetBrutalRepairCopies(key, rate, gain)
+}
+
 // SetCongestionControl selects a congestion controller for this TCP socket.
 func (c *TCPConn) SetCongestionControl(cc string) error {
 	ep, ok := c.ep.(*tcp.Endpoint)

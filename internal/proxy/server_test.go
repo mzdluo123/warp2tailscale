@@ -69,6 +69,20 @@ func (c recordingConn) SetBrutalWithDataCopies(k string, r int64, g int, enabled
 	return c.SetBrutal(k, r, g)
 }
 
+func (c recordingConn) SetBrutalRepairCopies(k string, r int64, g int) error {
+	c.changes <- setting{k + "/repair", r, g}
+	return nil
+}
+
+func TestHTTPConnectWithRepairCopies(t *testing.T) {
+	f := serveTest(t, Server{DialTCP: echoDial, MaxMbps: 50})
+	c := f.connect(t)
+	token := base64.StdEncoding.EncodeToString([]byte("speed-repair:40@2"))
+	fmt.Fprintf(c, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\nProxy-Authorization: Basic %s\r\n\r\n", token)
+	expect(t, c, []byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	f.expectSetting(t, setting{"127.0.0.1#speed=5000000/repair", 5000000, 20})
+}
+
 func TestHTTPConnectWithDataCopies(t *testing.T) {
 	f := serveTest(t, Server{DialTCP: echoDial, MaxMbps: 50})
 	c := f.connect(t)

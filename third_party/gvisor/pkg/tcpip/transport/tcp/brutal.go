@@ -48,8 +48,16 @@ type brutalSlot struct {
 	acked, losses int64
 }
 
+type brutalCopyPolicy uint8
+
+const (
+	brutalCopyNone brutalCopyPolicy = iota
+	brutalCopyRetransmissions
+	brutalCopyAll
+)
+
 type brutalController struct {
-	duplicateData bool
+	copyPolicy    brutalCopyPolicy
 	copiedRanges  *SACKScoreboard
 	dataCopies    uint64
 	s             *sender
@@ -128,12 +136,24 @@ func (e *Endpoint) BindBrutalPeer(key string) {
 
 // SetBrutal changes this connected sender's pacing group and target.
 func (e *Endpoint) SetBrutal(key string, rate int64, gain int) error {
-	return e.SetBrutalWithDataCopies(key, rate, gain, false)
+	return e.setBrutal(key, rate, gain, brutalCopyNone)
 }
 
 // SetBrutalWithDataCopies selects whether each outgoing TCP payload sends
 // an additional copy charged to the same pacing group.
 func (e *Endpoint) SetBrutalWithDataCopies(key string, rate int64, gain int, enabled bool) error {
+	if enabled {
+		return e.setBrutal(key, rate, gain, brutalCopyAll)
+	}
+	return e.SetBrutal(key, rate, gain)
+}
+
+// SetBrutalRepairCopies sends one extra copy only when retransmitting payload.
+func (e *Endpoint) SetBrutalRepairCopies(key string, rate int64, gain int) error {
+	return e.setBrutal(key, rate, gain, brutalCopyRetransmissions)
+}
+
+func (e *Endpoint) setBrutal(key string, rate int64, gain int, policy brutalCopyPolicy) error {
 	if err := validateBrutal(rate, gain); err != nil {
 		return err
 	}
@@ -147,7 +167,7 @@ func (e *Endpoint) SetBrutalWithDataCopies(key string, rate int64, gain int, ena
 	}
 	b := &brutalController{s: e.snd, lastLog: e.stack.Clock().NowMonotonic()}
 	b.join(key)
-	b.target, b.gain, b.duplicateData = rate, gain, enabled
+	b.target, b.gain, b.copyPolicy = rate, gain, policy
 	e.snd.cc, e.cc, e.brutalPeer = b, "brutal", key
 	b.refresh()
 	if e.snd.pacingTimer.enabled() {

@@ -20,11 +20,12 @@ import (
 // Blackhole the first flight, then hold application reads until the client
 // advertises a zero window. Both paths must resume on the same paced socket.
 func TestBrutalRepairAndWindowReopen(t *testing.T) {
-	t.Run("ordinary", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, false) })
-	t.Run("repair copies", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, true) })
+	t.Run("ordinary", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, false, false) })
+	t.Run("all data copies", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, true, false) })
+	t.Run("only retransmission copies", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, true, true) })
 }
 
-func testBrutalRepairAndWindowReopen(t *testing.T, copies bool) {
+func testBrutalRepairAndWindowReopen(t *testing.T, copies, repairOnly bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	server, tx, ip := pacedTestStack(t, 1)
@@ -53,6 +54,7 @@ func testBrutalRepairAndWindowReopen(t *testing.T, copies bool) {
 	defer ln.Close()
 	closedWindow := make(chan struct{})
 	var wg sync.WaitGroup
+	initialSeqs := make(map[uint32]bool)
 	forward := func(src, dst *channel.Endpoint, toClient bool) {
 		defer wg.Done()
 		blackhole := true
@@ -66,6 +68,10 @@ func testBrutalRepairAndWindowReopen(t *testing.T, copies bool) {
 			if toClient && blackhole && p.Data().Size() > 0 {
 				blackhole = server.Stats().TCP.Timeouts.Value() == 0
 				if blackhole {
+					if repairOnly && initialSeqs[h.SequenceNumber()] {
+						t.Errorf("original payload sent twice before first RTO at seq %d", h.SequenceNumber())
+					}
+					initialSeqs[h.SequenceNumber()] = true
 					p.DecRef()
 					continue
 				}
@@ -94,7 +100,12 @@ func testBrutalRepairAndWindowReopen(t *testing.T, copies bool) {
 	}
 	defer sender.Close()
 	conn := sender.(*gonet.TCPConn)
-	if err := conn.SetBrutalWithDataCopies("peer", 8<<20, 20, copies); err != nil {
+	if repairOnly {
+		err = conn.SetBrutalRepairCopies("peer", 8<<20, 20)
+	} else {
+		err = conn.SetBrutalWithDataCopies("peer", 8<<20, 20, copies)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	deadline, _ := ctx.Deadline()

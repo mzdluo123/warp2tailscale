@@ -1932,7 +1932,8 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 			b.settle(0)
 		} else {
 			sent := seg.payloadSize()
-			if b.duplicateData && sent > 0 && seg.flags&header.TCPFlagFin == 0 {
+			duplicate := b.copyPolicy == brutalCopyAll || (b.copyPolicy == brutalCopyRetransmissions && seg.xmitCount > 1)
+			if duplicate && sent > 0 && seg.flags&header.TCPFlagFin == 0 {
 				// Both wire copies represent one sequence range in the send queue.
 				// Only bytes successfully handed to the link incur pacing debt.
 				if s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber) == nil {

@@ -119,7 +119,7 @@ func TestBrutalSetOnConnectedSender(t *testing.T) {
 	if err := a.SetBrutalWithDataCopies("node#speed=62500000", 62500000, 25, true); err != nil {
 		t.Fatal(err)
 	}
-	if !a.snd.cc.(*brutalController).duplicateData || b.snd.cc.(*brutalController).duplicateData {
+	if a.snd.cc.(*brutalController).copyPolicy != brutalCopyAll || b.snd.cc.(*brutalController).copyPolicy != brutalCopyNone {
 		t.Fatal("data-copy selection leaked across connections sharing a pacing group")
 	}
 	check := func(e *Endpoint, rate int64, members, cwnd int) {
@@ -253,7 +253,7 @@ func TestBrutalCopyHistoryAcrossReceiveWindow(t *testing.T) {
 	s := &sender{ep: ep}
 	s.SndUna = base
 	s.MaxPayloadSize = mss
-	b := &brutalController{s: s, duplicateData: true}
+	b := &brutalController{s: s, copyPolicy: brutalCopyAll}
 	first := segment{sequenceNumber: base, txSizePlusOne: mss + 1}
 	b.recordDataCopy(&first)
 	recordAt := func(una seqnum.Value) {

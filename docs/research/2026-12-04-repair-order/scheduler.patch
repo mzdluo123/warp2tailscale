@@ -1,0 +1,278 @@
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
+index 0916d97..8c7fbe1 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
+@@ -7,6 +7,7 @@ import (
+ 	"log"
+ 	"math"
+ 	"math/bits"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -48,20 +49,22 @@ type brutalSlot struct {
+ }
+ 
+ type brutalController struct {
+-	s             *sender
+-	key           string
+-	group         *brutalGroup
+-	target, rate  int64
+-	gain          int
+-	quiet         bool
+-	lastLog       tcpip.MonotonicTime
+-	ackPercent    int64
+-	sackCredit    int
+-	rackLossMarks uint64
+-	dsackReports  uint64
+-	slots         [4]brutalSlot
+-	start         tcpip.MonotonicTime
+-	reserved      time.Duration
++	orderStudy, bridgeFirst, lastBypass bool
++	orderSends, orderBypasses           uint64
++	s                                   *sender
++	key                                 string
++	group                               *brutalGroup
++	target, rate                        int64
++	gain                                int
++	quiet                               bool
++	lastLog                             tcpip.MonotonicTime
++	ackPercent                          int64
++	sackCredit                          int
++	rackLossMarks                       uint64
++	dsackReports                        uint64
++	slots                               [4]brutalSlot
++	start                               tcpip.MonotonicTime
++	reserved                            time.Duration
+ }
+ 
+ func newBrutal(s *sender) *brutalController {
+@@ -136,6 +139,11 @@ func (e *Endpoint) SetBrutal(key string, rate int64, gain int) error {
+ 		old.leave()
+ 	}
+ 	b := &brutalController{s: e.snd, lastLog: e.stack.Clock().NowMonotonic()}
++	if prefix, mode, ok := strings.Cut(key, "\x00lab:"); ok {
++		key = prefix
++		b.orderStudy = true
++		b.bridgeFirst = mode == "bridge"
++	}
+ 	b.join(key)
+ 	b.target, b.gain = rate, gain
+ 	e.snd.cc, e.cc, e.brutalPeer = b, "brutal", key
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/rack.go b/third_party/gvisor/pkg/tcpip/transport/tcp/rack.go
+index 1a516ed..ea1a9c2 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/rack.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/rack.go
+@@ -15,6 +15,7 @@
+ package tcp
+ 
+ import (
++	"log"
+ 	"math"
+ 	"time"
+ 
+@@ -425,6 +426,67 @@ func (rc *rackControl) reorderTimerExpired() tcpip.Error {
+ 	return nil
+ }
+ 
++// repairChoices inspects marked bytes in send order. A hole is the missing
++// sequence space between successive SACK blocks, or a leading/trailing hole.
++// Count each hole once even when several queued segments intersect it.
++type repairChoices struct {
++	holes   int
++	bridges int
++	target  *segment
++	start   seqnum.Value
++	length  int
++}
++
++func (snd *sender) repairOptions(first *segment, blocks []header.SACKBlock, countAll bool) repairChoices {
++	var c repairChoices
++	end := snd.SndUna.Add(snd.SndWnd)
++	right, lastHole := 0, -1
++	for seg := first; seg != nil && seg != snd.writeNext && seg.xmitCount > 0; seg = seg.Next() {
++		if !seg.sequenceNumber.LessThan(end) {
++			break
++		}
++		if !seg.lost || seg.payloadSize() == 0 {
++			continue
++		}
++		pos := seg.sequenceNumber
++		stop := seg.sackBlock().End
++		if end.LessThan(stop) && pos.Size(end) < seqnum.Size(snd.MaxPayloadSize) {
++			continue
++		}
++		if end.LessThan(stop) {
++			stop = end
++		}
++		for pos.LessThan(stop) {
++			for right < len(blocks) && blocks[right].End.LessThanEq(pos) {
++				right++
++			}
++			if right < len(blocks) && blocks[right].Start.LessThanEq(pos) {
++				pos = blocks[right].End
++				continue
++			}
++			limit := stop
++			if right < len(blocks) && blocks[right].Start.LessThan(limit) {
++				limit = blocks[right].Start
++			}
++			if right != lastHole {
++				c.holes++
++				lastHole = right
++			}
++			if right > 0 && right < len(blocks) && pos == blocks[right-1].End && limit == blocks[right].Start && pos.Size(limit) <= seqnum.Size(snd.ep.scoreboard.SMSS()) {
++				c.bridges++
++				if c.target == nil {
++					c.target, c.start, c.length = seg, pos, int(pos.Size(limit))
++					if !countAll {
++						return c
++					}
++				}
++			}
++			pos = limit
++		}
++	}
++	return c
++}
++
+ // DoRecovery implements lossRecovery.DoRecovery.
+ //
+ // +checklocks:rc.snd.ep.mu
+@@ -437,8 +499,11 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+ 	var dataSent bool
+ 	var blocks [maxSACKBlocks]header.SACKBlock
+ 	var scan sackScan
++	var all []header.SACKBlock
++	b, _ := snd.cc.(*brutalController)
+ 	// Iterate the writeList and retransmit the segments which are marked
+ 	// as lost by RACK.
++recovery:
+ 	for seg := snd.writeList.Front(); seg != nil && seg.xmitCount > 0; seg = seg.Next() {
+ 		if seg == snd.writeNext {
+ 			break
+@@ -453,6 +518,7 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+ 		// and the unsent part of a repair stays marked for the next pass.
+ 		if scan.remaining == nil {
+ 			scan = snd.ep.scoreboard.scan(blocks[:0])
++			all = scan.remaining
+ 		}
+ 		size, covered := scan.prefix(seg.sackBlock())
+ 		if covered {
+@@ -461,17 +527,54 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+ 			continue
+ 		}
+ 
+-		// Check the congestion window after entering recovery.
+-		if snd.Outstanding >= snd.SndCwnd {
+-			break
+-		}
+-
+-		limit := min(int(size), int(snd.ep.scoreboard.SMSS()))
+-		if sent := snd.maybeSendSegment(seg, limit, snd.SndUna.Add(snd.SndWnd)); !sent {
+-			break
++		for {
++			if snd.Outstanding >= snd.SndCwnd {
++				break recovery
++			}
++			target := seg
++			firstSeq := seg.sequenceNumber
++			limit := min(int(size), int(snd.ep.scoreboard.SMSS()))
++			var choices repairChoices
++			sample, preferBridge := false, false
++			if b != nil && b.orderStudy {
++				sample = b.orderSends%127 == 0
++				preferBridge = b.bridgeFirst && !b.lastBypass && len(all) >= 48
++				if sample || preferBridge {
++					choices = snd.repairOptions(seg, all, sample)
++				}
++			}
++			bypass := preferBridge && choices.target != nil && choices.start != firstSeq
++			if bypass {
++				target = choices.target
++				limit = choices.length
++				if offset := int(target.sequenceNumber.Size(choices.start)); offset > 0 {
++					if !b.ready(snd.ep.stack.Clock().NowMonotonic(), limit) {
++						break recovery
++					}
++					snd.splitSeg(target, offset)
++					target = target.Next()
++				}
++			}
++			if !snd.maybeSendSegment(target, limit, snd.SndUna.Add(snd.SndWnd)) {
++				break recovery
++			}
++			dataSent = true
++			snd.Outstanding += snd.pCount(target, snd.MaxPayloadSize)
++			if b != nil && b.orderStudy {
++				b.orderSends++
++				b.lastBypass = bypass
++				if bypass {
++					b.orderBypasses++
++				}
++				if sample {
++					log.Printf("repair-order port=%d sends=%d bypasses=%d una=%d first=%d seq=%d size=%d ranges=%d holes=%d bridges=%d bridge=%d bridge_size=%d", snd.ep.TransportEndpointInfo.ID.RemotePort, b.orderSends, b.orderBypasses, snd.SndUna, firstSeq, target.sequenceNumber, target.payloadSize(), len(all), choices.holes, choices.bridges, choices.start, choices.length)
++				}
++			}
++			if !bypass {
++				break
++			}
++			// After a bypass the original oldest candidate remains eligible.
+ 		}
+-		dataSent = true
+-		snd.Outstanding += snd.pCount(seg, snd.MaxPayloadSize)
+ 	}
+ 
+ 	snd.postXmit(dataSent, true /* shouldScheduleProbe */)
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/repair_order_test.go b/third_party/gvisor/pkg/tcpip/transport/tcp/repair_order_test.go
+new file mode 100644
+index 0000000..21ca7a3
+--- /dev/null
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/repair_order_test.go
+@@ -0,0 +1,46 @@
++package tcp
++
++import (
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++)
++
++func TestRepairChoicesAcrossSequenceWrap(t *testing.T) {
++	const mss = 200
++	origin := seqnum.Value(0xffffff00)
++	snd := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, origin)}}
++	snd.MaxPayloadSize, snd.SndWnd, snd.SndUna = mss, 1800, origin
++	snd.writeList.set = make(map[*segment]struct{})
++	add := func(offset, length int, lost bool) *segment {
++		seg := &segment{sequenceNumber: origin.Add(seqnum.Size(offset)), xmitCount: 1, lost: lost, txSizePlusOne: int32(length + 1)}
++		snd.writeList.PushBack(seg)
++		return seg
++	}
++	first := add(0, 100, true)
++	add(100, 100, true)
++	batch := add(200, 600, true)
++	add(800, 200, false)
++	wall := add(1000, 200, true)
++	// Both leading segments share a hole. A single repair inside the aggregate
++	// can join the first two SACK blocks. The last hole lies beyond writeNext.
++	blocks := []header.SACKBlock{
++		{Start: origin.Add(200), End: origin.Add(350)},
++		{Start: origin.Add(500), End: origin.Add(800)},
++		{Start: origin.Add(1200), End: origin.Add(1300)},
++	}
++	snd.writeNext = wall
++	c := snd.repairOptions(first, blocks, true)
++	if c.holes != 2 || c.bridges != 1 || c.target != batch || c.start != origin.Add(350) || c.length != 150 {
++		t.Fatalf("unexpected choices %+v", c)
++	}
++	snd.SndWnd = 400
++	if c := snd.repairOptions(first, blocks, true); c.holes != 2 || c.bridges != 0 {
++		t.Fatalf("window crosses potential bridge: %+v", c)
++	}
++	snd.SndWnd = 300
++	if c := snd.repairOptions(first, blocks, true); c.holes != 1 || c.bridges != 0 {
++		t.Fatalf("less than an MSS fits: %+v", c)
++	}
++}

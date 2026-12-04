@@ -1,0 +1,263 @@
+diff --git a/docs/research/2026-12-04-loss-recovery/native_windows_origin.go b/docs/research/2026-12-04-loss-recovery/native_windows_origin.go
+index 403abd1..7bb8744 100644
+--- a/docs/research/2026-12-04-loss-recovery/native_windows_origin.go
++++ b/docs/research/2026-12-04-loss-recovery/native_windows_origin.go
+@@ -82,11 +82,17 @@ func main() {
+ 		}
+ 		c := r.Context().Value(key{}).(*gonet.TCPConn)
+ 		mode := r.URL.Query().Get("mode")
+-		if mode != "base" && mode != "pair" {
++		if mode != "base" && mode != "pair" && mode != "repair" {
+ 			http.Error(w, "invalid test", 400)
+ 			return
+ 		}
+-		if err := c.SetBrutalWithDataCopies("isolated", 5000000, 20, mode == "pair"); err != nil {
++		var err error
++		if mode == "repair" {
++			err = c.SetBrutalRepairCopies("isolated", 5000000, 20)
++		} else {
++			err = c.SetBrutalWithDataCopies("isolated", 5000000, 20, mode == "pair")
++		}
++		if err != nil {
+ 			http.Error(w, err.Error(), 500)
+ 			return
+ 		}
+diff --git a/docs/research/2026-12-04-loss-recovery/native_windows_receiver.py b/docs/research/2026-12-04-loss-recovery/native_windows_receiver.py
+index d856729..c4e418d 100644
+--- a/docs/research/2026-12-04-loss-recovery/native_windows_receiver.py
++++ b/docs/research/2026-12-04-loss-recovery/native_windows_receiver.py
+@@ -38,7 +38,7 @@ def measure(host, seconds, warmup, mode):
+         time.sleep(max(0, deadline - time.monotonic()))
+         points.append(total)
+     elapsed = time.monotonic() - start
+-    return dict(epoch=epoch, seconds=elapsed, initial=points[0], body=points[-1],
++    return dict(port=conn.sock.getsockname()[1], epoch=epoch, seconds=elapsed, initial=points[0], body=points[-1],
+                 mbps=8e-6*(points[-1]-points[0])/elapsed, errors=errors,
+                 windows=[b-a for a, b in zip(points, points[1:])])
+ 
+@@ -48,7 +48,7 @@ if __name__ == "__main__":
+     parser.add_argument("host")
+     parser.add_argument("seconds", type=int)
+     parser.add_argument("warmup", type=int)
+-    parser.add_argument("mode", choices=("base", "pair"))
++    parser.add_argument("mode", choices=("base", "pair", "repair"))
+     args = parser.parse_args()
+     if args.seconds <= 0 or args.warmup < 0:
+         parser.error("expected positive measurement time and nonnegative warmup")
+diff --git a/internal/proxy/server.go b/internal/proxy/server.go
+index bbbdcbc..02c9800 100644
+--- a/internal/proxy/server.go
++++ b/internal/proxy/server.go
+@@ -145,7 +145,7 @@ func parseSpeed(password string, limit float64, gain int) (int64, int, error) {
+ 	return int64(math.Round(mbps * 125000)), gain, nil
+ }
+ func (f *session) selectCongestionControl(ctx context.Context, user, password string) error {
+-	if (user != "speed" && user != "speed-redundant") || strings.EqualFold(password, "bbr") {
++	if (user != "speed" && user != "speed-redundant" && user != "speed-repair") || strings.EqualFold(password, "bbr") {
+ 		if ep, ok := f.Conn.(interface{ SetCongestionControl(string) error }); ok {
+ 			return ep.SetCongestionControl("bbr")
+ 		}
+@@ -171,7 +171,15 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
+ 		peer = f.src.Addr().String()
+ 	}
+ 	key := fmt.Sprintf("%s#speed=%d", peer, rate)
+-	if user == "speed-redundant" {
++	if user == "speed-repair" {
++		conn, ok := f.Conn.(interface {
++			SetBrutalRepairCopies(string, int64, int) error
++		})
++		if !ok {
++			return errors.New("TCP endpoint cannot set Brutal repair copies")
++		}
++		err = conn.SetBrutalRepairCopies(key, rate, gain)
++	} else if user == "speed-redundant" {
+ 		copies, ok := f.Conn.(interface {
+ 			SetBrutalWithDataCopies(string, int64, int, bool) error
+ 		})
+diff --git a/third_party/gvisor/pkg/tcpip/adapters/gonet/gonet.go b/third_party/gvisor/pkg/tcpip/adapters/gonet/gonet.go
+index 33a1c53..8fecce8 100644
+--- a/third_party/gvisor/pkg/tcpip/adapters/gonet/gonet.go
++++ b/third_party/gvisor/pkg/tcpip/adapters/gonet/gonet.go
+@@ -750,6 +750,15 @@ func (c *TCPConn) SetBrutalWithDataCopies(key string, rate int64, gain int, enab
+ 	return ep.SetBrutalWithDataCopies(key, rate, gain, enabled)
+ }
+ 
++// SetBrutalRepairCopies configures one additional payload copy on retransmission.
++func (c *TCPConn) SetBrutalRepairCopies(key string, rate int64, gain int) error {
++	ep, ok := c.ep.(*tcp.Endpoint)
++	if !ok {
++		return errors.New("expected TCP endpoint")
++	}
++	return ep.SetBrutalRepairCopies(key, rate, gain)
++}
++
+ // SetCongestionControl selects a congestion controller for this TCP socket.
+ func (c *TCPConn) SetCongestionControl(cc string) error {
+ 	ep, ok := c.ep.(*tcp.Endpoint)
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
+index a4cfa6c..e435464 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
+@@ -7,6 +7,7 @@ import (
+ 	"log"
+ 	"math"
+ 	"math/bits"
++	"os"
+ 	"sync"
+ 	"time"
+ 
+@@ -49,23 +50,25 @@ type brutalSlot struct {
+ }
+ 
+ type brutalController struct {
+-	duplicateData bool
+-	copiedRanges  *SACKScoreboard
+-	dataCopies    uint64
+-	s             *sender
+-	key           string
+-	group         *brutalGroup
+-	target, rate  int64
+-	gain          int
+-	quiet         bool
+-	lastLog       tcpip.MonotonicTime
+-	ackPercent    int64
+-	sackCredit    int
+-	rackLossMarks uint64
+-	dsackReports  uint64
+-	slots         [4]brutalSlot
+-	start         tcpip.MonotonicTime
+-	reserved      time.Duration
++	duplicateData                                        bool
++	copyRepairsOnly                                      bool
++	studyOriginalBytes, studyRepairBytes, studyCopyBytes uint64
++	copiedRanges                                         *SACKScoreboard
++	dataCopies                                           uint64
++	s                                                    *sender
++	key                                                  string
++	group                                                *brutalGroup
++	target, rate                                         int64
++	gain                                                 int
++	quiet                                                bool
++	lastLog                                              tcpip.MonotonicTime
++	ackPercent                                           int64
++	sackCredit                                           int
++	rackLossMarks                                        uint64
++	dsackReports                                         uint64
++	slots                                                [4]brutalSlot
++	start                                                tcpip.MonotonicTime
++	reserved                                             time.Duration
+ }
+ 
+ func newBrutal(s *sender) *brutalController {
+@@ -134,6 +137,15 @@ func (e *Endpoint) SetBrutal(key string, rate int64, gain int) error {
+ // SetBrutalWithDataCopies selects whether each outgoing TCP payload sends
+ // an additional copy charged to the same pacing group.
+ func (e *Endpoint) SetBrutalWithDataCopies(key string, rate int64, gain int, enabled bool) error {
++	return e.setBrutalCopies(key, rate, gain, enabled, false)
++}
++
++// SetBrutalRepairCopies sends one extra copy only on TCP payload retransmission.
++func (e *Endpoint) SetBrutalRepairCopies(key string, rate int64, gain int) error {
++	return e.setBrutalCopies(key, rate, gain, true, true)
++}
++
++func (e *Endpoint) setBrutalCopies(key string, rate int64, gain int, enabled, repairsOnly bool) error {
+ 	if err := validateBrutal(rate, gain); err != nil {
+ 		return err
+ 	}
+@@ -147,7 +159,10 @@ func (e *Endpoint) SetBrutalWithDataCopies(key string, rate int64, gain int, ena
+ 	}
+ 	b := &brutalController{s: e.snd, lastLog: e.stack.Clock().NowMonotonic()}
+ 	b.join(key)
+-	b.target, b.gain, b.duplicateData = rate, gain, enabled
++	if client := os.Getenv("W2_REPAIR_STUDY_CLIENT"); client != "" && e.TransportEndpointInfo.ID.RemoteAddress.String() == client {
++		b.quiet = false
++	}
++	b.target, b.gain, b.duplicateData, b.copyRepairsOnly = rate, gain, enabled, repairsOnly
+ 	e.snd.cc, e.cc, e.brutalPeer = b, "brutal", key
+ 	b.refresh()
+ 	if e.snd.pacingTimer.enabled() {
+@@ -165,6 +180,7 @@ func (b *brutalController) refresh() {
+ 	if !b.quiet && now.Sub(b.lastLog) >= time.Second {
+ 		b.lastLog = now
+ 		m := b.metrics()
++		log.Printf("copy-study port=%d repairs_only=%t original=%d repair=%d copy_bytes=%d copies=%d", b.s.ep.TransportEndpointInfo.ID.RemotePort, b.copyRepairsOnly, b.studyOriginalBytes, b.studyRepairBytes, b.studyCopyBytes, b.dataCopies)
+ 		log.Printf("cc=brutal peer=%q group_members=%d group_sent_bytes=%d target_bytes_per_second=%d pacing_bytes_per_second=%d ack_percent=%d cwnd=%d retransmits=%d client_port=%d rack_loss_marks=%d dsack_reports=%d rto=%d", m.Peer, m.Members, m.SentBytes, m.Target, m.Rate, m.AckPercent, m.Cwnd, b.s.ep.stats.SendErrors.Retransmits.Value(),
+ 			b.s.ep.TransportEndpointInfo.ID.RemotePort, b.rackLossMarks, b.dsackReports, b.s.ep.stats.SendErrors.Timeouts.Value())
+ 	}
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal_transfer_test.go b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal_transfer_test.go
+index f6a90d5..057a0bb 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal_transfer_test.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal_transfer_test.go
+@@ -20,11 +20,12 @@ import (
+ // Blackhole the first flight, then hold application reads until the client
+ // advertises a zero window. Both paths must resume on the same paced socket.
+ func TestBrutalRepairAndWindowReopen(t *testing.T) {
+-	t.Run("ordinary", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, false) })
+-	t.Run("repair copies", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, true) })
++	t.Run("ordinary", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, false, false) })
++	t.Run("all data copies", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, true, false) })
++	t.Run("only retransmission copies", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, true, true) })
+ }
+ 
+-func testBrutalRepairAndWindowReopen(t *testing.T, copies bool) {
++func testBrutalRepairAndWindowReopen(t *testing.T, copies, repairOnly bool) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+ 	defer cancel()
+ 	server, tx, ip := pacedTestStack(t, 1)
+@@ -53,6 +54,7 @@ func testBrutalRepairAndWindowReopen(t *testing.T, copies bool) {
+ 	defer ln.Close()
+ 	closedWindow := make(chan struct{})
+ 	var wg sync.WaitGroup
++	initialSeqs := make(map[uint32]bool)
+ 	forward := func(src, dst *channel.Endpoint, toClient bool) {
+ 		defer wg.Done()
+ 		blackhole := true
+@@ -66,6 +68,10 @@ func testBrutalRepairAndWindowReopen(t *testing.T, copies bool) {
+ 			if toClient && blackhole && p.Data().Size() > 0 {
+ 				blackhole = server.Stats().TCP.Timeouts.Value() == 0
+ 				if blackhole {
++					if repairOnly && initialSeqs[h.SequenceNumber()] {
++						t.Errorf("original payload sent twice before first RTO at seq %d", h.SequenceNumber())
++					}
++					initialSeqs[h.SequenceNumber()] = true
+ 					p.DecRef()
+ 					continue
+ 				}
+@@ -94,7 +100,12 @@ func testBrutalRepairAndWindowReopen(t *testing.T, copies bool) {
+ 	}
+ 	defer sender.Close()
+ 	conn := sender.(*gonet.TCPConn)
+-	if err := conn.SetBrutalWithDataCopies("peer", 8<<20, 20, copies); err != nil {
++	if repairOnly {
++		err = conn.SetBrutalRepairCopies("peer", 8<<20, 20)
++	} else {
++		err = conn.SetBrutalWithDataCopies("peer", 8<<20, 20, copies)
++	}
++	if err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	deadline, _ := ctx.Deadline()
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go b/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
+index 4168b84..0103607 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
+@@ -1932,11 +1932,17 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
+ 			b.settle(0)
+ 		} else {
+ 			sent := seg.payloadSize()
+-			if b.duplicateData && sent > 0 && seg.flags&header.TCPFlagFin == 0 {
++			if seg.xmitCount > 1 {
++				b.studyRepairBytes += uint64(sent)
++			} else {
++				b.studyOriginalBytes += uint64(sent)
++			}
++			if b.duplicateData && (!b.copyRepairsOnly || seg.xmitCount > 1) && sent > 0 && seg.flags&header.TCPFlagFin == 0 {
+ 				// Both wire copies represent one sequence range in the send queue.
+ 				// Only bytes successfully handed to the link incur pacing debt.
+ 				if s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber) == nil {
+ 					b.recordDataCopy(seg)
++					b.studyCopyBytes += uint64(seg.payloadSize())
+ 					sent += seg.payloadSize()
+ 				}
+ 			}

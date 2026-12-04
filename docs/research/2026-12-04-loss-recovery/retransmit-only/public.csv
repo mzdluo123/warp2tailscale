@@ -1,0 +1,9 @@
+trial,planned_trial,mode,status,direct_samples,path_samples,body_mbps,seconds,outer_large_unseen_pct,max_ranges,acks_at_48,ack_count,server_cpu_pct,windows_tailscale_cpu_pct,original_bytes,retransmit_bytes,extra_copy_bytes,extra_segments,extra_pct_of_all_payload,peak_rolling_10s_outer_mbps,windows_capture_drops,server_capture_drops,utc,preflight_rtt_ms,observed_udp_port,exclusion_reason
+P1,P1,speed,accepted,15,15,4.181,45.01,11.99,48,7401,28322,4.89,5.31,24618166,11944728,0,0,0.0,11.36,0,0,2026-12-04T07:29:09+00:00,180,8374,
+P2,P2,speed-repair,accepted,15,15,12.012,45.0,10.649,48,64573,148149,33.5,18.27,71369204,59632815,59632815,51962,31.281,47.184,0,0,2026-12-04T07:31:10+00:00,180,8374,
+P3,P3,speed-repair,accepted,15,15,20.455,45.0,10.422,48,66881,193223,33.29,19.53,114887736,65042378,65042378,56471,26.551,54.428,0,0,2026-12-04T07:33:14+00:00,179,8374,
+P4,P4,speed,accepted,15,15,5.789,45.01,10.82,48,39461,69749,16.94,8.95,41017722,48746981,0,0,0.0,42.189,0,0,2026-12-04T07:35:15+00:00,180,8374,
+P5,P5,speed,accepted,15,15,11.542,45.02,10.507,48,59688,108702,23.17,14.82,67031706,72956537,0,0,0.0,40.1,0,0,2026-12-04T07:37:16+00:00,180,8374,
+P6,P6,speed-repair,accepted,15,15,21.015,45.0,10.363,48,66680,197062,33.53,21.51,118001048,66486724,66486724,57516,26.491,54.396,0,0,2026-12-04T07:39:16+00:00,180,8374,
+A1,A1,speed,excluded,,,,,,,,,,,,,,,,,,,,,,preflight-direct-endpoint-unavailable
+A1b,A1,speed,excluded,,,,,,,,,,,,,,,,,,,,,,preflight-direct-endpoint-unavailable

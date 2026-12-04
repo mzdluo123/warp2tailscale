@@ -1,0 +1,5 @@
+trial,policy,utc,seconds,body_bytes,body_mbps,direct_samples,path_samples,direct_qualified
+S1,speed,2026-12-04T07:42:12+00:00,40.01,99958515,19.988,12,13,False
+S2,speed-repair,2026-12-04T07:42:52+00:00,40.01,117866227,23.569,13,13,True
+S3,speed-repair,2026-12-04T07:43:33+00:00,40.01,73940723,14.785,13,13,True
+S4,speed,2026-12-04T07:44:14+00:00,40.0,60276467,12.054,13,13,True

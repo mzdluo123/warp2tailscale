@@ -97,7 +97,7 @@ curl --proxy socks5h://warp-bbr-exit-mvp:1080 --proxy-user 'speed:12.5' https://
 
 对于能复现高丢包、长 RTT 和 Windows 乱序队列积压的下载，可在该条 HTTP 或 SOCKS5 连接显式使用用户名 `speed-redundant`，密码沿用 `速率@增益` 的格式。例如 `speed-redundant:40@2` 让发送端为每个 TCP 数据段提交两份相同载荷，包含重传。接收端使用原版 TCP。两份都消耗同一个 Brutal 发送预算，40 Mbps 目标在补偿前约有 20 Mbps 的有效载荷上限。低丢包或接收端能充分利用原速率时，使用普通 `speed` 更合适。[Windows 单连接实测与选用条件](docs/research/2026-12-04-loss-recovery/README.md)
 
-若希望仅在 TCP 判定需要重传时才多花一份带宽，可在单条连接上使用 `speed-repair:40@2`。新数据首发一份，每次重传载荷时额外发送一份。普通 `speed`、`speed-repair` 与 `speed-redundant` 在同一客户端、同一目标速率下共用发送预算。实际收益随丢包分布变化，可在同一链路上与普通 `speed` 交替比较。
+若希望仅在 TCP 判定需要重传时才多花一份带宽，可在单条连接上使用 `speed-repair:40@2`。新数据首发一份，每次重传载荷时额外发送一份。普通 `speed`、`speed-repair` 与 `speed-redundant` 在同一客户端、同一目标速率下共用发送预算。实际收益随丢包分布变化，可在同一链路上与普通 `speed` 交替比较。[仅重传双发的 Windows 配对测试](docs/research/2026-12-04-loss-recovery/retransmit-only/README.md)
 
 发送端按字节区间记录已成功提交过副本的序号。DSACK 落在这些区间内时仍计入统计，RACK 只用其余 DSACK 推断是否需要放宽乱序等待。记录范围覆盖累计 ACK 后方最多 1 GiB 的序号空间，最多保存 512 个区间。普通 `speed` 和默认 BBR 继续沿用各自的发送与恢复设置。
 

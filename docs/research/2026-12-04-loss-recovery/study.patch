@@ -1,0 +1,540 @@
+diff --git a/internal/proxy/server.go b/internal/proxy/server.go
+index 4e0dd6f..30efec7 100644
+--- a/internal/proxy/server.go
++++ b/internal/proxy/server.go
+@@ -11,10 +11,12 @@ import (
+ 	"math"
+ 	"net"
+ 	"net/netip"
++	"os"
+ 	"regexp"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"tailscale.com/net/tstun"
+ 	"time"
+ 
+ 	"warp2tailscale/internal/exit"
+@@ -82,8 +84,9 @@ func (c *peekConn) CloseWrite() error {
+ type session struct {
+ 	*Server
+ 	*peekConn
+-	src      netip.AddrPort
+-	protocol string
++	stopStudy func()
++	src       netip.AddrPort
++	protocol  string
+ }
+ 
+ func (s *Server) handle(ctx context.Context, c net.Conn) {
+@@ -98,6 +101,11 @@ func (s *Server) handle(ctx context.Context, c net.Conn) {
+ 		return
+ 	}
+ 	f := &session{Server: s, peekConn: &peekConn{c, reader}, src: src, protocol: "HTTP"}
++	defer func() {
++		if f.stopStudy != nil {
++			f.stopStudy()
++		}
++	}()
+ 	if first[0] == 5 {
+ 		f.protocol = "SOCKS5"
+ 		f.socks(ctx)
+@@ -145,6 +153,16 @@ func parseSpeed(password string, limit float64, gain int) (int64, int, error) {
+ 	return int64(math.Round(mbps * 125000)), gain, nil
+ }
+ func (f *session) selectCongestionControl(ctx context.Context, user, password string) error {
++	mode := ""
++	stress := false
++	if f.src.Addr().Is4() && f.src.Addr().String() == os.Getenv("W2_STUDY_CLIENT_IP") {
++		kind, test, _ := strings.Cut(user, "-")
++		if (kind == "lab" || kind == "stress") && (test == "base" || test == "head" || test == "repair" || test == "pair" || test == "mss" || test == "auto" || test == "safe" || test == "pairsafe" || test == "adapt" || test == "sweep" || test == "fixed" || test == "combined" || test == "cross" || test == "reverse" || test == "spaced" || test == "guard" || test == "warm" || test == "ramp" || test == "rpipe" || test == "rfc" || test == "triple" || test == "initial" || test == "front" || test == "prefix" || test == "train" || test == "paircross" || test == "pairreverse" || test == "autopair" || test == "longpair" || test == "longauto" || test == "longsafe" || test == "longcross" || test == "longreverse") {
++			mode = test
++			stress = kind == "stress"
++			user = "speed"
++		}
++	}
+ 	if user != "speed" || strings.EqualFold(password, "bbr") {
+ 		if ep, ok := f.Conn.(interface{ SetCongestionControl(string) error }); ok {
+ 			return ep.SetCongestionControl("bbr")
+@@ -170,7 +188,17 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
+ 	if peer == "" {
+ 		peer = f.src.Addr().String()
+ 	}
+-	err = ep.SetBrutal(fmt.Sprintf("%s#speed=%d", peer, rate), rate, gain)
++	key := fmt.Sprintf("%s#speed=%d", peer, rate)
++	if mode != "" {
++		key += "\x00lab:" + mode
++	}
++	err = ep.SetBrutal(key, rate, gain)
++	if err == nil && mode != "" {
++		if stress && f.stopStudy == nil {
++			f.stopStudy = tstun.StartGapStudy(f.src)
++		}
++		log.Printf("recovery study mode=%s stress=%t port=%d", mode, stress, f.src.Port())
++	}
+ 	if err == nil && !f.Quiet {
+ 		log.Printf("proxy=%s src=%s brutal_bytes_per_second=%d gain_tenths=%d", f.protocol, f.src, rate, gain)
+ 	}
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
+index 0916d97..f7686fb 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/brutal.go
+@@ -7,10 +7,12 @@ import (
+ 	"log"
+ 	"math"
+ 	"math/bits"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+ 	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
+ 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
+ 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+ )
+@@ -47,21 +49,46 @@ type brutalSlot struct {
+ 	acked, losses int64
+ }
+ 
++type copySlot struct {
++	pkt   *stack.PacketBuffer
++	block header.SACKBlock
++	flags header.TCPFlags
++	at    tcpip.MonotonicTime
++}
++type copyQueue struct {
++	slots        [64]copySlot
++	head, length int
++}
+ type brutalController struct {
+-	s             *sender
+-	key           string
+-	group         *brutalGroup
+-	target, rate  int64
+-	gain          int
+-	quiet         bool
+-	lastLog       tcpip.MonotonicTime
+-	ackPercent    int64
+-	sackCredit    int
+-	rackLossMarks uint64
+-	dsackReports  uint64
+-	slots         [4]brutalSlot
+-	start         tcpip.MonotonicTime
+-	reserved      time.Duration
++	delayed               *copyQueue
++	sampleAt              tcpip.MonotonicTime
++	sampleUna             seqnum.Value
++	slow, fast            int
++	hadPressure, adaptive bool
++	maxReo                time.Duration
++	duplicated            *SACKScoreboard
++	expectedDSACK         uint64
++	sessionStart          tcpip.MonotonicTime
++	phase                 int
++	study                 string
++	headSeq               seqnum.Value
++	headSeen              bool
++	copied, headMarks     uint64
++	protectedUntil        tcpip.MonotonicTime
++	s                     *sender
++	key                   string
++	group                 *brutalGroup
++	target, rate          int64
++	gain                  int
++	quiet                 bool
++	lastLog               tcpip.MonotonicTime
++	ackPercent            int64
++	sackCredit            int
++	rackLossMarks         uint64
++	dsackReports          uint64
++	slots                 [4]brutalSlot
++	start                 tcpip.MonotonicTime
++	reserved              time.Duration
+ }
+ 
+ func newBrutal(s *sender) *brutalController {
+@@ -94,6 +121,17 @@ func (b *brutalController) join(key string) {
+ }
+ 
+ func (b *brutalController) leave() {
++	if b.study != "" {
++		log.Printf("delivery-study port=%d mode=%s extra_copies=%d head_marks=%d expected_dsack=%d max_reo_ms=%d dsack_all=%d", b.s.ep.TransportEndpointInfo.ID.RemotePort, b.study, b.copied, b.headMarks, b.expectedDSACK, b.maxReo.Milliseconds(), b.dsackReports)
++	}
++	if q := b.delayed; q != nil {
++		for q.length > 0 {
++			q.slots[q.head].pkt.DecRef()
++			q.head = (q.head + 1) % len(q.slots)
++			q.length--
++		}
++		b.delayed = nil
++	}
+ 	if b.group == nil {
+ 		return
+ 	}
+@@ -136,6 +174,13 @@ func (e *Endpoint) SetBrutal(key string, rate int64, gain int) error {
+ 		old.leave()
+ 	}
+ 	b := &brutalController{s: e.snd, lastLog: e.stack.Clock().NowMonotonic()}
++	if prefix, mode, ok := strings.Cut(key, "\x00lab:"); ok {
++		key, b.study = prefix, mode
++		b.sessionStart = e.stack.Clock().NowMonotonic()
++		if mode == "rfc" {
++			e.tcpRecovery &^= tcpip.TCPRACKLossDetection
++		}
++	}
+ 	b.join(key)
+ 	b.target, b.gain = rate, gain
+ 	e.snd.cc, e.cc, e.brutalPeer = b, "brutal", key
+@@ -146,10 +191,51 @@ func (e *Endpoint) SetBrutal(key string, rate int64, gain int) error {
+ 	return nil
+ }
+ 
++// Evaluate only backlogged downloads showing evidence of out-of-order delivery.
++func (b *brutalController) adaptiveRepair(now tcpip.MonotonicTime) bool {
++	s := b.s
++	b.hadPressure = b.hadPressure || s.ep.scoreboard.ranges.Len() >= 16
++	if b.sampleAt == (tcpip.MonotonicTime{}) {
++		b.sampleAt, b.sampleUna = now, s.SndUna
++	}
++	elapsed := now.Sub(b.sampleAt)
++	if elapsed >= 2*time.Second {
++		rate := int64(b.sampleUna.Size(s.SndUna)) * int64(time.Second) / elapsed.Nanoseconds()
++		if b.hadPressure && rate < b.target/2 {
++			b.slow++
++		} else {
++			b.slow = 0
++		}
++		if !b.hadPressure || rate > b.target*3/4 {
++			b.fast++
++		} else {
++			b.fast = 0
++		}
++		before := b.adaptive
++		if b.slow >= 2 && now.Sub(b.sessionStart) >= 5*time.Second {
++			b.adaptive = true
++		}
++		if b.fast >= 2 {
++			b.adaptive = false
++		}
++		if before != b.adaptive {
++			log.Printf("adaptive-study port=%d on=%t rate=%d", s.ep.TransportEndpointInfo.ID.RemotePort, b.adaptive, rate)
++		}
++		b.sampleAt, b.sampleUna, b.hadPressure = now, s.SndUna, false
++	}
++	return b.adaptive
++}
++
+ func (b *brutalController) refresh() {
+ 	now := b.s.ep.stack.Clock().NowMonotonic()
+ 	b.ackPercent = b.ackRatio(now.Milliseconds() / 1000)
+ 	b.rate = b.target * 100 / b.ackPercent
++	if b.study == "ramp" {
++		step := int(now.Sub(b.sessionStart) / time.Second)
++		if step >= 0 && step < 6 {
++			b.rate = min(b.rate, b.target/8*int64(step+1))
++		}
++	}
+ 	b.s.SndCwnd = brutalWindow(b.rate, b.s.RTTState.SRTT, b.gain, max(1, b.s.MaxPayloadSize))
+ 	b.s.Ssthresh = b.s.SndCwnd
+ 	if !b.quiet && now.Sub(b.lastLog) >= time.Second {
+@@ -299,3 +385,41 @@ func (e *Endpoint) BrutalMetrics() (BrutalMetrics, bool) {
+ 	}
+ 	return BrutalMetrics{}, false
+ }
++
++// Study whether separating redundant transmissions by at least four milliseconds helps.
++func (b *brutalController) spacedCopy(seg *segment, enqueue bool) int {
++	if b.delayed == nil {
++		b.delayed = new(copyQueue)
++	}
++	q := b.delayed
++	now := seg.xmitTime
++	sent := 0
++	if q.length > 0 {
++		slot := &q.slots[q.head]
++		if now.Sub(slot.at) >= 4*time.Millisecond {
++			s := b.s
++			if now.Sub(slot.at) < 50*time.Millisecond && !slot.block.Start.LessThan(s.SndUna) && !s.SndUna.Add(s.SndWnd).LessThan(slot.block.End) && !s.ep.scoreboard.IsSACKED(slot.block) && s.sendSegmentFromPacketBuffer(slot.pkt, slot.flags, slot.block.Start) == nil {
++				sent = int(slot.block.Start.Size(slot.block.End))
++				b.copied += uint64((sent + s.MaxPayloadSize - 1) / s.MaxPayloadSize)
++				b.noteCopy(slot.block)
++			}
++			slot.pkt.DecRef()
++			*slot = copySlot{}
++			q.head = (q.head + 1) % len(q.slots)
++			q.length--
++		}
++	}
++	if enqueue && q.length < len(q.slots) && seg.payloadSize() > 0 {
++		pos := (q.head + q.length) % len(q.slots)
++		q.slots[pos] = copySlot{pkt: seg.pkt.Clone(), block: seg.sackBlock(), flags: seg.flags, at: now}
++		q.length++
++	}
++	return sent
++}
++func (b *brutalController) noteCopy(block header.SACKBlock) {
++	if b.duplicated == nil {
++		b.duplicated = NewSACKScoreboard(b.s.ep.scoreboard.SMSS(), b.s.SndUna)
++	}
++	b.duplicated.Delete(b.s.SndUna - 256*1024)
++	b.duplicated.Insert(block)
++}
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/rack.go b/third_party/gvisor/pkg/tcpip/transport/tcp/rack.go
+index 1a516ed..06a4014 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/rack.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/rack.go
+@@ -349,9 +349,15 @@ func (rc *rackControl) updateRACKReorderWindow() {
+ 	srtt := snd.rtt.TCPRTTState.SRTT
+ 	snd.rtt.Unlock()
+ 	rc.ReoWnd = time.Duration((int64(rc.minRTT) / 4) * int64(rc.ReoWndIncr))
++	if b, ok := snd.cc.(*brutalController); ok && b.study == "fixed" {
++		rc.ReoWnd = rc.minRTT / 4
++	}
+ 	if srtt < rc.ReoWnd {
+ 		rc.ReoWnd = srtt
+ 	}
++	if b, ok := snd.cc.(*brutalController); ok && b.study != "" && rc.ReoWnd > b.maxReo {
++		b.maxReo = rc.ReoWnd
++	}
+ }
+ 
+ func (rc *rackControl) exitRecovery() {
+@@ -368,11 +374,63 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
+ 	numLost := 0
+ 	var blocks [maxSACKBlocks]header.SACKBlock
+ 	scan := rc.snd.ep.scoreboard.scan(blocks[:0])
++	// A full reassembly queue can discard packets without advertising a new
++	// SACK block. Replay a missing prefix when accumulated ACK progress has
++	// just made it admissible, including bytes already repaired further ahead.
++	if b, ok := rc.snd.cc.(*brutalController); ok && (b.study == "front" || b.study == "prefix" || b.study == "train") && rc.minRTT > 0 {
++		snd := rc.snd
++		if len(scan.remaining) >= 40 {
++			b.protectedUntil = rcvTime.Add(2 * rc.minRTT)
++		}
++		if rcvTime.Before(b.protectedUntil) && len(scan.remaining) > 0 && snd.SndUna.LessThan(scan.remaining[0].Start) && (!b.headSeen || snd.SndUna != b.headSeq) {
++			m := 1
++			switch b.study {
++			case "prefix":
++				m = 8
++			case "train":
++				m = 32
++			}
++			span := min(seqnum.Size(m*snd.MaxPayloadSize), snd.SndUna.Size(scan.remaining[0].Start))
++			end := snd.SndUna.Add(span)
++			b.headSeen = true
++			b.headSeq = snd.SndUna
++			for sg := snd.writeList.Front(); sg != nil && sg.xmitCount > 0 && sg.sequenceNumber.LessThan(end); sg = sg.Next() {
++				if sg.lost || sg.payloadSize() == 0 || rcvTime.Sub(sg.xmitTime) < rc.minRTT/2 {
++					continue
++				}
++				snd.splitSeg(sg, int(sg.sequenceNumber.Size(end)))
++				sg.lost = true
++				numLost++
++				b.headMarks++
++			}
++		}
++	}
++
+ 	for seg := rc.snd.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
+ 		if covered, _ := scan.classify(seg.sackBlock()); covered {
+ 			continue
+ 		}
+ 
++		// A single expedited repair of an old, densely SACKed head per UNA.
++		if b, ok := rc.snd.cc.(*brutalController); ok && b.study == "head" && !seg.lost &&
++			seg.sequenceNumber == rc.snd.SndUna && (!b.headSeen || b.headSeq != seg.sequenceNumber) &&
++			rc.minRTT > 0 && len(scan.remaining) >= 8 && rcvTime.Sub(seg.xmitTime) >= rc.minRTT+rc.minRTT/3 {
++			b.headSeq, b.headSeen = seg.sequenceNumber, true
++			b.headMarks++
++			b.rackLossMarks++
++			b.record(0, rc.snd.pCount(seg, rc.snd.MaxPayloadSize))
++			seg.lost = true
++			numLost++
++			continue
++		}
++		if b, ok := rc.snd.cc.(*brutalController); ok && (b.study == "sweep" || b.study == "combined") && !seg.lost && len(scan.remaining) >= 3 && rc.minRTT > 0 &&
++			seg.sequenceNumber.LessThan(rc.FACK) && rcvTime.Sub(seg.xmitTime) >= rc.minRTT+rc.minRTT/2 {
++			seg.lost = true
++			b.rackLossMarks++
++			b.record(0, rc.snd.pCount(seg, rc.snd.MaxPayloadSize))
++			numLost++
++			continue
++		}
+ 		if seg.lost && seg.xmitCount == 1 {
+ 			numLost++
+ 			continue
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go b/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
+index 439bd73..bfc1d54 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
+@@ -16,6 +16,7 @@ package tcp
+ 
+ import (
+ 	"fmt"
++	"log"
+ 	"math"
+ 	"time"
+ 
+@@ -827,6 +828,9 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
+ 	if b, ok := s.cc.(*brutalController); ok {
+ 		// Match a roughly one-millisecond TCP segmentation batch at this rate.
+ 		mss := s.MaxPayloadSize
++		if b.study == "mss" {
++			limit = min(limit, mss)
++		}
+ 		quantum := max(2, b.rate/1024/int64(mss)) * int64(mss)
+ 		limit = int(min(int64(limit), quantum))
+ 	}
+@@ -1262,6 +1266,12 @@ func (s *sender) SetPipe() {
+ 			// NOTE: here we mark the whole segment as lost. We do not try
+ 			// and test every byte in our write buffer as we maintain our
+ 			// pipe in terms of outstanding packets and not bytes.
++			if b, ok := s.cc.(*brutalController); ok && b.study == "rpipe" {
++				if !s1.lost {
++					pipe++
++				}
++				continue
++			}
+ 			if !lost {
+ 				pipe++
+ 			}
+@@ -1390,7 +1400,11 @@ func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot) bool {
+ 			numDSACK = 1
+ 		}
+ 		s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(numDSACK)
+-		s.rc.setDSACKSeen(true)
++		if b, ok := s.cc.(*brutalController); ok && b.duplicated != nil && b.duplicated.IsSACKED(dsackBlock) {
++			b.expectedDSACK++
++		} else {
++			s.rc.setDSACKSeen(true)
++		}
+ 		hasDSACK = true
+ 	}
+ 
+@@ -1926,7 +1940,55 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
+ 		if err != nil {
+ 			b.settle(0)
+ 		} else {
+-			b.settle(seg.payloadSize())
++			sent := seg.payloadSize()
++			if b.study == "auto" && s.ep.scoreboard.ranges.Len() >= 40 && seg.xmitCount > 1 {
++				b.protectedUntil = seg.xmitTime.Add(3 * time.Second)
++			}
++			protected := (b.study == "adapt" || b.study == "autopair" || b.study == "longauto") && b.adaptiveRepair(seg.xmitTime) || b.study == "safe" || b.study == "pairsafe" || b.study == "combined" || b.study == "longpair" || b.study == "longsafe"
++			if b.study == "cross" || b.study == "reverse" || b.study == "paircross" || b.study == "pairreverse" || b.study == "longcross" || b.study == "longreverse" {
++				phase := int(seg.xmitTime.Sub(b.sessionStart) / (30 * time.Second))
++				protected = (phase%4 == 1 || phase%4 == 2) != (b.study == "reverse" || b.study == "pairreverse" || b.study == "longreverse")
++				if phase != b.phase {
++					b.phase = phase
++					log.Printf("window-study port=%d phase=%d copies=%t una=%d", s.ep.TransportEndpointInfo.ID.RemotePort, phase, protected, s.SndUna)
++				}
++			}
++			repeat := protected && (b.study == "longpair" || b.study == "longauto" || b.study == "longcross" || b.study == "longreverse" || b.study == "autopair" || b.study == "pairsafe" || b.study == "paircross" || b.study == "pairreverse" || seg.xmitCount > 1) || b.study == "pair" || b.study == "repair" && seg.xmitCount > 1 || b.study == "auto" && seg.xmitTime.Before(b.protectedUntil)
++			if repeat && sent > 0 && s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber) == nil {
++				if protected {
++					if b.duplicated == nil {
++						b.duplicated = NewSACKScoreboard(s.ep.scoreboard.SMSS(), s.SndUna)
++					}
++					history := seqnum.Value(256 * 1024)
++					if b.study == "longpair" || b.study == "longsafe" || b.study == "longauto" || b.study == "longcross" || b.study == "longreverse" {
++						history = 1 << 30
++					}
++					b.duplicated.Delete(s.SndUna - history)
++					b.duplicated.Insert(seg.sackBlock())
++				}
++				b.copied += uint64(s.pCount(seg, s.MaxPayloadSize))
++				sent *= 2
++			}
++			switch b.study {
++			case "spaced", "guard":
++				sent += b.spacedCopy(seg, b.study == "guard" || seg.xmitCount > 1)
++			case "warm", "triple", "initial":
++				copies := 0
++				if b.study == "triple" || b.study == "warm" && seg.xmitTime.Sub(b.sessionStart) < 8*time.Second {
++					copies = 2
++				}
++				if b.study == "initial" && seg.xmitCount == 1 {
++					copies = 1
++				}
++				for i := 0; i < copies && seg.payloadSize() > 0; i++ {
++					if s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber) == nil {
++						b.noteCopy(seg.sackBlock())
++						sent += seg.payloadSize()
++						b.copied += uint64(s.pCount(seg, s.MaxPayloadSize))
++					}
++				}
++			}
++			b.settle(sent)
+ 			if repair && seg.payloadSize() > 0 {
+ 				b.record(0, s.pCount(seg, s.MaxPayloadSize))
+ 			}
+diff --git a/third_party/tailscale/net/tstun/gap_study.go b/third_party/tailscale/net/tstun/gap_study.go
+new file mode 100644
+index 0000000..314bd3c
+--- /dev/null
++++ b/third_party/tailscale/net/tstun/gap_study.go
+@@ -0,0 +1,42 @@
++package tstun
++
++import (
++	"encoding/binary"
++	"log"
++	"net/netip"
++	"sync/atomic"
++)
++
++var activeStudy atomic.Pointer[gapStudyFlow]
++
++type gapStudyFlow struct {
++	addr       netip.AddrPort
++	seen, lost atomic.Uint64
++}
++
++func StartGapStudy(addr netip.AddrPort) func() {
++	f := &gapStudyFlow{addr: addr}
++	activeStudy.Store(f)
++	return func() {
++		activeStudy.CompareAndSwap(f, nil)
++		log.Printf("gap study port=%d attempted=%d injected_losses=%d", addr.Port(), f.seen.Load(), f.lost.Load())
++	}
++}
++func (f *gapStudyFlow) drop(pkt []byte) bool {
++	if pkt[0]>>4 != 4 || pkt[9] != 6 {
++		return false
++	}
++	ihl := int(pkt[0]&15) * 4
++	if ihl < 20 || binary.BigEndian.Uint16(pkt[ihl:]) != 1080 || binary.BigEndian.Uint16(pkt[ihl+2:]) != f.addr.Port() || [4]byte(pkt[16:20]) != f.addr.Addr().As4() {
++		return false
++	}
++	// Deterministic, separate draws for retransmitted copies of the same sequence.
++	z := f.seen.Add(1) * 0x9e3779b97f4a7c15
++	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
++	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
++	if (z^(z>>31))%1000 < 130 {
++		f.lost.Add(1)
++		return true
++	}
++	return false
++}
+diff --git a/third_party/tailscale/net/tstun/wrap.go b/third_party/tailscale/net/tstun/wrap.go
+index f2e166c..b5e59f7 100644
+--- a/third_party/tailscale/net/tstun/wrap.go
++++ b/third_party/tailscale/net/tstun/wrap.go
+@@ -1032,6 +1032,17 @@ func (t *Wrapper) nextRead(slots int) (r tunVectorReadResult, ok bool) {
+ }
+ 
+ func (t *Wrapper) Read(buffs [][]byte, sizes []int, offset int) (int, error) {
++	n, err := t.studyRead(buffs, sizes, offset)
++	if f := activeStudy.Load(); f != nil {
++		for i := 0; i < n; i++ {
++			if sizes[i] >= 1100 && f.drop(buffs[i][offset:offset+sizes[i]]) {
++				sizes[i] = 0
++			}
++		}
++	}
++	return n, err
++}
++func (t *Wrapper) studyRead(buffs [][]byte, sizes []int, offset int) (int, error) {
+ 	if !t.started.Load() {
+ 		t.awaitStart()
+ 	}

@@ -1,0 +1,5 @@
+trial,target_mbps,seconds,body_mbps
+rate-12,12,38.0,4.515
+rate-8,8,38.0,5.325
+rate-16,16,38.01,2.707
+rate-24,24,38.01,4.889

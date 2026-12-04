@@ -1,0 +1,9 @@
+trial,counter_distance,eligible_pairs,first_unseen,both_unseen,first_unseen_pct,second_unseen_given_first_unseen_pct
+winI,1,286477,45431,8129,15.859,17.893
+winI,4,287041,45663,7568,15.908,16.574
+winI,16,286918,45524,7365,15.867,16.178
+winI,64,287111,45490,7383,15.844,16.23
+productionFirst,1,687813,6505,4710,0.946,72.406
+productionFirst,4,688663,6527,1826,0.948,27.976
+productionFirst,16,689178,6499,863,0.943,13.279
+productionFirst,64,689919,6512,648,0.944,9.951

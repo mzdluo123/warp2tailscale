@@ -1,0 +1,24 @@
+experiment,udp_payload_bytes,port,sent_windows,received_s2,echo_received_windows
+port-screen,1200,4500,128,10,8
+port-screen,1200,5001,128,10,8
+port-screen,1200,8443,128,10,8
+port-screen,1200,12345,128,10,7
+port-screen,1200,20000,128,10,7
+port-screen,1200,20001,128,10,9
+port-screen,1200,23456,128,10,8
+port-screen,1200,26927,128,10,9
+port-screen,1200,33333,128,10,8
+port-screen,1200,40000,128,10,6
+port-screen,1200,43561,128,10,8
+port-screen,1200,48913,128,10,7
+port-screen,1200,51820,128,10,9
+port-screen,1200,52911,128,10,9
+port-screen,1200,55177,128,10,8
+size-screen,80,four ports,384,384,344
+size-screen,128,four ports,384,384,344
+size-screen,256,four ports,384,384,347
+size-screen,512,four ports,384,384,355
+size-screen,900,four ports,384,384,343
+size-screen,1200,four ports,384,384,351
+size-screen,1280,four ports,384,384,343
+size-screen,1400,four ports,384,384,343

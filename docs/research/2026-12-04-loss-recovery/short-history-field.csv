@@ -1,0 +1,3 @@
+trial,start_utc,policy,injected_loss_enabled,direct_udp_port,direct_ping_ms,seconds,body_mbps,after_first_10s_mbps,body_bytes,injected_pct,copy_segments,dsack_matching_copied_bytes,max_rack_reordering_ms,service_cpu_pct,windows_tailscale_cpu_pct,outer_large_unseen_pct,peak_10s_outer_mbps,max_ranges,median_rwnd_bytes,tcp_payload,repeated_payload,stall_p50_ms
+P1,2026-12-04T06:02:08+00:00,base,true,1723,190.0,65.01,8.081,9.161,65666803,12.975,0,0,48,19.84,10.54,6.551,31.76,48,2096896,144735528,74797576,241.7471
+P2,2026-12-04T06:03:43+00:00,pairsafe,true,1723,191.0,65.01,8.345,8.649,67813107,12.967,88760,48505,942,17.52,11.23,6.671,35.76,48,4194048,161918744,91748808,425.3451

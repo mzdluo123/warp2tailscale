@@ -1,0 +1,5 @@
+receiver,down_loss_pct,seed,policy,mbps,service_cpu_pct,zero_10s,slowest_10s_mbps,exit_code
+windows-model,15,257,base,0.00,0.4,12,0.0,1
+windows-model,15,257,pair,20.59,15.5,0,13.21,0
+windows-model,15,263,base,0.44,8.7,3,0.0,1
+windows-model,15,263,pair,2.61,11.2,0,0.39,0

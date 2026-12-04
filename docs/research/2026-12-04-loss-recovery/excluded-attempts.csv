@@ -1,0 +1,14 @@
+attempt,reason,body_mbps,sampled_direct,sampled_other
+P3,preflight-relayed,,,
+V1,sampled-peer-relay,6.999,3,19
+h61354,path-samples-not-all-direct,8.938,0,13
+h61354-retry2,measurement-failed,,,
+h61354-retry3,measurement-failed,,,
+h47193,measurement-failed,,,
+h47193-retry2,measurement-failed,,,
+h47193-retry3,measurement-failed,,,
+h42173,measurement-failed,,,
+h42173-retry2,measurement-failed,,,
+h42173-retry3,measurement-failed,,,
+h37465,measurement-failed,,,
+R4,path-samples-not-all-direct,11.173,21,1

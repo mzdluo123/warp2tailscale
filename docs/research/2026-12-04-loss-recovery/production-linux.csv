@@ -1,0 +1,4 @@
+policy,preflight_route,preflight_ping_ms,seconds,body_bytes,goodput_mbps,python_cpu_seconds
+speed,direct-ipv6,189,30.0,138903283,37.041,0.5885
+speed-redundant,direct-ipv6,188,30.0,71024371,18.94,0.4136
+bbr,direct-ipv6,187,30.0,196394739,52.372,0.7749

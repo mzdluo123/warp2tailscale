@@ -1,0 +1,13 @@
+receiver,down_loss_pct,seed,policy,mbps,service_cpu_pct,zero_10s,slowest_10s_mbps,receiver_refused,max_ranges,exit_code
+native,15,229,base,35.51,33.2,0,31.35,,,0
+native,15,229,pair,19.46,14.9,0,15.78,,,0
+windows-model,1,227,base,40.69,15.9,0,39.27,0,27,0
+windows-model,1,227,pair,20.14,28.8,0,20.08,0,2,0
+windows-model,15,209,base,0.96,8.5,2,0.0,36065,48,1
+windows-model,15,209,pair,21.38,15.6,0,20.68,0,38,0
+windows-model,15,223,base,0.00,0.2,4,0.0,13523,48,1
+windows-model,15,223,pair,6.43,9.5,1,0.0,9192,48,1
+windows-model,15,233,base,2.57,18.0,0,0.94,77978,48,0
+windows-model,15,233,pair,21.34,15.5,0,20.87,0,21,0
+windows-model,15,239,base,0.10,6.9,3,0.0,46014,48,1
+windows-model,15,239,pair,18.09,14.5,0,11.35,0,41,0

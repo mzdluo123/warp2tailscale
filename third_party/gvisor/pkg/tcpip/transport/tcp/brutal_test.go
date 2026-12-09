@@ -56,6 +56,11 @@ func TestBrutalReferenceWindow(t *testing.T) {
 	}
 }
 
+// An indivisible transmission must reserve its full duration.
+func (b *brutalController) ready(now tcpip.MonotonicTime, bytes int) bool {
+	return b.sendBudget(now, bytes, bytes) == bytes
+}
+
 func TestBrutalPeerClock(t *testing.T) {
 	clock := faketime.NewManualClock()
 	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
@@ -272,5 +277,93 @@ func TestBrutalCopyHistoryAcrossReceiveWindow(t *testing.T) {
 	recordAt(base.Add(copyDSACKHistory + mss))
 	if b.copiedRanges.IsSACKED(first.sackBlock()) {
 		t.Fatal("expired bytes still classified as copied")
+	}
+}
+
+func TestBrutalRefundMiddleReservation(t *testing.T) {
+	clock := faketime.NewManualClock()
+	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
+	t.Cleanup(st.Close)
+	if err := ConfigureBrutal(st, 1000000, 20); err != nil {
+		t.Fatal(err)
+	}
+	flow := func() *brutalController {
+		b := testConnectedSender(st, "brutal").snd.cc.(*brutalController)
+		b.s.pacingTimer.init(clock, func() {})
+		t.Cleanup(func() { b.leave(); b.s.pacingTimer.cleanup() })
+		return b
+	}
+	now := clock.NowMonotonic()
+	a, b, c, d := flow(), flow(), flow(), flow()
+	if !a.ready(now, 6000) {
+		t.Fatal("initial send was delayed")
+	}
+	a.settle(6000)
+	b.ready(now, 2000)
+	c.ready(now, 2000)
+	b.leave()
+	d.ready(now, 3000) // Too large for the hole left by B.
+	if d.start != c.start.Add(2*time.Millisecond) {
+		t.Fatalf("C starts at %v, D at %v", c.start.Sub(now), d.start.Sub(now))
+	}
+	b = flow()
+	b.ready(now, 1500)
+	if b.start.Sub(now) != 6*time.Millisecond {
+		t.Fatalf("middle refund not reused: %v", b.start.Sub(now))
+	}
+	b.settle(500) // The unused suffix joins the remaining half millisecond.
+	a.ready(now, 1500)
+	if a.start.Sub(now) != 6500*time.Microsecond {
+		t.Fatalf("partial refund: %v", a.start.Sub(now))
+	}
+	a.settle(0)
+	d.leave()
+	c.leave()
+	if a.group.next.Sub(now) != 6500*time.Microsecond {
+		t.Fatalf("tail coalescing: %v", a.group.next.Sub(now))
+	}
+	// The selected segment can grow while the pacing timer is pending.
+	// Rebook enough time for the larger send, including a repair copy.
+	c, d = flow(), flow()
+	probe := &segment{txSizePlusOne: 1001}
+	c.copyPolicy = brutalCopyRetransmissions
+	c.segmentBudget(probe, 1000, 1000)
+	d.ready(now, 1000)
+	probe.xmitCount = 1
+	c.segmentBudget(probe, 1000, 1000)
+	if c.start != d.start.Add(time.Millisecond) || c.reserved != 2*time.Millisecond {
+		t.Fatalf("resized repair reservation %v for %v; next sender at %v", c.start.Sub(now), c.reserved, d.start.Sub(now))
+	}
+	clock.Advance(20 * time.Millisecond)
+	a.ready(clock.NowMonotonic(), 1000)
+	if a.start.Before(clock.NowMonotonic().Add(-2 * time.Millisecond)) {
+		t.Fatal("reused an expired hole")
+	}
+}
+
+func TestBrutalBatchFitsRefundedInterval(t *testing.T) {
+	clock := faketime.NewManualClock()
+	st := stack.New(stack.Options{Clock: clock})
+	defer st.Close()
+	now := clock.NowMonotonic()
+	g := &brutalGroup{next: now.Add(8 * time.Millisecond)}
+	// Another flow owns [5,8) ms. A canceled middle slot has 2.5 ms.
+	g.refund(now.Add(2500*time.Microsecond), now.Add(5*time.Millisecond), now)
+	s := &sender{ep: &Endpoint{stack: st}}
+	s.pacingTimer.init(clock, func() {})
+	defer s.pacingTimer.cleanup()
+	b := &brutalController{s: s, group: g, rate: 1000000}
+	if b.sendBudget(now, 3000, 1000) != 0 || b.start != now.Add(2500*time.Microsecond) {
+		t.Fatal("failed to book the middle slot")
+	}
+	clock.Advance(2500 * time.Microsecond)
+	// More data arrived before wakeup. Keep this appointment and send
+	// two MSS from the larger batch, leaving the half millisecond free.
+	if got := b.sendBudget(clock.NowMonotonic(), 8000, 1000); got != 2000 {
+		t.Fatalf("batch budget=%d, want 2000", got)
+	}
+	b.settle(2000)
+	if len(g.gaps) != 1 || g.gaps[0] != (pacingInterval{now.Add(4500 * time.Microsecond), now.Add(5 * time.Millisecond)}) || g.next != now.Add(8*time.Millisecond) {
+		t.Fatalf("remaining intervals=%v tail=%v", g.gaps, g.next)
 	}
 }

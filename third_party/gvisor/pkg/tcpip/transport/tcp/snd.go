@@ -978,13 +978,15 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 			available = s.MaxPayloadSize
 		}
 
-		if b, ok := s.cc.(*brutalController); ok && !b.ready(s.ep.stack.Clock().NowMonotonic(), min(seg.payloadSize(), available)) {
-			// A pacing wake may come through recovery. Keep unsent segments
-			// distinguishable from already transmitted data on the write list.
-			if !wasAssigned {
-				seg.flags = 0
+		if b, ok := s.cc.(*brutalController); ok {
+			available = b.segmentBudget(seg, min(seg.payloadSize(), available), s.MaxPayloadSize)
+			if available == 0 {
+				// Keep an unsent segment distinguishable from retransmissions.
+				if !wasAssigned {
+					seg.flags = 0
+				}
+				return false
 			}
-			return false
 		}
 		if seg.payloadSize() > available {
 			// A negative value causes splitSeg to panic anyways, so just panic
@@ -1428,7 +1430,7 @@ func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot) bool {
 // keeps the old ranges solely to recognize bytes it has already credited.
 func (s *sender) resetSACKAfterRTO() {
 	board := s.ep.scoreboard
-	if b, ok := s.cc.(*bbrController); ok && s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 && b.deliverySACK == nil && !board.Empty() {
+	if b, ok := s.cc.(*bbrController); ok && s.ep.SACKPermitted && b.deliverySACK == nil && !board.Empty() {
 		b.deliverySACK = board
 		s.ep.scoreboard = NewSACKScoreboard(board.SMSS(), board.MaxSACKED())
 		return
@@ -1607,10 +1609,11 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 
 	bbr, _ := s.cc.(*bbrController)
 	var snapshot deliverySnapshot
-	var rackSample *deliverySnapshot
+	rackEnabled := s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0
+	var selectiveSample *deliverySnapshot
 	var deliveredBefore seqnum.Value
-	if bbr != nil && s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
-		rackSample = &snapshot
+	if bbr != nil && s.ep.SACKPermitted {
+		selectiveSample = &snapshot
 		deliveredBefore = bbr.deliverySequence()
 	}
 	// Insert SACKBlock information into our scoreboard.
@@ -1631,7 +1634,15 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// indicate spurious retransmissions.
 			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
 				before := s.ep.scoreboard.Sacked()
+				var candidate deliverySnapshot
+				if selectiveSample != nil && !rackEnabled {
+					candidate = bbr.sampleSACK(sb)
+				}
 				s.insertSACK(sb)
+				if candidate.valid && bbr.deliveryBoard().IsSACKED(sb) &&
+					(!selectiveSample.valid || selectiveSample.sent.Before(candidate.sent)) {
+					*selectiveSample = candidate
+				}
 				if brutal != nil {
 					brutal.sackChange(before, s.ep.scoreboard.Sacked())
 				}
@@ -1653,7 +1664,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		//		RACK.fack, then the corresponding packet has been
 		//		reordered and RACK.reord is set to TRUE.
 		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
-			hasDSACK = s.walkSACK(rcvdSeg, rackSample)
+			hasDSACK = s.walkSACK(rcvdSeg, selectiveSample)
 		}
 		s.SetPipe()
 	}
@@ -1749,9 +1760,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			}
 
 			datalen := seg.logicalLen()
-			if rackSample != nil {
-				if !seg.acked {
-					rackSample.consider(seg)
+			if selectiveSample != nil {
+				covered := header.SACKBlock{Start: seg.sequenceNumber, End: seg.sequenceNumber.Add(min(datalen, ackLeft))}
+				if !seg.acked && !bbr.deliveryBoard().IsSACKED(covered) {
+					selectiveSample.consider(seg)
 				}
 			} else if bbr != nil && seg.xmitCount == 1 && seg.delivery.valid {
 				snapshot = seg.delivery
@@ -1794,7 +1806,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			ackLeft -= datalen
 		}
 
-		if bbr != nil && rackSample == nil {
+		if bbr != nil && selectiveSample == nil {
 			bbr.ack(int(acked), bestRTT, sample)
 		}
 		// Clear SACK information for all acked data.
@@ -1850,14 +1862,14 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		}
 	}
 
-	if rackSample != nil {
+	if selectiveSample != nil {
 		if after := bbr.deliverySequence(); deliveredBefore.LessThan(after) {
-			if !rackSample.valid {
-				rackSample = nil
+			if !selectiveSample.valid {
+				selectiveSample = nil
 			} else if bestRTT <= 0 {
-				bestRTT = rcvdSeg.rcvdTime.Sub(rackSample.sent)
+				bestRTT = rcvdSeg.rcvdTime.Sub(selectiveSample.sent)
 			}
-			bbr.ack(int(deliveredBefore.Size(after)), bestRTT, rackSample)
+			bbr.ack(int(deliveredBefore.Size(after)), bestRTT, selectiveSample)
 		}
 	}
 	if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
@@ -1932,7 +1944,7 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 			b.settle(0)
 		} else {
 			sent := seg.payloadSize()
-			duplicate := b.copyPolicy == brutalCopyAll || (b.copyPolicy == brutalCopyRetransmissions && seg.xmitCount > 1)
+			duplicate := b.copiesPayload(seg.xmitCount > 1)
 			if duplicate && sent > 0 && seg.flags&header.TCPFlagFin == 0 {
 				// Both wire copies represent one sequence range in the send queue.
 				// Only bytes successfully handed to the link incur pacing debt.

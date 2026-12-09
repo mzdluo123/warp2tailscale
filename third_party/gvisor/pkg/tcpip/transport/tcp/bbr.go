@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -52,10 +54,10 @@ func (cfg BBRSettings) limitRate(rate float64) float64 {
 }
 
 type deliverySnapshot struct {
-	bytes         uint64
-	sent, lastACK tcpip.MonotonicTime
-	sendElapsed   time.Duration
-	valid         bool
+	bytes             uint64
+	sent, lastACK     tcpip.MonotonicTime
+	sendElapsed       time.Duration
+	valid, appLimited bool
 }
 
 // consider keeps the most recently transmitted unambiguous delivery sample.
@@ -74,6 +76,9 @@ type bbrController struct {
 	mode                                string
 	probeFromStartup                    bool
 	nextRound                           seqnum.Value
+	appLimited                          bool
+	appLimitedEnd                       seqnum.Value
+	lastBandwidthRound, peakSlot        int
 	round, flat, cycle                  int
 	peak                                [10]float64 // round-indexed max delivery rate
 	bw, full, rate                      float64
@@ -116,13 +121,42 @@ func newBBR(s *sender) *bbrController {
 	return b
 }
 
+func (b *bbrController) deliveryBoard() *SACKScoreboard {
+	if b.deliverySACK != nil {
+		return b.deliverySACK
+	}
+	return b.s.ep.scoreboard
+}
+
 // deliverySequence counts cumulative and selective delivery in sequence space.
 func (b *bbrController) deliverySequence() seqnum.Value {
-	s := b.s
-	if b.deliverySACK != nil {
-		return s.SndUna.Add(b.deliverySACK.Sacked())
+	return b.s.SndUna.Add(b.deliveryBoard().Sacked())
+}
+
+// sampleSACK finds a transmission timestamp for newly reported bytes without
+// touching RACK's loss/reordering state. A partial GSO range shares the
+// original transmission's snapshot. Repeated ranges contribute no sample.
+func (b *bbrController) sampleSACK(block header.SACKBlock) (sample deliverySnapshot) {
+	board := b.deliveryBoard()
+	for seg := b.s.writeList.Front(); seg != nil && seg.xmitCount != 0 && seg.sequenceNumber.LessThan(block.End); seg = seg.Next() {
+		if seg.xmitCount != 1 || !seg.delivery.valid {
+			continue
+		}
+		overlap := seg.sackBlock()
+		if !block.Start.LessThan(overlap.End) {
+			continue
+		}
+		if overlap.Start.LessThan(block.Start) {
+			overlap.Start = block.Start
+		}
+		if block.End.LessThan(overlap.End) {
+			overlap.End = block.End
+		}
+		if !board.IsSACKED(overlap) {
+			sample.consider(seg)
+		}
 	}
-	return s.SndUna.Add(s.ep.scoreboard.Sacked())
+	return sample
 }
 
 func (b *bbrController) HandleLossDetected() { b.s.Ssthresh = max(4, b.s.SndCwnd) }
@@ -149,29 +183,8 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 		if b.feedback != nil {
 			b.feedback.heights[b.round%len(b.feedback.heights)] = bbrAckHeight{}
 		}
-		slot := b.round % len(b.peak)
-		expiredPeak := b.peak[slot]
-		b.peak[slot] = 0
-		if expiredPeak == b.bw {
-			b.bw = 0
-			for _, rate := range b.peak {
-				b.bw = max(b.bw, rate)
-			}
-		}
 	}
-	if snap != nil {
-		b.firstSent = snap.sent
-		interval := max(now.Sub(snap.lastACK), snap.sendElapsed)
-		if interval > 0 {
-			sample := float64(b.delivered-snap.bytes) / interval.Seconds()
-			if b.tuning.conservative {
-				sample = b.feedback.limitAckSample(sample, now, b.delivered, snap)
-			}
-			slot := b.round % len(b.peak)
-			b.peak[slot] = max(b.peak[slot], sample)
-			b.bw = max(b.bw, sample)
-		}
-	}
+	measuredRound := b.updateBandwidth(now, snap)
 	b.lastACK = now
 	expired := now.Sub(b.minStamp) >= 10*time.Second
 	if rtt > 0 && (b.minRTT == 0 || rtt <= b.minRTT || expired) {
@@ -205,7 +218,7 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 			}
 		}
 	}
-	if previous == "STARTUP" && b.mode == "STARTUP" && newRound {
+	if previous == "STARTUP" && b.mode == "STARTUP" && measuredRound {
 		if b.bw >= b.full*1.25 {
 			b.full = b.bw
 			if b.tuning.aggressive {
@@ -271,6 +284,39 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 			b.delivered, b.s.ep.stats.SendErrors.Timeouts.Value(), b.s.Outstanding, b.s.SndWnd)
 		b.lastLog = now
 	}
+}
+
+// updateBandwidth reports the first usable, backlogged sample in a delivery
+// round. Only those rounds age the bandwidth filter and test the startup plateau.
+func (b *bbrController) updateBandwidth(now tcpip.MonotonicTime, snap *deliverySnapshot) bool {
+	if snap == nil {
+		return false
+	}
+	b.firstSent = snap.sent
+	interval := max(now.Sub(snap.lastACK), snap.sendElapsed)
+	if interval <= 0 {
+		return false
+	}
+	sample := float64(b.delivered-snap.bytes) / interval.Seconds()
+	if b.tuning.conservative {
+		sample = b.feedback.limitAckSample(sample, now, b.delivered, snap)
+	}
+	if snap.appLimited && sample < b.bw {
+		return false
+	}
+	measuredRound := !snap.appLimited && b.lastBandwidthRound != b.round
+	if measuredRound {
+		b.lastBandwidthRound = b.round
+		b.peakSlot = (b.peakSlot + 1) % len(b.peak)
+		expired := b.peak[b.peakSlot]
+		b.peak[b.peakSlot] = 0
+		if expired == b.bw {
+			b.bw = slices.Max(b.peak[:])
+		}
+	}
+	b.peak[b.peakSlot] = max(b.peak[b.peakSlot], sample)
+	b.bw = max(b.bw, sample)
+	return measuredRound
 }
 
 func (b *bbrController) targetWindow(bdp, extra float64, mss int) int {

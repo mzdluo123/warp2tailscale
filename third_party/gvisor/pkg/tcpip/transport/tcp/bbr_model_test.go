@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
+	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -238,5 +240,93 @@ func TestBBRReentryDiscardsOldSamples(t *testing.T) {
 	sample.consider(seg)
 	if sample.valid {
 		t.Fatal("old delivered counter reused after restarting BBR")
+	}
+}
+
+// Exercise the transmit-time classification as well as the ACK-side filter.
+func TestBBRApplicationLimited(t *testing.T) {
+	for _, profile := range []string{"standard", "conservative", "aggressive"} {
+		t.Run(profile, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
+			defer st.Close()
+			if err := ConfigureBBR(st, BBRSettings{Profile: profile, Quiet: true}); err != nil {
+				t.Fatal(err)
+			}
+			s := &sender{ep: &Endpoint{stack: st, protocol: protocolFromStack(st)}}
+			s.MaxPayloadSize, s.SndWnd = 1000, 1<<20
+			b := newBBR(s)
+			deliver := func(bytes int, appEmpty bool, interval time.Duration) {
+				seg := &segment{txSizePlusOne: int32(bytes + 1), sequenceNumber: s.SndNxt, xmitTime: clock.NowMonotonic()}
+				var queue segmentList
+				queue.PushBack(seg)
+				if !appEmpty {
+					queue.PushBack(&segment{txSizePlusOne: 1001})
+				}
+				b.onSend(seg)
+				s.SndNxt += seqnum.Value(bytes)
+				clock.Advance(interval)
+				s.SndUna = s.SndNxt
+				b.ack(bytes, 100*time.Millisecond, &seg.delivery)
+			}
+			for _, bytes := range []int{24000, 48000, 96000, 100000} {
+				deliver(bytes, false, 100*time.Millisecond)
+			}
+			flat := b.flat
+			for range 12 {
+				deliver(1000, true, 100*time.Millisecond)
+			}
+			if b.bw != 1e6 || b.mode != "STARTUP" || b.flat != flat || s.SndCwnd <= 4 {
+				t.Fatalf("application-limited: bw=%g mode=%s flat=%d cwnd=%d", b.bw, b.mode, b.flat, s.SndCwnd)
+			}
+			deliver(1000, true, 500*time.Microsecond)
+			if b.bw != 2e6 {
+				t.Fatalf("higher application-limited sample: bw=%g", b.bw)
+			}
+			for range 15 {
+				deliver(1000, false, 100*time.Millisecond)
+			}
+			if b.bw != 10000 || b.mode == "STARTUP" {
+				t.Fatalf("backlogged: bw=%g mode=%s", b.bw, b.mode)
+			}
+		})
+	}
+}
+
+func TestBBRShortWriteSamples(t *testing.T) {
+	st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
+	defer st.Close()
+	for _, tc := range []struct {
+		name     string
+		cwnd     int
+		wnd      seqnum.Size
+		recovery bool
+		want     bool
+	}{
+		{"application drained", 32, 64000, false, true},
+		{"cwnd full", 2, 64000, false, false},
+		{"receiver window full", 32, 2000, false, false},
+		{"loss recovery", 32, 64000, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &sender{ep: &Endpoint{stack: st}}
+			s.MaxPayloadSize = 1000
+			b := newBBR(s)
+			s.SndCwnd, s.SndWnd = tc.cwnd, tc.wnd
+			if tc.recovery {
+				s.state = tcpip.SACKRecovery
+			}
+			first, last := &segment{txSizePlusOne: 1001}, &segment{txSizePlusOne: 1001, sequenceNumber: 1000}
+			var q segmentList
+			q.PushBack(first)
+			q.PushBack(last)
+			b.onSend(first)
+			first.xmitCount = 1
+			s.Outstanding = 1
+			b.onSend(last)
+			if first.delivery.appLimited != tc.want || last.delivery.appLimited != tc.want {
+				t.Fatalf("sample flags %v, %v", first.delivery.appLimited, last.delivery.appLimited)
+			}
+		})
 	}
 }

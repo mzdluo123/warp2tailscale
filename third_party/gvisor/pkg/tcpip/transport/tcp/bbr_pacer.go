@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 )
 
 // sendBudget returns the remaining bytes in this pacing quantum. A GSO
@@ -54,7 +55,27 @@ func (b *bbrController) onSend(seg *segment) {
 		b.lastACK = now
 	}
 	if seg.xmitCount == 0 {
-		seg.delivery = deliverySnapshot{bytes: b.delivered, lastACK: b.lastACK, sendElapsed: now.Sub(b.firstSent), sent: now, valid: true}
+		s := b.s
+		if b.appLimited && !s.SndUna.LessThan(b.appLimitedEnd) {
+			b.appLimited = false
+		}
+		// Mark the tail of a short application write only if both windows
+		// could carry more data. Keep the mark on samples sent through the
+		// resulting gap until the last byte of this write is acknowledged.
+		end := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
+		next := seg.Next()
+		if (next == nil || next.payloadSize() == 0) && seg.payloadSize() > 0 && !s.inRecovery() &&
+			s.Outstanding+s.pCount(seg, s.MaxPayloadSize) < s.SndCwnd &&
+			end.Add(seqnum.Size(s.MaxPayloadSize)).LessThanEq(s.SndUna.Add(s.SndWnd)) {
+			b.appLimited, b.appLimitedEnd = true, end
+			// Earlier segments of this write can be ACKed separately. Mark the
+			// unsampled burst back to the most recent delivery or existing mark.
+			for prev := seg.Prev(); prev != nil && prev.xmitCount == 1 && prev.delivery.valid &&
+				!prev.delivery.appLimited && prev.delivery.bytes == b.delivered; prev = prev.Prev() {
+				prev.delivery.appLimited = true
+			}
+		}
+		seg.delivery = deliverySnapshot{appLimited: b.appLimited, bytes: b.delivered, lastACK: b.lastACK, sendElapsed: now.Sub(b.firstSent), sent: now, valid: true}
 	} else {
 		b.retransmits++
 		if b.tuning.conservative && b.mode == "STARTUP" {

@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -97,11 +98,20 @@ func TestBBRSelectiveDeliveryAcrossWrap(t *testing.T) {
 }
 
 func TestBBRSelectiveDeliveryAcrossRTO(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recovery tcpip.TCPRecovery
+	}{{"sack", 0}, {"rack", tcpip.TCPRACKLossDetection}} {
+		t.Run(tc.name, func(t *testing.T) { testBBRSelectiveDeliveryAcrossRTO(t, tc.recovery) })
+	}
+}
+
+func testBBRSelectiveDeliveryAcrossRTO(t *testing.T, recovery tcpip.TCPRecovery) {
 	const mss = 1200
 	base := seqnum.Value(0xfffffc00)
 	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
 	s.ep.SACKPermitted = true
-	s.ep.tcpRecovery = tcpip.TCPRACKLossDetection
+	s.ep.tcpRecovery = recovery
 	s.SndUna = base
 	b := &bbrController{s: s}
 	s.cc = b
@@ -169,5 +179,68 @@ func TestRACKRepeatedDSACK(t *testing.T) {
 	}
 	if s.rc.ReoWndIncr != 1 || s.rc.ReoWndPersist != 0 {
 		t.Fatalf("recovery budget expired with multiplier %d, budget %d", s.rc.ReoWndIncr, s.rc.ReoWndPersist)
+	}
+}
+
+func TestBBRSelectiveACKWithoutRACK(t *testing.T) {
+	const mss = 1000
+	clock := faketime.NewManualClock()
+	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
+	defer st.Close()
+	e := testConnectedSender(st, "bbr")
+	defer func() { e.setEndpointState(StateClose); e.Close() }()
+	s := e.snd
+	base := seqnum.Value(0xfffffc00)
+	e.SACKPermitted, e.tcpRecovery = true, 0
+	e.scoreboard = NewSACKScoreboard(mss, base)
+	s.SndUna, s.SndNxt, s.RTTMeasureSeqNum = base, base.Add(3000), base.Add(3000)
+	s.MaxPayloadSize, s.Outstanding, s.SndWnd = mss, 3, 64000
+	s.RTO = time.Second
+	s.resendTimer.init(clock, func() {})
+	s.probeTimer.init(clock, func() {})
+	s.writeList.set = make(map[*segment]struct{})
+	for _, off := range []int{0, 1000} {
+		size := mss + off
+		seg := newOutgoingSegment(e.TransportEndpointInfo.ID, clock, buffer.MakeWithData(make([]byte, size)))
+		seg.sequenceNumber, seg.flags, seg.xmitCount = base.Add(seqnum.Size(off)), header.TCPFlagAck, 1
+		seg.delivery = deliverySnapshot{sent: clock.NowMonotonic(), lastACK: clock.NowMonotonic(), valid: true}
+		s.writeList.PushBack(seg)
+	}
+	e.sndQueueInfo.SndBufUsed = 3000
+	b := s.cc.(*bbrController)
+	clock.Advance(100 * time.Millisecond)
+	ack := func(cumulative, start, end int) {
+		in := &segment{ackNumber: base.Add(seqnum.Size(cumulative)), rcvdTime: clock.NowMonotonic(), window: s.SndWnd, txSizePlusOne: 1}
+		if start < end {
+			in.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: base.Add(seqnum.Size(start)), End: base.Add(seqnum.Size(end))}}
+		}
+		s.handleRcvdSegment(in)
+	}
+	ack(0, 1000, 1500)
+	if b.delivered != 500 || b.bw != 5000 {
+		t.Fatalf("partial GSO SACK: delivered=%d bw=%g", b.delivered, b.bw)
+	}
+	if s.rc.Reord || s.SackedOut != 0 || s.writeList.Back().acked {
+		t.Fatal("BBR sample changed RACK bookkeeping")
+	}
+	ack(0, 1000, 1500)
+	if b.acks != 1 {
+		t.Fatal("duplicate SACK sampled twice")
+	}
+	ack(1000, 1250, 2000)
+	if b.delivered != 2000 {
+		t.Fatalf("overlapping SACK plus cumulative ACK: %d", b.delivered)
+	}
+	// A retransmitted segment can contribute fresh delivery bytes, but its
+	// original send timestamp is ambiguous.
+	s.writeList.Back().xmitCount = 2
+	bw := b.bw
+	ack(1000, 2500, 3000)
+	if b.delivered != 2500 || b.bw != bw {
+		t.Fatalf("retransmitted SACK: delivered=%d bw=%g, previous %g", b.delivered, b.bw, bw)
+	}
+	ack(3000, 0, 0)
+	if b.delivered != 3000 {
+		t.Fatalf("final delivery: %d", b.delivered)
 	}
 }

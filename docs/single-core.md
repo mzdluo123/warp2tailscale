@@ -280,7 +280,7 @@ go test gvisor.dev/gvisor/pkg/tcpip/transport/tcp -run '^TestNextSegSkipsAcknowl
 
 原版 Tailscale Linux 1.96.4 客户端经出口下载独立 IPv4 源站的 HTTP 正文。源站在本机独立网络命名空间，出口使用宿主机 TCP 连接源站。延迟、丢包和限速施加在客户端与出口之间的 Tailscale UDP 链路上，每个方向延迟 90 ms、随机丢包 5%、带宽上限 1 Gbit/s。每个出口进程的所有线程固定到一个逻辑 CPU，Go 并行度为 1。
 
-`tcp.rack_loss_detection` 在客户端一侧的出口 TCP 栈上启用 RACK，利用发包时间和接收方的确认识别丢包。启用 RACK 时，BBR 用累计确认和选择性确认（SACK）共同采样已交付的数据，后续补齐缺口时会扣除已经计数的字节。处理 GSO 聚合段时，覆盖整段的确认才会将该段标记为已交付。收到与当前最小 RTT 相等的新样本会刷新采样时间。
+`tcp.rack_loss_detection` 在客户端一侧的出口 TCP 栈上启用 RACK，利用发包时间和接收方的确认识别丢包。当前版本中，只要双方协商了 SACK，BBR 就按累计 ACK 和 SACK 新确认的字节采样，后续补齐缺口时会扣除已经计数的字节。部分 GSO 段可以贡献已确认字节；RACK 在整个段得到确认后才给它加上整段交付标记。收到与当前最小 RTT 相等的新样本会刷新采样时间。
 
 复测时，复制示例配置并在对应 YAML 节点修改参数。单流配置使用 `egress.mode: direct`、`congestion.type: bbr`、`congestion.bbrProfile: standard` 和 `tcp.rack_loss_detection: true`。对照组关闭 RACK，使用初始拥塞窗口 32 MSS、24 MSS / 1 ms 的发包突发限制和 32 MiB 的 Tailscale TCP 发送缓冲。两组的 TCP 接收缓冲均为 128 KiB。
 

@@ -7,6 +7,8 @@ import (
 	"log"
 	"math"
 	"math/bits"
+	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -36,9 +38,14 @@ func validateBrutal(rate int64, gain int) error {
 	return nil
 }
 
+type pacingInterval struct {
+	start, end tcpip.MonotonicTime
+}
+
 type brutalGroup struct {
 	mu      sync.Mutex
 	next    tcpip.MonotonicTime
+	gaps    []pacingInterval // Sorted, disjoint, unreserved intervals before next.
 	bytes   uint64
 	members int // protected by protocol.mu
 }
@@ -257,33 +264,117 @@ func (b *brutalController) HandleRTOExpired()         { b.refresh() }
 func (b *brutalController) PostRecovery()             { b.refresh() }
 
 func (b *brutalController) duration(n int) time.Duration {
-	return time.Duration(int64(n) * int64(time.Second) / b.rate)
+	if n == 0 {
+		return 0
+	}
+	return max(time.Nanosecond, time.Duration(int64(n)*int64(time.Second)/b.rate))
 }
 
-// Reserve one transmission on the shared monotonic clock. The bounded lag
-// permits timer batching while limiting bursts after an idle period.
-func (b *brutalController) ready(now tcpip.MonotonicTime, n int) bool {
-	if b.reserved != 0 && now.Sub(b.start) >= 20*time.Millisecond {
+// reserve and refund run under the group lock. A sender may have already
+// armed a timer for any interval outside gaps, so those deadlines stay fixed.
+func (b *brutalController) reserve(now tcpip.MonotonicTime, bytes, quantum int) {
+	g := b.group
+	floor := now.Add(-2 * time.Millisecond)
+	for len(g.gaps) > 0 && !g.gaps[0].end.After(floor) {
+		g.gaps = g.gaps[1:]
+	}
+	for i, gap := range g.gaps {
+		start := gap.start
+		if start.Before(floor) {
+			start = floor
+		}
+		fit := b.bytesThatFit(bytes, quantum, gap.end.Sub(start))
+		if fit == 0 {
+			continue
+		}
+		b.start, b.reserved = start, b.duration(fit)
+		end := start.Add(b.reserved)
+		if end == gap.end {
+			g.gaps = slices.Delete(g.gaps, i, i+1)
+		} else {
+			g.gaps[i].start = end
+		}
+		return
+	}
+	b.start = g.next
+	if b.start.Before(floor) {
+		b.start = floor
+	}
+	b.reserved = b.duration(bytes)
+	g.next = b.start.Add(b.reserved)
+}
+
+// A GSO batch can fill a smaller hole in whole MSS units. For repairs,
+// quantum equals the transmission size, so the repair stays intact.
+func (b *brutalController) bytesThatFit(bytes, quantum int, available time.Duration) int {
+	if available <= 0 {
+		return 0
+	}
+	if b.duration(bytes) <= available {
+		return bytes
+	}
+	// available is shorter than the serialization time of one TCP batch.
+	// Invert the rounded-down nanosecond duration used for booking.
+	capacity := int(((int64(available)+1)*b.rate - 1) / int64(time.Second))
+	return capacity / quantum * quantum
+}
+
+func (g *brutalGroup) refund(start, end, now tcpip.MonotonicTime) {
+	if end == g.next {
+		g.next = start
+		if n := len(g.gaps); n > 0 && g.gaps[n-1].end == start {
+			g.next = g.gaps[n-1].start
+			g.gaps = g.gaps[:n-1]
+		}
+		return
+	}
+	if !end.After(now.Add(-2 * time.Millisecond)) {
+		return
+	}
+	i := sort.Search(len(g.gaps), func(i int) bool { return !g.gaps[i].start.Before(start) })
+	if i > 0 && g.gaps[i-1].end == start {
+		i--
+		g.gaps[i].end = end
+	} else {
+		g.gaps = slices.Insert(g.gaps, i, pacingInterval{start: start, end: end})
+	}
+	if i+1 < len(g.gaps) && end == g.gaps[i+1].start {
+		g.gaps[i].end = g.gaps[i+1].end
+		g.gaps = slices.Delete(g.gaps, i+1, i+2)
+	}
+}
+
+func (b *brutalController) copiesPayload(retransmit bool) bool {
+	return b.copyPolicy == brutalCopyAll || (b.copyPolicy == brutalCopyRetransmissions && retransmit)
+}
+
+func (b *brutalController) segmentBudget(seg *segment, bytes, quantum int) int {
+	copies := 1
+	if b.copiesPayload(seg.xmitCount > 0) {
+		copies = 2
+	}
+	return b.sendBudget(b.s.ep.stack.Clock().NowMonotonic(), bytes*copies, quantum*copies) / copies
+}
+
+// Keep an existing appointment when an ACK makes room for a larger GSO
+// batch. Send the part that fits now; subsequent bytes get another slot.
+func (b *brutalController) sendBudget(now tcpip.MonotonicTime, bytes, quantum int) int {
+	if b.reserved != 0 && (now.Sub(b.start) >= 20*time.Millisecond || b.bytesThatFit(bytes, quantum, b.reserved) == 0) {
 		b.settle(0)
 	}
 	if b.reserved == 0 {
 		g := b.group
 		g.mu.Lock()
-		b.start = g.next
-		if floor := now.Add(-2 * time.Millisecond); b.start.Before(floor) {
-			b.start = floor
-		}
-		b.reserved = max(time.Nanosecond, b.duration(n))
-		g.next = b.start.Add(b.reserved)
+		b.reserve(now, bytes, quantum)
 		g.mu.Unlock()
 	}
 	if delay := b.start.Sub(now); delay > 0 {
-		if !b.s.pacingTimer.enabled() {
+		if !b.s.pacingTimer.enabled() || b.start.Before(b.s.pacingTimer.target) {
 			b.s.pacingTimer.enable(delay)
 		}
-		return false
+		return 0
 	}
-	return true
+	return b.bytesThatFit(bytes, quantum, b.reserved)
 }
 
 // Charge actual bytes, including exceptional immediate TCP repair probes.
@@ -293,7 +384,16 @@ func (b *brutalController) settle(sent int) {
 	}
 	g := b.group
 	g.mu.Lock()
-	g.next = g.next.Add(b.duration(sent) - b.reserved)
+	used := b.duration(sent)
+	if used < b.reserved {
+		g.refund(b.start.Add(used), b.start.Add(b.reserved), b.s.ep.stack.Clock().NowMonotonic())
+	} else if used > b.reserved {
+		// Immediate repair probes can bypass the pacer.
+		if floor := b.s.ep.stack.Clock().NowMonotonic().Add(-2 * time.Millisecond); g.next.Before(floor) {
+			g.next = floor
+		}
+		g.next = g.next.Add(used - b.reserved)
+	}
 	g.bytes += uint64(sent)
 	g.mu.Unlock()
 	b.reserved = 0

@@ -29,7 +29,7 @@ congestion:
   # brutal:
   #   target_mbps_per_peer: 500  # shared across all TCP downloads to one device
   #   cwnd_gain: 2.0
-  bbrProfile: standard
+  bbrProfile: standard  # conservative / standard / aggressive
   initial_cwnd_packets: 32
   pacing_burst_packets: 24
   pacing_burst_window: 1ms  # optional time cap in addition to the packet cap

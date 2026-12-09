@@ -1,4 +1,4 @@
-// BBRv1 standard for the userspace TCP sender. Rates are payload bytes/second.
+// BBRv1 for the userspace TCP sender. Rates are payload bytes/second.
 package tcp
 
 import (
@@ -12,8 +12,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-// BBRSettings controls the initial window and maximum pacing quantum in MSS.
+// BBRSettings configures the TCP bandwidth model and pacer for new senders.
 type BBRSettings struct {
+	Profile                  string
 	InitialCwnd, PacingBurst int
 	BurstWindow              time.Duration
 	RateLimit                int64
@@ -22,6 +23,11 @@ type BBRSettings struct {
 
 // ConfigureBBR sets defaults for future senders on this stack only.
 func ConfigureBBR(st *stack.Stack, cfg BBRSettings) error {
+	profile, err := ParseBBRProfile(cfg.Profile)
+	if err != nil {
+		return err
+	}
+	cfg.Profile = profile
 	if cfg.InitialCwnd == 0 {
 		cfg.InitialCwnd = 32
 	}
@@ -62,8 +68,11 @@ func (sample *deliverySnapshot) consider(seg *segment) {
 type bbrController struct {
 	deliverySACK                        *SACKScoreboard
 	settings                            BBRSettings
+	tuning                              bbrTuning
+	feedback                            *bbrProfileFeedback // Used by conservative and aggressive senders.
 	s                                   *sender
 	mode                                string
+	probeFromStartup                    bool
 	nextRound                           seqnum.Value
 	round, flat, cycle                  int
 	peak                                [10]float64 // round-indexed max delivery rate
@@ -81,7 +90,7 @@ var probeGains = [8]float64{1.25, .75, 1, 1, 1, 1, 1, 1}
 
 func newBBR(s *sender) *bbrController {
 	now := s.ep.stack.Clock().NowMonotonic()
-	cfg := BBRSettings{InitialCwnd: 32, PacingBurst: 1}
+	cfg := BBRSettings{Profile: "standard", InitialCwnd: 32, PacingBurst: 1}
 	if p := s.ep.protocol; p != nil {
 		p.mu.RLock()
 		if p.bbrSettings.InitialCwnd != 0 {
@@ -89,8 +98,22 @@ func newBBR(s *sender) *bbrController {
 		}
 		p.mu.RUnlock()
 	}
+	// In-flight segments may still carry snapshots from an earlier BBR
+	// instance after a live CC switch. Their byte counters have a different origin.
+	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
+		seg.delivery.valid = false
+	}
 	s.SndCwnd = cfg.InitialCwnd
-	return &bbrController{settings: cfg, s: s, mode: "STARTUP", minStamp: now, nextRound: s.SndNxt, lastACK: now, firstSent: now, rate: cfg.limitRate(2.885 * float64(cfg.InitialCwnd*s.MaxPayloadSize) / .1)}
+	tuning := bbrProfiles[cfg.Profile]
+	b := &bbrController{
+		settings: cfg, tuning: tuning, s: s, mode: "STARTUP",
+		minStamp: now, nextRound: s.SndNxt, lastACK: now, firstSent: now,
+		rate: cfg.limitRate(tuning.startupPacing * float64(cfg.InitialCwnd*s.MaxPayloadSize) / .1),
+	}
+	if cfg.Profile != "standard" {
+		b.feedback = new(bbrProfileFeedback)
+	}
+	return b
 }
 
 // deliverySequence counts cumulative and selective delivery in sequence space.
@@ -123,6 +146,9 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 	if newRound {
 		b.nextRound = b.s.SndNxt
 		b.round++
+		if b.feedback != nil {
+			b.feedback.heights[b.round%len(b.feedback.heights)] = bbrAckHeight{}
+		}
 		slot := b.round % len(b.peak)
 		expiredPeak := b.peak[slot]
 		b.peak[slot] = 0
@@ -138,6 +164,9 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 		interval := max(now.Sub(snap.lastACK), snap.sendElapsed)
 		if interval > 0 {
 			sample := float64(b.delivered-snap.bytes) / interval.Seconds()
+			if b.tuning.conservative {
+				sample = b.feedback.limitAckSample(sample, now, b.delivered, snap)
+			}
 			slot := b.round % len(b.peak)
 			b.peak[slot] = max(b.peak[slot], sample)
 			b.bw = max(b.bw, sample)
@@ -154,18 +183,39 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 	}
 	mss := b.s.MaxPayloadSize
 	bdp := b.settings.limitRate(b.bw) * b.minRTT.Seconds() / float64(mss)
+	var extra float64
+	if b.feedback != nil {
+		extra = b.feedback.observeACK(now, n, b.delivered, b.bw, b.round, b.tuning.conservative)
+	}
 	if expired && b.mode != "PROBE_RTT" {
+		b.probeFromStartup = b.mode == "STARTUP"
 		b.mode = "PROBE_RTT"
 		b.probeUntil = tcpip.MonotonicTime{}
 	}
-	if b.mode == "STARTUP" && newRound {
+	if b.mode == "PROBE_RTT" {
+		if b.s.Outstanding <= 4 && b.probeUntil == (tcpip.MonotonicTime{}) {
+			b.probeUntil = now.Add(200 * time.Millisecond)
+		}
+		if b.probeUntil != (tcpip.MonotonicTime{}) && !now.Before(b.probeUntil) && newRound {
+			b.minStamp, b.phaseStart = now, now
+			if b.probeFromStartup {
+				b.mode = "STARTUP"
+			} else {
+				b.mode = "PROBE_BW"
+			}
+		}
+	}
+	if previous == "STARTUP" && b.mode == "STARTUP" && newRound {
 		if b.bw >= b.full*1.25 {
 			b.full = b.bw
+			if b.tuning.aggressive {
+				clear(b.feedback.heights[:])
+			}
 			b.flat = 0
 		} else {
 			b.flat++
 		}
-		if b.flat >= 3 {
+		if b.flat >= b.tuning.flatRounds {
 			b.mode = "DRAIN"
 		}
 	}
@@ -175,18 +225,22 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 		b.phaseStart = now
 	}
 	gain := 1.
-	target := max(4, int(math.Ceil(2*bdp)))
+	target := b.targetWindow(bdp, extra, mss)
 	switch b.mode {
 	case "STARTUP":
-		gain = 2.885
+		gain = b.tuning.startupPacing
 		if b.s.SndCwnd < target || b.delivered < uint64(b.settings.InitialCwnd*mss) {
 			b.s.SndCwnd += max(1, (n+mss-1)/mss)
 		}
 	case "DRAIN":
-		gain = 1 / 2.885
+		gain = 1 / b.tuning.startupPacing
 		b.s.SndCwnd = target
 	case "PROBE_BW":
-		if now.Sub(b.phaseStart) >= b.minRTT {
+		advance := now.Sub(b.phaseStart) >= b.minRTT
+		if b.tuning.conservative && probeGains[b.cycle] < 1 {
+			advance = float64(b.s.Outstanding) <= max(4, bdp)
+		}
+		if advance {
 			b.cycle = (b.cycle + 1) % len(probeGains)
 			b.phaseStart = now
 		}
@@ -194,28 +248,47 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 		b.s.SndCwnd = target
 	case "PROBE_RTT":
 		b.s.SndCwnd = 4
-		if b.s.Outstanding <= 4 && b.probeUntil == (tcpip.MonotonicTime{}) {
-			b.probeUntil = now.Add(200 * time.Millisecond)
-		}
-		if b.probeUntil != (tcpip.MonotonicTime{}) && !now.Before(b.probeUntil) && newRound {
-			b.minStamp = now
-			b.mode = "PROBE_BW"
-			b.phaseStart = now
-			b.s.SndCwnd = target
-		}
 	}
 	rate := max(1., b.bw*gain)
 	if b.mode == "STARTUP" {
-		rate = max(rate, b.rate)
+		if b.tuning.conservative && !b.feedback.correctedOvershoot && rate < b.rate &&
+			b.feedback.retransmitted >= uint64(b.settings.InitialCwnd*mss)/2 {
+			// TCP supplies retransmitted payload as a loss signal. Correct a startup
+			// overshoot once, retaining at least the initial window per minimum RTT.
+			rate = max(rate, min(b.rate, float64(b.settings.InitialCwnd*mss)/b.minRTT.Seconds()))
+			b.feedback.correctedOvershoot = true
+		} else {
+			rate = max(rate, b.rate)
+		}
 	}
 	b.rate = b.settings.limitRate(rate)
 	if !b.settings.Quiet && (previous != b.mode || b.acks == 1 || now.Sub(b.lastLog) >= time.Second) {
 		log.Printf("flow=%v cc=bbr initial_cwnd=%d burst_mss=%d mode=%s min_rtt=%s btlbw_Bps=%.0f pacing_rate_Bps=%.0f "+
-			"cwnd=%d bytes_in_flight=%d acks=%d retransmits=%d paced_waits=%d last_send_gap=%s "+
+			"cwnd=%d bytes_in_flight=%d acks=%d retransmits=%d paced_waits=%d last_send_gap=%s profile=%s "+
 			"delivered_bytes=%d rto_count=%d outstanding_packets=%d snd_wnd_bytes=%d",
 			b.s.ep.TransportEndpointInfo.ID, b.settings.InitialCwnd, b.settings.PacingBurst, b.mode, b.minRTT, b.bw, b.rate,
-			b.s.SndCwnd, b.s.SndUna.Size(b.s.SndNxt), b.acks, b.retransmits, b.waits, b.gap,
+			b.s.SndCwnd, b.s.SndUna.Size(b.s.SndNxt), b.acks, b.retransmits, b.waits, b.gap, b.settings.Profile,
 			b.delivered, b.s.ep.stats.SendErrors.Timeouts.Value(), b.s.Outstanding, b.s.SndWnd)
 		b.lastLog = now
 	}
+}
+
+func (b *bbrController) targetWindow(bdp, extra float64, mss int) int {
+	windowGain := b.tuning.probeCwnd
+	if b.mode == "STARTUP" || b.mode == "DRAIN" {
+		windowGain = b.tuning.startupCwnd
+	}
+	var allowance float64
+	if b.feedback != nil {
+		switch b.mode {
+		case "STARTUP":
+			if b.tuning.aggressive {
+				allowance = extra
+			}
+		case "DRAIN", "PROBE_BW":
+			allowance = b.feedback.maxHeight(b.bw, b.tuning.conservative)
+		}
+	}
+	// Limit extra ACK credit to one BDP, including when a pacing cap is set.
+	return max(4, int(math.Ceil(windowGain*bdp+min(bdp, allowance/float64(mss)))))
 }

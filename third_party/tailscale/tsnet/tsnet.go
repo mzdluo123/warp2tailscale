@@ -160,6 +160,7 @@ import (
 
 	"github.com/tailscale/wireguard-go/tun"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"tailscale.com/client/local"
 	"tailscale.com/control/controlclient"
 	"tailscale.com/envknob"
@@ -214,6 +215,7 @@ type Server struct {
 	// ExitTCPCC enables the dedicated userspace exit path (bbr or cubic).
 	ExitTCPCC                               string
 	ExitTCPSendBuffer, ExitTCPReceiveBuffer int
+	ExitBBRProfile                          string // Empty selects standard for every client-facing BBR sender.
 	ExitBBRInitialCwnd, ExitBBRPacingBurst  int
 	ExitBBRBurstWindow                      time.Duration
 	ExitBrutalRate                          int64 // Per-peer payload bytes/s.
@@ -928,7 +930,11 @@ func (s *Server) start() (reterr error) {
 				return err
 			}
 		}
-		if err := ns.ConfigureExit(s.ExitTCPCC, s.ExitTCPSendBuffer, s.ExitTCPReceiveBuffer, s.ExitBBRInitialCwnd, s.ExitBBRPacingBurst, s.ExitBBRBurstWindow, s.ExitBBRRateLimit, s.ExitBBRQuiet); err != nil {
+		bbr := tcp.BBRSettings{
+			Profile: s.ExitBBRProfile, InitialCwnd: s.ExitBBRInitialCwnd, PacingBurst: s.ExitBBRPacingBurst,
+			BurstWindow: s.ExitBBRBurstWindow, RateLimit: s.ExitBBRRateLimit, Quiet: s.ExitBBRQuiet,
+		}
+		if err := ns.ConfigureExitWithBBR(s.ExitTCPCC, s.ExitTCPSendBuffer, s.ExitTCPReceiveBuffer, bbr); err != nil {
 			return err
 		}
 	}

@@ -36,12 +36,21 @@ func pacedTestStack(t *testing.T, last byte) (*stack.Stack, *channel.Endpoint, t
 // Withhold all data ACKs for the first eight segments. Any observed spacing
 // inside this initial window comes from the sender, independent of ACK timing.
 func TestBBRPacketPacing(t *testing.T) {
+	for _, profile := range []string{"standard", "conservative", "aggressive"} {
+		t.Run(profile, func(t *testing.T) { testBBRPacketPacing(t, profile) })
+	}
+}
+
+func testBBRPacketPacing(t *testing.T, profile string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	server, a, ip := pacedTestStack(t, 1)
 	defer server.Close()
 	client, b, _ := pacedTestStack(t, 2)
 	defer client.Close()
+	if err := tcp.ConfigureBBR(server, tcp.BBRSettings{Profile: profile}); err != nil {
+		t.Fatal(err)
+	}
 	cc := tcpip.CongestionControlOption("bbr")
 	if e := server.SetTransportProtocolOption(tcp.ProtocolNumber, &cc); e != nil {
 		t.Fatal(e)

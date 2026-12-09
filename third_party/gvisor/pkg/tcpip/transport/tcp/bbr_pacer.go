@@ -47,6 +47,9 @@ func (s *sender) pacingExpired() tcpip.Error {
 func (b *bbrController) onSend(seg *segment) {
 	now := seg.xmitTime
 	if b.s.Outstanding == 0 {
+		if b.feedback != nil {
+			b.feedback.resetEpoch()
+		}
 		b.firstSent = now
 		b.lastACK = now
 	}
@@ -54,6 +57,9 @@ func (b *bbrController) onSend(seg *segment) {
 		seg.delivery = deliverySnapshot{bytes: b.delivered, lastACK: b.lastACK, sendElapsed: now.Sub(b.firstSent), sent: now, valid: true}
 	} else {
 		b.retransmits++
+		if b.tuning.conservative && b.mode == "STARTUP" {
+			b.feedback.retransmitted += uint64(seg.payloadSize())
+		}
 	}
 	// ACK sampling compares the ACK clock and send clock to resist ACK compression.
 

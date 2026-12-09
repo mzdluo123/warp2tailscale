@@ -1244,7 +1244,12 @@ func (ns *Impl) EnableExitTCPRACK() error {
 
 // ConfigureExit selects the client-facing stack's TCP algorithm before Start.
 func (ns *Impl) ConfigureExit(cc string, send, receive, iw, burst int, window time.Duration, rateLimit int64, quiet bool) error {
-	if err := tcp.ConfigureBBR(ns.ipstack, tcp.BBRSettings{InitialCwnd: iw, PacingBurst: burst, BurstWindow: window, RateLimit: rateLimit, Quiet: quiet}); err != nil {
+	return ns.ConfigureExitWithBBR(cc, send, receive, tcp.BBRSettings{InitialCwnd: iw, PacingBurst: burst, BurstWindow: window, RateLimit: rateLimit, Quiet: quiet})
+}
+
+// ConfigureExitWithBBR configures the stack used by exit and proxy TCP senders.
+func (ns *Impl) ConfigureExitWithBBR(cc string, send, receive int, settings tcp.BBRSettings) error {
+	if err := tcp.ConfigureBBR(ns.ipstack, settings); err != nil {
 		return err
 	}
 	if err := tcp.SetBufferSizes(ns.ipstack, send, receive); err != nil {

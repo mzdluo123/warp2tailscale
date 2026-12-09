@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"tailscale.com/ipn"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
@@ -176,6 +177,9 @@ func (cfg config) validate() error {
 			return errors.New("brutal.cwnd_gain must be 0.5..8.0 in tenths")
 		}
 	}
+	if _, err := tcp.ParseBBRProfile(cfg.Congestion.Profile); err != nil {
+		return err
+	}
 	switch cfg.Congestion.Type {
 	case "brutal":
 		b := cfg.Congestion.Brutal
@@ -183,9 +187,6 @@ func (cfg config) validate() error {
 			return errors.New("brutal.target_mbps_per_peer must be 0.5..1000000")
 		}
 	case "bbr", "cubic", "reno":
-		if cfg.Congestion.Profile != "standard" {
-			return errors.New("unsupported BBR profile")
-		}
 	default:
 		return fmt.Errorf("unsupported congestion.type %q", cfg.Congestion.Type)
 	}
@@ -224,6 +225,7 @@ func run(ctx context.Context, cfg config) error {
 		ExitTCPRACK:          cfg.TCP.RACKLossDetection,
 		ExitBrutalRate:       int64(math.Round(cfg.Congestion.Brutal.Target * 125000)),
 		ExitBrutalGain:       gain,
+		ExitBBRProfile:       cfg.Congestion.Profile,
 		ExitBBRQuiet:         cfg.Logging.QuietFlows,
 		ExitBBRInitialCwnd:   cfg.Congestion.InitialCwnd,
 		ExitBBRPacingBurst:   cfg.Congestion.PacingBurst,

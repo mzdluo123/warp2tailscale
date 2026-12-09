@@ -69,6 +69,10 @@ func TestRoutingAndPacingConfiguration(t *testing.T) {
 		set   func(*config)
 		valid bool
 	}{
+		{"default BBR profile", func(c *config) { c.Congestion.Profile = "" }, true},
+		{"conservative BBR profile", func(c *config) { c.Congestion.Profile = "Conservative" }, true},
+		{"aggressive BBR profile", func(c *config) { c.Congestion.Profile = "aggressive" }, true},
+		{"unknown BBR profile", func(c *config) { c.Congestion.Profile = "fast" }, false},
 		{"legacy DNS only", func(c *config) { c.Policy.UDP = "dns-only"; c.Policy.ICMP = false }, true},
 		{"unknown UDP policy", func(c *config) { c.Policy.UDP = "other" }, false},
 		{"automatic runtime and queue", func(c *config) { c.Runtime.MaxProcs = 0; c.Warp.PacketQueue = 0 }, true},

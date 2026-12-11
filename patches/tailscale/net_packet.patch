@@ -1,0 +1,42 @@
+diff --git a/net/packet/icmp6.go b/net/packet/icmp6.go
+index a91db53c9e50c669b3a3d3c30848eb09fb85c955..577980b5f6b6497a9486ce8c921088ba604f2d00 100644
+--- a/net/packet/icmp6.go
++++ b/net/packet/icmp6.go
+@@ -151,15 +151,8 @@ func checksumCombine(a, b uint16) uint16 {
+ func checksumBytes(buf []byte, initial uint16) uint16 {
+ 	v := uint32(initial)
+ 
+-	odd := len(buf)%2 == 1
+-	if odd {
+-		v += uint32(buf[0])
+-		buf = buf[1:]
+-	}
+-
+ 	n := len(buf)
+-	odd = n&1 != 0
+-	if odd {
++	if n&1 != 0 {
+ 		n--
+ 		v += uint32(buf[n]) << 8
+ 	}
+diff --git a/net/packet/packet.go b/net/packet/packet.go
+index b41e0dcd9330128c7ee45da3440de401662089d8..758c04a1497f8807a63487efec97095b45e15896 100644
+--- a/net/packet/packet.go
++++ b/net/packet/packet.go
+@@ -36,6 +36,8 @@
+ 
+ // Parsed is a minimal decoding of a packet suitable for use in filters.
+ type Parsed struct {
++	// SourceFragmented marks packets normalized by a dedicated exit router.
++	SourceFragmented bool
+ 	// b is the byte buffer that this decodes.
+ 	b []byte
+ 	// subofs is the offset of IP subprotocol.
+@@ -88,6 +90,7 @@ func (p *Parsed) String() string {
+ // and shouldn't need any memory allocation.
+ func (q *Parsed) Decode(b []byte) {
+ 	q.b = b
++	q.SourceFragmented = false
+ 	q.CaptureMeta = CaptureMeta{} // Clear any capture metadata if it exists.
+ 
+ 	if len(b) < 1 {

@@ -1,0 +1,215 @@
+diff --git a/connection.go b/connection.go
+index 1cb396fcc24ff43c6bc5100bafe9fc36883bbaae..cde51ea972e27cad3de2134ac26b94c6ee8d1f6d 100644
+--- a/connection.go
++++ b/connection.go
+@@ -3022,23 +3022,35 @@ func (c *Conn) onStreamCompleted(id protocol.StreamID) {
+ // In addition, a datagram may be dropped before being sent out if the available packet size suddenly decreases.
+ // If the payload is too large to be sent at the current time, a DatagramTooLargeError is returned.
+ func (c *Conn) SendDatagram(p []byte) error {
++	return c.SendDatagramParts(p)
++}
++
++// SendDatagramParts is like SendDatagram, but sends the supplied slices as one
++// datagram, in order. The slices are not retained after the call returns.
++func (c *Conn) SendDatagramParts(parts ...[]byte) error {
+ 	if !c.supportsDatagrams() {
+ 		return errors.New("datagram support disabled")
+ 	}
+ 
+-	f := &wire.DatagramFrame{DataLenPresent: true}
+ 	// The payload size estimate is conservative.
+ 	// Under many circumstances we could send a few more bytes.
+ 	maxDataLen := min(
+-		f.MaxDataLen(c.peerParams.MaxDatagramFrameSize, c.version),
++		(&wire.DatagramFrame{DataLenPresent: true}).MaxDataLen(c.peerParams.MaxDatagramFrameSize, c.version),
+ 		protocol.ByteCount(c.currentMTUEstimate.Load()),
+ 	)
+-	if protocol.ByteCount(len(p)) > maxDataLen {
+-		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
++	var dataLen protocol.ByteCount
++	for _, p := range parts {
++		partLen := protocol.ByteCount(len(p))
++		if partLen > maxDataLen-dataLen {
++			return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
++		}
++		dataLen += partLen
++	}
++	data := make([]byte, 0, dataLen)
++	for _, p := range parts {
++		data = append(data, p...)
+ 	}
+-	f.Data = make([]byte, len(p))
+-	copy(f.Data, p)
+-	return c.datagramQueue.Add(f)
++	return c.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: data})
+ }
+ 
+ // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.
+diff --git a/datagram_queue.go b/datagram_queue.go
+index e26285b26156aa513ac497a89fb14936a5d03f36..d647196ab6b76d56e734e68f52a755e0db088435 100644
+--- a/datagram_queue.go
++++ b/datagram_queue.go
+@@ -20,7 +20,7 @@ type datagramQueue struct {
+ 	sent      chan struct{} // used to notify Add that a datagram was dequeued
+ 
+ 	rcvMx    sync.Mutex
+-	rcvQueue [][]byte
++	rcvQueue ringbuffer.RingBuffer[[]byte]
+ 	rcvd     chan struct{} // used to notify Receive that a new datagram was received
+ 
+ 	closeErr error
+@@ -89,14 +89,13 @@ func (h *datagramQueue) Pop() {
+ 	}
+ }
+ 
+-// HandleDatagramFrame handles a received DATAGRAM frame.
++// HandleDatagramFrame takes ownership of the DATAGRAM payload. The frame
++// parser already copied it out of the reusable decrypted packet buffer.
+ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
+-	data := make([]byte, len(f.Data))
+-	copy(data, f.Data)
+ 	var queued bool
+ 	h.rcvMx.Lock()
+-	if len(h.rcvQueue) < maxDatagramRcvQueueLen {
+-		h.rcvQueue = append(h.rcvQueue, data)
++	if h.rcvQueue.Len() < maxDatagramRcvQueueLen {
++		h.rcvQueue.PushBack(f.Data)
+ 		queued = true
+ 		select {
+ 		case h.rcvd <- struct{}{}:
+@@ -113,9 +112,8 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
+ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
+ 	for {
+ 		h.rcvMx.Lock()
+-		if len(h.rcvQueue) > 0 {
+-			data := h.rcvQueue[0]
+-			h.rcvQueue = h.rcvQueue[1:]
++		if !h.rcvQueue.Empty() {
++			data := h.rcvQueue.PopFront()
+ 			h.rcvMx.Unlock()
+ 			return data, nil
+ 		}
+diff --git a/datagram_queue_test.go b/datagram_queue_test.go
+index eb0cd5d79bdbdc357dd9be12340946e5ffcc23d9..c2bba5176ba88873417d59cbc554137d9d98bdb3 100644
+--- a/datagram_queue_test.go
++++ b/datagram_queue_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"testing"
+ 
++	"github.com/quic-go/quic-go/internal/protocol"
+ 	"github.com/quic-go/quic-go/internal/synctest"
+ 	"github.com/quic-go/quic-go/internal/utils"
+ 	"github.com/quic-go/quic-go/internal/wire"
+@@ -86,6 +87,24 @@ func TestDatagramQueueReceive(t *testing.T) {
+ 	require.Equal(t, []byte("bar"), data)
+ }
+ 
++func TestReceivedDatagramOwnsPayload(t *testing.T) {
++	parser := wire.NewFrameParser(true, false, false)
++	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
++	packet := []byte("one")
++	for _, payload := range []string{"one", "two"} {
++		copy(packet, payload)
++		frame, _, err := parser.ParseDatagramFrame(0x30, packet, protocol.Version1)
++		require.NoError(t, err)
++		queue.HandleDatagramFrame(frame)
++	}
++	clear(packet)
++	for _, want := range []string{"one", "two"} {
++		got, err := queue.Receive(t.Context())
++		require.NoError(t, err)
++		require.Equal(t, want, string(got))
++	}
++}
++
+ func TestDatagramQueueReceiveBlocking(t *testing.T) {
+ 	synctest.Test(t, func(t *testing.T) {
+ 		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+@@ -178,3 +197,86 @@ func TestDatagramQueueClose(t *testing.T) {
+ 		}
+ 	})
+ }
++
++func TestSendDatagramParts(t *testing.T) {
++	c := &Conn{
++		peerParams:    &wire.TransportParameters{MaxDatagramFrameSize: 64},
++		datagramQueue: newDatagramQueue(func() {}, utils.DefaultLogger),
++		version:       protocol.Version1,
++	}
++	c.currentMTUEstimate.Store(8)
++	quarterStreamID, contextID, payload := []byte{0x40, 0x40}, []byte{0}, []byte("hello")
++	require.NoError(t, c.SendDatagramParts(quarterStreamID, contextID, payload))
++	clear(quarterStreamID)
++	contextID[0] = 1
++	clear(payload)
++	frame := c.datagramQueue.Peek()
++	require.NotNil(t, frame)
++	require.True(t, frame.DataLenPresent)
++	require.Equal(t, []byte("\x40\x40\x00hello"), frame.Data)
++	c.datagramQueue.Pop()
++
++	var tooLarge *DatagramTooLargeError
++	require.ErrorAs(t, c.SendDatagramParts(quarterStreamID, contextID, []byte("longer")), &tooLarge)
++	require.EqualValues(t, 8, tooLarge.MaxDatagramPayloadSize)
++	require.Nil(t, c.datagramQueue.Peek())
++
++	c.currentMTUEstimate.Store(64)
++	c.peerParams.MaxDatagramFrameSize = 9
++	require.ErrorAs(t, c.SendDatagramParts(quarterStreamID, contextID, payload), &tooLarge)
++	require.EqualValues(t, 7, tooLarge.MaxDatagramPayloadSize)
++	require.Nil(t, c.datagramQueue.Peek())
++}
++
++func BenchmarkSendDatagramParts(b *testing.B) {
++	quarterStreamID, contextID, payload := []byte{0x40, 0x40}, []byte{0}, make([]byte, 1280)
++	run := func(b *testing.B, send func(*Conn) error) {
++		c := &Conn{
++			peerParams:    &wire.TransportParameters{MaxDatagramFrameSize: wire.MaxDatagramSize},
++			datagramQueue: newDatagramQueue(func() {}, utils.DefaultLogger),
++			version:       protocol.Version1,
++		}
++		c.currentMTUEstimate.Store(1400)
++		b.SetBytes(int64(len(payload)))
++		b.ReportAllocs()
++		for b.Loop() {
++			if err := send(c); err != nil {
++				b.Fatal(err)
++			}
++			c.datagramQueue.Pop()
++		}
++	}
++	b.Run("staged", func(b *testing.B) {
++		run(b, func(c *Conn) error {
++			ipDatagram := append(make([]byte, 0, len(contextID)+len(payload)), contextID...)
++			ipDatagram = append(ipDatagram, payload...)
++			httpDatagram := append(make([]byte, 0, 8+len(ipDatagram)), quarterStreamID...)
++			httpDatagram = append(httpDatagram, ipDatagram...)
++			return c.SendDatagram(httpDatagram)
++		})
++	})
++	b.Run("parts", func(b *testing.B) {
++		run(b, func(c *Conn) error {
++			return c.SendDatagramParts(quarterStreamID, contextID, payload)
++		})
++	})
++}
++
++func BenchmarkParseEnqueueReceiveDatagram(b *testing.B) {
++	packet := make([]byte, 1200)
++	parser := wire.NewFrameParser(true, false, false)
++	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
++	ctx := b.Context()
++	b.SetBytes(int64(len(packet)))
++	b.ReportAllocs()
++	for b.Loop() {
++		frame, _, err := parser.ParseDatagramFrame(0x30, packet, protocol.Version1)
++		if err != nil {
++			b.Fatal(err)
++		}
++		queue.HandleDatagramFrame(frame)
++		if _, err := queue.Receive(ctx); err != nil {
++			b.Fatal(err)
++		}
++	}
++}

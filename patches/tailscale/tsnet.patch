@@ -1,0 +1,907 @@
+diff --git a/tsnet/cc_testbuild.go b/tsnet/cc_testbuild.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4c174bfce271f25663898d2c3ce7b52ff62bbcb
+--- /dev/null
++++ b/tsnet/cc_testbuild.go
+@@ -0,0 +1,5 @@
++//go:build mvptest
++
++package tsnet
++
++func (s *Server) SetTestExitCC(cc string) error { return s.netstack.SetExitCC(cc) }
+diff --git a/tsnet/exit_brutal_test.go b/tsnet/exit_brutal_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..08def72013aa63ff0ee4e1726f6a04d2ffaffbdc
+--- /dev/null
++++ b/tsnet/exit_brutal_test.go
+@@ -0,0 +1,109 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package tsnet
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++)
++
++func TestExitBrutalPeerIdentity(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	control, _ := startControl(t)
++	server, v4, _ := startConfiguredServer(t, ctx, control, "exit", func(s *Server) {
++		s.ExitTCPCC = "brutal"
++		s.ExitBrutalRate = 1 << 20
++		s.ExitBrutalGain = 20
++		s.ExitBBRQuiet = true
++	})
++	_, v6 := server.TailscaleIPs()
++	ln, err := server.Listen("tcp", ":8079")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	type stream struct{ rx, tx net.Conn }
++	open := func(client *Server, addr netip.Addr) stream {
++		t.Helper()
++		rx, err := client.Dial(ctx, "tcp", net.JoinHostPort(addr.String(), "8079"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { rx.Close() })
++		tx, err := ln.Accept()
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { tx.Close() })
++		deadline, _ := ctx.Deadline()
++		tx.SetDeadline(deadline)
++		rx.SetDeadline(deadline)
++		return stream{rx, tx}
++	}
++	metrics := func(s stream) tcp.BrutalMetrics {
++		t.Helper()
++		m, ok := s.tx.(interface {
++			BrutalMetrics() (tcp.BrutalMetrics, bool)
++		}).BrutalMetrics()
++		if !ok {
++			t.Fatal("missing Brutal sender")
++		}
++		return m
++	}
++	first, _, _ := startServer(t, ctx, control, "a")
++	second, _, _ := startServer(t, ctx, control, "b")
++	a4, a6, b := open(first, v4), open(first, v6), open(second, v4)
++	x, y, z := metrics(a4), metrics(a6), metrics(b)
++	if x.Peer == "" || z.Peer == "" || x.Peer != y.Peer || x.Peer == z.Peer || x.Members != 2 || y.Members != 2 || z.Members != 1 {
++		t.Fatalf("incorrect groups: v4=%+v v6=%+v other=%+v", x, y, z)
++	}
++
++	// Node A finishes a short IPv4 download and lets its IPv6 flow use
++	// the remaining bandwidth. Node B has a separate, equally busy group.
++	start := time.Now()
++	type result struct {
++		elapsed time.Duration
++		err     error
++	}
++	transfer := func(s stream, size int) <-chan result {
++		done := make(chan result, 1)
++		written := make(chan error, 1)
++		go func() { _, err := io.Copy(s.tx, bytes.NewReader(make([]byte, size))); written <- err }()
++		go func() {
++			_, err := io.CopyN(io.Discard, s.rx, int64(size))
++			if e := <-written; err == nil {
++				err = e
++			}
++			done <- result{time.Since(start), err}
++		}()
++		return done
++	}
++	short := transfer(a4, 256<<10)
++	long := transfer(a6, (2<<20)-(256<<10))
++	alone := transfer(b, 2<<20)
++	if r := <-short; r.err != nil {
++		t.Fatal(r.err)
++	}
++	a4.tx.Close()
++	a4.rx.Close()
++	for _, done := range []<-chan result{long, alone} {
++		r := <-done
++		if r.err != nil {
++			t.Fatal(r.err)
++		}
++		// One shared budget across both devices would take four seconds;
++		// a separate budget for each of A's sockets would finish A early.
++		if r.elapsed < 1800*time.Millisecond || r.elapsed > 2900*time.Millisecond {
++			t.Fatalf("receiving 2 MiB with a 1 MiB/s peer budget took %s", r.elapsed)
++		}
++	}
++}
+diff --git a/tsnet/exit_download_test.go b/tsnet/exit_download_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..20a1c79da5d8209172071aca919125860824d8c8
+--- /dev/null
++++ b/tsnet/exit_download_test.go
+@@ -0,0 +1,114 @@
++//go:build linux && exitbench
++
++package tsnet
++
++import (
++	"context"
++	"flag"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strconv"
++	"testing"
++	"time"
++
++	"tailscale.com/net/tsaddr"
++)
++
++var downloadBenchDir = flag.String("exitbench-download-dir", "", "exchange directory for the stock-client download benchmark")
++
++var downloadSendBytes = flag.Int("exitbench-download-send-bytes", 8<<20, "server TCP send buffer per connection")
++
++func TestExitDownloadServer(t *testing.T) {
++	if *downloadBenchDir == "" {
++		t.Skip("start with the stock-client benchmark")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
++	defer cancel()
++	control, ctl := startControlAt(t, "192.0.2.1")
++	node, addr, _ := startConfiguredServer(t, ctx, control, "exitbench", func(s *Server) {
++		s.ExitTCPCC = "bbr"
++		s.ExitTCPSendBuffer = *downloadSendBytes
++		s.ExitTCPReceiveBuffer = 4 << 20
++		s.ExitBBRQuiet = true
++		s.ExitBBRInitialCwnd = 32
++		s.ExitBBRPacingBurst = 24
++		s.ExitBBRBurstWindow = time.Millisecond
++	})
++	ln, err := node.Listen("tcp", ":8080")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var block [32768]byte
++	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		mib, err := strconv.Atoi(r.URL.Query().Get("mib"))
++		if err != nil || mib < 1 || mib > 1024 {
++			http.Error(w, "invalid MiB", 400)
++			return
++		}
++		n := mib << 20
++		w.Header().Set("Content-Length", strconv.Itoa(n))
++		for n > 0 {
++			if _, err := w.Write(block[:]); err != nil {
++				return
++			}
++			n -= len(block)
++		}
++	})}
++	defer server.Close()
++	go server.Serve(ln)
++	dir := *downloadBenchDir
++	ready := filepath.Join(dir, "ready")
++	if err := os.WriteFile(ready+".tmp", []byte(fmt.Sprintf("%s\n%s\n%d\n", control, addr, ctl.DERPMap.Regions[1].Nodes[0].DERPPort)), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(ready+".tmp", ready); err != nil {
++		t.Fatal(err)
++	}
++	for ctx.Err() == nil {
++		if _, err := os.Stat(filepath.Join(dir, "done")); err == nil {
++			return
++		}
++		time.Sleep(200 * time.Millisecond)
++	}
++	t.Fatal(ctx.Err())
++}
++
++// TestDownloadControl runs only the coordination service for an external exitnode.
++func TestDownloadControl(t *testing.T) {
++	dir := *downloadBenchDir
++	if dir == "" {
++		t.Skip("start with the stock-client benchmark")
++	}
++	url, ctl := startControlAt(t, "192.0.2.1")
++	write := func(name, value string) {
++		path := filepath.Join(dir, name)
++		if err := os.WriteFile(path+".tmp", []byte(value), 0600); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.Rename(path+".tmp", path); err != nil {
++			t.Fatal(err)
++		}
++	}
++	// The fixture has two supervised nodes for the lifetime of the run.
++	ctl.AllOnline = true
++	write("control", url)
++	approved := false
++	for {
++		if _, err := os.Stat(filepath.Join(dir, "done")); err == nil {
++			return
++		}
++		if !approved {
++			for _, node := range ctl.AllNodes() {
++				if node.Hostinfo.Valid() && node.Hostinfo.Hostname() == "warpbench" && len(node.Addresses) > 0 {
++					ctl.SetSubnetRoutes(node.Key, tsaddr.ExitRoutes())
++					write("ready", fmt.Sprintf("%s\n%s\n%d\n", url, node.Addresses[0].Addr(), ctl.DERPMap.Regions[1].Nodes[0].DERPPort))
++					approved = true
++					break
++				}
++			}
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++}
+diff --git a/tsnet/exit_relay_test.go b/tsnet/exit_relay_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa74e4ccf20ee614c8370a2a0c6cac75a24de755
+--- /dev/null
++++ b/tsnet/exit_relay_test.go
+@@ -0,0 +1,102 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package tsnet
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"tailscale.com/ipn"
++	"tailscale.com/ipn/store/mem"
++	"tailscale.com/tailcfg"
++)
++
++func TestExitTCPDrainsAfterHalfClose(t *testing.T) {
++	for _, cc := range []string{"bbr", "brutal"} {
++		t.Run(cc, func(t *testing.T) { testExitDrain(t, cc) })
++	}
++}
++
++func testExitDrain(t *testing.T, cc string) {
++	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++	defer cancel()
++	controlURL, control := startControl(t)
++	server := &Server{
++		Dir:        t.TempDir(),
++		ControlURL: controlURL,
++		Hostname:   "exit",
++		Store:      new(mem.Store),
++		Ephemeral:  true,
++		ExitTCPCC:  cc, ExitBrutalRate: 256 << 10, ExitBrutalGain: 20,
++		ExitBBRQuiet:      true,
++		ExitBBRRateLimit:  256 << 10,
++		ExitTCPSendBuffer: 1 << 20,
++	}
++	defer server.Close()
++	addr := netip.MustParseAddrPort("192.0.2.1:8080")
++	response := bytes.Repeat([]byte{0x75}, 128<<10)
++	server.RegisterFallbackTCPHandler(func(_, dst netip.AddrPort) (func(net.Conn), bool) {
++		if dst != addr {
++			return nil, false
++		}
++		return func(c net.Conn) {
++			defer c.Close()
++			c.SetDeadline(time.Now().Add(4 * time.Second))
++			if _, err := io.Copy(io.Discard, c); err != nil {
++				t.Errorf("exit read: %v", err)
++				return
++			}
++			if _, err := c.Write(response); err != nil {
++				t.Errorf("exit write: %v", err)
++			}
++		}, true
++	})
++	status, err := server.Up(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	lc, err := server.LocalClient()
++	if err != nil {
++		t.Fatal(err)
++	}
++	routes := []netip.Prefix{netip.PrefixFrom(addr.Addr(), 32)}
++	if _, err := lc.EditPrefs(ctx, &ipn.MaskedPrefs{
++		Prefs: ipn.Prefs{AdvertiseRoutes: routes}, AdvertiseRoutesSet: true,
++	}); err != nil {
++		t.Fatal(err)
++	}
++	control.SetSubnetRoutes(status.Self.PublicKey, routes)
++
++	client, _, _ := startServer(t, ctx, controlURL, "client")
++	clientLC, err := client.LocalClient()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := clientLC.EditPrefs(ctx, &ipn.MaskedPrefs{
++		Prefs: ipn.Prefs{RouteAll: true}, RouteAllSet: true,
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := clientLC.Ping(ctx, status.TailscaleIPs[0], tailcfg.PingTSMP); err != nil {
++		t.Fatal(err)
++	}
++	c, err := client.Dial(ctx, "tcp", addr.String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	c.SetDeadline(time.Now().Add(4 * time.Second))
++	if err := c.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++	got, err := io.ReadAll(c)
++	if err != nil || !bytes.Equal(got, response) {
++		t.Fatalf("read %d of %d bytes: %v", len(got), len(response), err)
++	}
++}
+diff --git a/tsnet/exit_single_core_test.go b/tsnet/exit_single_core_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b3a55a06897a4f29119d7438dc2ebb321fe784c
+--- /dev/null
++++ b/tsnet/exit_single_core_test.go
+@@ -0,0 +1,227 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build linux && exitbench
++
++package tsnet
++
++import (
++	"context"
++	"errors"
++	"flag"
++	"io"
++	"net"
++	"runtime"
++	"slices"
++	"strconv"
++	"syscall"
++	"testing"
++	"time"
++
++	"tailscale.com/tailcfg"
++)
++
++// A positive value enables the exit node's BBR settings on the bulk sender.
++var exitBenchSendMiB = flag.Int("exitbench-send-mib", 0, "sender TCP buffer in MiB (0 uses stock tsnet)")
++
++var exitBenchMiB = flag.Int64("exitbench-mib", 512, "bulk transfer in MiB")
++
++var exitBenchFlows = flag.Int("exitbench-flows", 1, "concurrent bulk TCP streams (1..32)")
++
++// TestExitSingleCoreTransfer measures a pair of encrypted tsnet endpoints.
++// Pin the test binary with taskset to include all its threads in the CPU budget.
++func TestExitSingleCoreTransfer(t *testing.T) {
++	if runtime.NumCPU() != 1 || runtime.GOMAXPROCS(0) != 1 {
++		t.Skip("run pinned to one logical CPU with GOMAXPROCS=1")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
++	defer cancel()
++	control, _ := startControl(t)
++	server, addr, _ := startServer(t, ctx, control, "receiver")
++	client, _, _ := startConfiguredServer(t, ctx, control, "sender", func(s *Server) {
++		if *exitBenchSendMiB > 0 {
++			s.ExitTCPCC = "bbr"
++			s.ExitBBRQuiet = true
++			s.ExitBBRInitialCwnd = 32
++			s.ExitBBRPacingBurst = 24
++			s.ExitBBRBurstWindow = time.Millisecond
++			s.ExitTCPSendBuffer = *exitBenchSendMiB << 20
++			s.ExitTCPReceiveBuffer = 4 << 20
++		}
++	})
++
++	openPair := func(port string) (net.Conn, net.Conn) {
++		t.Helper()
++		listener, err := server.Listen("tcp", ":"+port)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { listener.Close() })
++		sender, err := client.Dial(ctx, "tcp", net.JoinHostPort(addr.String(), port))
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { sender.Close() })
++		receiver, err := listener.Accept()
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { receiver.Close() })
++		deadline, _ := ctx.Deadline()
++		for _, conn := range []net.Conn{sender, receiver} {
++			if err := conn.SetDeadline(deadline); err != nil {
++				t.Fatal(err)
++			}
++		}
++		return sender, receiver
++	}
++
++	if *exitBenchFlows < 1 || *exitBenchFlows > 32 {
++		t.Fatal("exitbench-flows must be 1..32")
++	}
++	type pair struct{ tx, rx net.Conn }
++	var streams []pair
++	for i := range *exitBenchFlows {
++		tx, rx := openPair(strconv.Itoa(8100 + i))
++		streams = append(streams, pair{tx, rx})
++	}
++	probe, echo := openPair("8082")
++	go io.Copy(echo, echo)
++	var token [1]byte
++	roundTrip := func() time.Duration {
++		t.Helper()
++		start := time.Now()
++		if _, err := probe.Write(token[:]); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := io.ReadFull(probe, token[:]); err != nil {
++			t.Fatal(err)
++		}
++		return time.Since(start)
++	}
++
++	send := func(conn pair, size int64) <-chan error {
++		done := make(chan error, 1)
++		read := make(chan error, 1)
++		go func() {
++			_, err := io.CopyN(io.Discard, conn.rx, size)
++			read <- err
++		}()
++		go func() {
++			block := make([]byte, 32<<10)
++			for left := size; left > 0; {
++				n, err := conn.tx.Write(block[:min(int64(len(block)), left)])
++				if err != nil {
++					done <- err
++					return
++				}
++				left -= int64(n)
++			}
++			done <- <-read
++		}()
++		return done
++	}
++
++	bulk := func(size int64) <-chan error {
++		var reads []<-chan error
++		for i, conn := range streams {
++			// Divide the same total bytes across all connections.
++			n := int64(len(streams))
++			reads = append(reads, send(conn, size*int64(i+1)/n-size*int64(i)/n))
++		}
++		done := make(chan error, 1)
++		go func() {
++			var err error
++			for _, read := range reads {
++				err = errors.Join(err, <-read)
++			}
++			done <- err
++		}()
++		return done
++	}
++
++	cpuTime := func() (time.Duration, error) {
++		var r syscall.Rusage
++		err := syscall.Getrusage(syscall.RUSAGE_SELF, &r)
++		return time.Duration(r.Utime.Nano() + r.Stime.Nano()), err
++	}
++	if *exitBenchMiB < 1 || *exitBenchMiB > 8192 {
++		t.Fatal("exitbench-mib must be 1..8192")
++	}
++	size := *exitBenchMiB << 20
++	if err := <-bulk(min(32<<20, size/16)); err != nil {
++		t.Fatal(err)
++	}
++	local, err := client.LocalClient()
++	if err != nil {
++		t.Fatal(err)
++	}
++	confirmDirect := func() {
++		t.Helper()
++		for range 20 {
++			// A lost discovery reply must not consume the transfer deadline.
++			probeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
++			pong, err := local.Ping(probeCtx, addr, tailcfg.PingDisco)
++			stop()
++			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
++				continue
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			if pong.Endpoint != "" && pong.PeerRelay == "" && pong.DERPRegionID == 0 {
++				return
++			}
++			time.Sleep(100 * time.Millisecond)
++		}
++		t.Fatal("no direct UDP path between the test endpoints")
++	}
++	confirmDirect()
++	var idle, loaded []time.Duration
++	for range 32 {
++		idle = append(idle, roundTrip())
++	}
++	ticker := time.NewTicker(5 * time.Millisecond)
++	defer ticker.Stop()
++	cpuStart, err := cpuTime()
++	if err != nil {
++		t.Fatal(err)
++	}
++	start := time.Now()
++	type transferResult struct {
++		err          error
++		elapsed, cpu time.Duration
++	}
++	transferred := bulk(size)
++	done := make(chan transferResult, 1)
++	go func() {
++		err := <-transferred
++		elapsed := time.Since(start)
++		cpuEnd, cpuErr := cpuTime()
++		if err == nil {
++			err = cpuErr
++		}
++		done <- transferResult{err: err, elapsed: elapsed, cpu: cpuEnd - cpuStart}
++	}()
++	for {
++		select {
++		case <-ticker.C:
++			loaded = append(loaded, roundTrip())
++		case result := <-done:
++			elapsed, cpu := result.elapsed, result.cpu
++			if result.err != nil {
++				t.Fatal(result.err)
++			}
++			confirmDirect()
++			if len(loaded) < 10 {
++				t.Fatalf("only %d RTT samples", len(loaded))
++			}
++			slices.Sort(idle)
++			slices.Sort(loaded)
++			t.Logf("throughput=%.2f MB/s cpu=%.1f%% cpu_ms_per_MiB=%.3f idle_p95=%v loaded_p95=%v samples=%d",
++				float64(size)/1e6/elapsed.Seconds(), 100*cpu.Seconds()/elapsed.Seconds(),
++				cpu.Seconds()*1000/float64(size/(1<<20)), idle[(95*len(idle)-1)/100], loaded[(95*len(loaded)-1)/100], len(loaded))
++			return
++		}
++	}
++}
+diff --git a/tsnet/tsnet.go b/tsnet/tsnet.go
+index 5bc0dd79ce84d47836f21d719f1b1d79325a1104..2e75153c7bead15e998e48e22c7339f87185ceaa 100644
+--- a/tsnet/tsnet.go
++++ b/tsnet/tsnet.go
+@@ -159,6 +159,8 @@
+ 	"time"
+ 
+ 	"github.com/tailscale/wireguard-go/tun"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+ 	"tailscale.com/client/local"
+ 	"tailscale.com/control/controlclient"
+ 	"tailscale.com/envknob"
+@@ -181,6 +183,7 @@
+ 	"tailscale.com/logtail/filch"
+ 	"tailscale.com/net/memnet"
+ 	"tailscale.com/net/netmon"
++	"tailscale.com/net/packet"
+ 	"tailscale.com/net/proxymux"
+ 	"tailscale.com/net/socks5"
+ 	"tailscale.com/net/tsdial"
+@@ -203,6 +206,24 @@
+ //
+ // Its exported fields may be changed until the first method call.
+ type Server struct {
++	// ExitPacket optionally consumes an inbound, ACL-filtered exit packet.
++	ExitPacket          func(*packet.Parsed) bool
++	NormalizeExitPacket func(*packet.Parsed) bool
++	// ExitDNSForward handles an authenticated, permitted peer DNS query.
++	ExitDNSForward func(context.Context, []byte, netip.AddrPort) ([]byte, error)
++
++	// ExitTCPCC enables the dedicated userspace exit path (bbr or cubic).
++	ExitTCPCC                               string
++	ExitTCPSendBuffer, ExitTCPReceiveBuffer int
++	ExitBBRProfile                          string // Empty selects standard for every client-facing BBR sender.
++	ExitBBRInitialCwnd, ExitBBRPacingBurst  int
++	ExitBBRBurstWindow                      time.Duration
++	ExitBrutalRate                          int64 // Per-peer payload bytes/s.
++	ExitBrutalGain                          int   // Congestion window multiplier in tenths.
++	ExitBBRRateLimit                        int64
++	ExitBBRQuiet                            bool
++	// ExitTCPRACK enables time-based loss detection on the client-facing exit stack.
++	ExitTCPRACK bool
+ 	// Dir specifies the name of the directory to use for
+ 	// state. If empty, a directory is selected automatically
+ 	// under os.UserConfigDir (https://golang.org/pkg/os/#UserConfigDir).
+@@ -331,6 +352,7 @@ type Server struct {
+ 	mu                  sync.Mutex
+ 	listeners           map[listenKey]*listener
+ 	nextEphemeralPort   uint16 // next port to try in ephemeral range; 0 means use ephemeralPortFirst
++	fallbackUDPHandlers set.HandleSet[FallbackUDPHandler]
+ 	fallbackTCPHandlers set.HandleSet[FallbackTCPHandler]
+ 	dialer              *tsdial.Dialer
+ 	advertisedServices  map[tailcfg.ServiceName]int
+@@ -350,6 +372,10 @@ type Server struct {
+ // over the TCP conn.
+ type FallbackTCPHandler func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool)
+ 
++// FallbackUDPHandler receives a datagram flow when no local listener matches.
++// A nil handler with intercept=true explicitly rejects the flow.
++type FallbackUDPHandler func(src, dst netip.AddrPort) (func(nettype.ConnPacketConn), bool)
++
+ // Dial connects to the address on the tailnet.
+ // It will start the server if it has not been started yet.
+ func (s *Server) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+@@ -686,6 +712,25 @@ func (s *Server) CertDomains() []string {
+ 	return slices.Clone(nm.DNS.CertDomains)
+ }
+ 
++// WriteExitPacket delivers a routed reply to a tailnet peer, taking ownership
++// of one reference to the packet, including on failure.
++func (s *Server) WriteExitPacket(p *stack.PacketBuffer) error {
++	if err := s.Start(); err != nil {
++		p.DecRef()
++		return err
++	}
++	return s.sys.Tun.Get().InjectOutboundPacketBuffer(p)
++}
++
++// BeginExitTCPShutdown starts rejecting new TCP connections and resets
++// existing ones on a running exit server. Call before closing its transports.
++func (s *Server) BeginExitTCPShutdown() int {
++	if s.netstack == nil {
++		return 0
++	}
++	return s.netstack.BeginTCPShutdown()
++}
++
+ // TailscaleIPs returns IPv4 and IPv6 addresses for this node. If the node
+ // has not yet joined a tailnet or is otherwise unaware of its own IP addresses,
+ // the returned ip4, ip6 will be !netip.IsValid().
+@@ -869,6 +914,33 @@ func (s *Server) start() (reterr error) {
+ 	if err != nil {
+ 		return fmt.Errorf("netstack.Create: %w", err)
+ 	}
++	if s.ExitTCPCC != "" {
++		if s.Tun != nil {
++			return errors.New("exit mode requires memory TUN")
++		}
++		ns.ExitPacket = s.ExitPacket
++		sys.Tun.Get().NormalizeExitPacket = s.NormalizeExitPacket
++		if s.ExitTCPCC == "brutal" {
++			if err := ns.ConfigureBrutal(s.ExitBrutalRate, s.ExitBrutalGain); err != nil {
++				return err
++			}
++		}
++		if s.ExitTCPRACK {
++			if err := ns.EnableExitTCPRACK(); err != nil {
++				return err
++			}
++		}
++		bbr := tcp.BBRSettings{
++			Profile: s.ExitBBRProfile, InitialCwnd: s.ExitBBRInitialCwnd, PacingBurst: s.ExitBBRPacingBurst,
++			BurstWindow: s.ExitBBRBurstWindow, RateLimit: s.ExitBBRRateLimit, Quiet: s.ExitBBRQuiet,
++		}
++		if err := ns.ConfigureExitWithBBR(s.ExitTCPCC, s.ExitTCPSendBuffer, s.ExitTCPReceiveBuffer, bbr); err != nil {
++			return err
++		}
++	}
++	if s.ExitDNSForward != nil {
++		sys.DNSManager.Get().Resolver().PeerForward = s.ExitDNSForward
++	}
+ 	sys.Tun.Get().Start()
+ 	sys.Set(ns)
+ 	if s.Tun == nil {
+@@ -1247,6 +1319,13 @@ func (s *Server) getTCPHandlerForFlow(src, dst netip.AddrPort) (handler func(net
+ func (s *Server) getUDPHandlerForFlow(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool) {
+ 	ln, ok := s.listenerForDstAddr("udp", dst, false)
+ 	if !ok {
++		s.mu.Lock()
++		defer s.mu.Unlock()
++		for _, cb := range s.fallbackUDPHandlers {
++			if h, ok := cb(src, dst); ok {
++				return h, true
++			}
++		}
+ 		return nil, true // don't handle, don't forward to localhost
+ 	}
+ 	return func(c nettype.ConnPacketConn) { ln.handle(c) }, true
+@@ -1400,6 +1479,18 @@ func (s *Server) RegisterFallbackTCPHandler(cb FallbackTCPHandler) func() {
+ 	}
+ }
+ 
++// RegisterFallbackUDPHandler registers a callback and returns its deregistration function.
++func (s *Server) RegisterFallbackUDPHandler(cb FallbackUDPHandler) func() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	hnd := s.fallbackUDPHandlers.Add(cb)
++	return func() {
++		s.mu.Lock()
++		defer s.mu.Unlock()
++		delete(s.fallbackUDPHandlers, hnd)
++	}
++}
++
+ // getCert is the GetCertificate function used by ListenTLS.
+ //
+ // It calls GetCertificate on the localClient, passing in the ClientHelloInfo.
+diff --git a/tsnet/tsnet_test.go b/tsnet/tsnet_test.go
+index 606a3f18742c53ad81e04f29299ed81b07db2b4d..f6a31c0f6f575b66c52c0b9a87653eb6cc405706 100644
+--- a/tsnet/tsnet_test.go
++++ b/tsnet/tsnet_test.go
+@@ -198,6 +198,11 @@ func TestAllocEphemeral(t *testing.T) {
+ var verboseNodes = flag.Bool("verbose-nodes", false, "if set, print tsnet.Server logs")
+ 
+ func startControl(t *testing.T) (controlURL string, control *testcontrol.Server) {
++	return startControlAt(t, "127.0.0.1")
++}
++
++func startControlAt(t *testing.T, host string) (controlURL string, control *testcontrol.Server) {
++	t.Helper()
+ 	// Corp#4520: don't use netns for tests.
+ 	netns.SetEnabled(false)
+ 	t.Cleanup(func() {
+@@ -208,7 +213,7 @@ func startControl(t *testing.T) (controlURL string, control *testcontrol.Server)
+ 	if *verboseDERP {
+ 		derpLogf = t.Logf
+ 	}
+-	derpMap := integration.RunDERPAndSTUN(t, derpLogf, "127.0.0.1")
++	derpMap := integration.RunDERPAndSTUN(t, derpLogf, host)
+ 	control = &testcontrol.Server{
+ 		DERPMap: derpMap,
+ 		DNSConfig: &tailcfg.DNSConfig{
+@@ -218,6 +223,12 @@ func startControl(t *testing.T) (controlURL string, control *testcontrol.Server)
+ 		Logf:           t.Logf,
+ 	}
+ 	control.HTTPTestServer = httptest.NewUnstartedServer(control)
++	control.HTTPTestServer.Listener.Close()
++	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	control.HTTPTestServer.Listener = ln
+ 	control.HTTPTestServer.Start()
+ 	t.Cleanup(control.HTTPTestServer.Close)
+ 	controlURL = control.HTTPTestServer.URL
+@@ -315,6 +326,11 @@ func (tci *testCertIssuer) Pool() *x509.CertPool {
+ 
+ func startServer(t *testing.T, ctx context.Context, controlURL, hostname string) (*Server, netip.Addr, key.NodePublic) {
+ 	t.Helper()
++	return startConfiguredServer(t, ctx, controlURL, hostname, nil)
++}
++
++func startConfiguredServer(t *testing.T, ctx context.Context, controlURL, hostname string, configure func(*Server)) (*Server, netip.Addr, key.NodePublic) {
++	t.Helper()
+ 
+ 	tmp := filepath.Join(t.TempDir(), hostname)
+ 	os.MkdirAll(tmp, 0755)
+@@ -325,6 +341,9 @@ func startServer(t *testing.T, ctx context.Context, controlURL, hostname string)
+ 		Store:      new(mem.Store),
+ 		Ephemeral:  true,
+ 	}
++	if configure != nil {
++		configure(s)
++	}
+ 	if *verboseNodes {
+ 		s.Logf = t.Logf
+ 	}
+@@ -1653,6 +1672,50 @@ func (c *bufferedConn) Read(b []byte) (int, error) {
+ 	return c.reader.Read(b)
+ }
+ 
++func TestExitTCPShutdown(t *testing.T) {
++	tstest.ResourceCheck(t)
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
++	defer cancel()
++	controlURL, _ := startControl(t)
++	server, ip, _ := startServer(t, ctx, controlURL, "exit")
++	client, _, _ := startServer(t, ctx, controlURL, "client")
++
++	entered := make(chan struct{}, 2)
++	resume := make(chan struct{})
++	defer close(resume)
++	server.RegisterFallbackTCPHandler(func(src, dst netip.AddrPort) (func(net.Conn), bool) {
++		return func(c net.Conn) {
++			defer c.Close()
++			entered <- struct{}{}
++			<-resume // Simulate a handler still waiting for its upstream dial.
++		}, true
++	})
++	addr := net.JoinHostPort(ip.String(), "8080")
++	conn, err := client.Dial(ctx, "tcp", addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	select {
++	case <-entered:
++	case <-ctx.Done():
++		t.Fatal(ctx.Err())
++	}
++	if count := server.BeginExitTCPShutdown(); count == 0 {
++		t.Fatal("no TCP endpoints found")
++	}
++	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
++	if _, err := conn.Read(make([]byte, 1)); err == nil || !strings.Contains(err.Error(), "reset") {
++		t.Fatalf("waiting client read: got %v, want reset", err)
++	}
++	if c, err := client.Dial(ctx, "tcp", addr); err == nil {
++		c.Close()
++		t.Fatal("accepted a new connection during shutdown")
++	} else if !strings.Contains(err.Error(), "refused") {
++		t.Fatalf("new connection: got %v, want refusal", err)
++	}
++}
++
+ func TestFallbackTCPHandler(t *testing.T) {
+ 	tstest.ResourceCheck(t)
+ 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+diff --git a/tsnet/udp_fallback_test.go b/tsnet/udp_fallback_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d68453fb136f9313ed8cf65da156a51e0c796f7
+--- /dev/null
++++ b/tsnet/udp_fallback_test.go
+@@ -0,0 +1,45 @@
++package tsnet
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++	"time"
++
++	"tailscale.com/types/nettype"
++)
++
++func TestFallbackUDPPriority(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	url, _ := startControl(t)
++	s, local, _ := startServer(t, ctx, url, "udp")
++	ln, err := s.Listen("udp", ":5353")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	calls := 0
++	unregister := s.RegisterFallbackUDPHandler(func(src, dst netip.AddrPort) (func(nettype.ConnPacketConn), bool) {
++		calls++
++		if dst.Port() != 53 {
++			return nil, true
++		}
++		return func(nettype.ConnPacketConn) {}, true
++	})
++	src := netip.MustParseAddrPort("100.64.0.2:11000")
++	if h, ok := s.getUDPHandlerForFlow(src, netip.AddrPortFrom(local, 5353)); h == nil || !ok || calls != 0 {
++		t.Fatal("local listener lost priority")
++	}
++	dns := netip.MustParseAddrPort("[2606:4700:4700::1111]:53")
++	if h, ok := s.getUDPHandlerForFlow(src, dns); h == nil || !ok || calls != 1 {
++		t.Fatal("missing DNS handler")
++	}
++	if h, ok := s.getUDPHandlerForFlow(src, netip.MustParseAddrPort("1.1.1.1:443")); h != nil || !ok {
++		t.Fatal("UDP/443 leaked")
++	}
++	unregister()
++	if h, ok := s.getUDPHandlerForFlow(src, dns); h != nil || !ok || calls != 2 {
++		t.Fatal("default must reject after unregister")
++	}
++}

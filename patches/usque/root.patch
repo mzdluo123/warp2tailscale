@@ -1,0 +1,19 @@
+diff --git a/go.mod b/go.mod
+index 0535e305395d147513b09e030540edb65d9b55d2..4c9fdda0e3a98a9b63b875731807a96d87b64ed9 100644
+--- a/go.mod
++++ b/go.mod
+@@ -28,5 +28,13 @@ require (
+ 	golang.org/x/text v0.35.0 // indirect
+ 	golang.org/x/time v0.15.0 // indirect
+ 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
+-	gvisor.dev/gvisor v0.0.0-20260408064518-65a410b0d584 // indirect
++	gvisor.dev/gvisor v0.0.0-20260224225140-573d5e7127a8 // indirect
+ )
++
++replace golang.zx2c4.com/wireguard => ../wireguard
++
++replace gvisor.dev/gvisor => ../gvisor
++
++replace github.com/quic-go/quic-go => ../quic-go
++
++replace github.com/Diniboy1123/connect-ip-go => ../connect-ip-go

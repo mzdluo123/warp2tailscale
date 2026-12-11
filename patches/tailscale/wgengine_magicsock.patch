@@ -1,0 +1,360 @@
+diff --git a/wgengine/magicsock/endpoint.go b/wgengine/magicsock/endpoint.go
+index 515b15dc5e13e0d554d24f6e451567bb5d603abb..c6bb6c96fedb6f94255a7991dd4fdf329c097b03 100644
+--- a/wgengine/magicsock/endpoint.go
++++ b/wgengine/magicsock/endpoint.go
+@@ -1049,6 +1049,23 @@ func (de *endpoint) discoPing(res *ipnstate.PingResult, size int, cb func(*ipnst
+ 	errPingTooBig  = errors.New("ping size too big")
+ )
+ 
++// alternateDirectPathLocked selects a recently verified path of the other
++// address family for one extra copy of a bulk WireGuard batch.
++func (de *endpoint) alternateDirectPathLocked(primary epAddr, now mono.Time) (alternate epAddr) {
++	var latest mono.Time
++	for ap, state := range de.endpointState {
++		candidate := epAddr{ap: ap}
++		if !candidate.isDirect() || ap.Addr().Is4() == primary.ap.Addr().Is4() || len(state.recentPongs) == 0 {
++			continue
++		}
++		at := state.recentPongs[state.recentPong].pongAt
++		if now.Sub(at) < time.Minute && at.After(latest) {
++			latest, alternate = at, candidate
++		}
++	}
++	return alternate
++}
++
+ func (de *endpoint) send(buffs [][]byte, offset int) error {
+ 	de.mu.Lock()
+ 	if de.expired {
+@@ -1069,6 +1086,10 @@ func (de *endpoint) send(buffs [][]byte, offset int) error {
+ 			de.discoverUDPRelayPathsLocked(now)
+ 		}
+ 	}
++	var alternate epAddr
++	if de.c.redundantPeer.IsValid() && de.nodeAddr == de.c.redundantPeer && udpAddr.isDirect() && len(buffs) > 0 && len(buffs[0])-offset > 900 {
++		alternate = de.alternateDirectPathLocked(udpAddr, now)
++	}
+ 	de.noteTxActivityExtTriggerLocked(now)
+ 	de.lastSendAny = now
+ 	de.mu.Unlock()
+@@ -1119,6 +1140,24 @@ func (de *endpoint) send(buffs [][]byte, offset int) error {
+ 			}
+ 		}
+ 
++		if alternate.ap.IsValid() {
++			if sent, _ := de.c.sendUDPBatch(alternate, buffs, offset); sent {
++				if alternate.ap.Addr().Is4() {
++					de.c.metrics.outboundPacketsIPv4Total.Add(int64(len(buffs)))
++					de.c.metrics.outboundBytesIPv4Total.Add(int64(txBytes))
++				} else {
++					de.c.metrics.outboundPacketsIPv6Total.Add(int64(len(buffs)))
++					de.c.metrics.outboundBytesIPv6Total.Add(int64(txBytes))
++				}
++				if update := de.c.connCounter.Load(); update != nil {
++					update(0, netip.AddrPortFrom(de.nodeAddr, 0), alternate.ap, len(buffs), txBytes, false)
++				}
++				if err != nil && !derpAddr.IsValid() {
++					return nil
++				}
++			}
++		}
++
+ 		// TODO(raggi): needs updating for accuracy, as in error conditions we may have partial sends.
+ 		if update := de.c.connCounter.Load(); err == nil && update != nil {
+ 			update(0, netip.AddrPortFrom(de.nodeAddr, 0), udpAddr.ap, len(buffs), txBytes, false)
+diff --git a/wgengine/magicsock/endpoint_test.go b/wgengine/magicsock/endpoint_test.go
+index 593cf1455b0c6560c71880f427461b341d17e119..79c6e92e8f030c9083f420e810f6f55d5308f489 100644
+--- a/wgengine/magicsock/endpoint_test.go
++++ b/wgengine/magicsock/endpoint_test.go
+@@ -687,3 +687,19 @@ func Test_endpoint_handlePongConnLocked(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestAlternateDirectPath(t *testing.T) {
++	now := mono.Now()
++	primary := epAddr{ap: netip.MustParseAddrPort("192.0.2.1:1234")}
++	alternate := netip.MustParseAddrPort("[2001:db8::1]:1234")
++	de := &endpoint{endpointState: map[netip.AddrPort]*endpointState{
++		primary.ap: {recentPongs: []pongReply{{pongAt: now}}},
++		alternate:  {recentPongs: []pongReply{{pongAt: now.Add(-time.Second)}}},
++	}}
++	if got := de.alternateDirectPathLocked(primary, now); got.ap != alternate {
++		t.Fatalf("selected %v, want %v", got, alternate)
++	}
++	if got := de.alternateDirectPathLocked(primary, now.Add(time.Minute)); got.ap.IsValid() {
++		t.Fatalf("selected expired path %v", got)
++	}
++}
+diff --git a/wgengine/magicsock/magicsock.go b/wgengine/magicsock/magicsock.go
+index f4f5f94f4f1f97f59dd016a60dd827af8e09ff1e..2748decc6e63fef7c93f4dc7ae8ff046bb53a5f6 100644
+--- a/wgengine/magicsock/magicsock.go
++++ b/wgengine/magicsock/magicsock.go
+@@ -48,6 +48,7 @@
+ 	"tailscale.com/net/sockopts"
+ 	"tailscale.com/net/sockstats"
+ 	"tailscale.com/net/stun"
++	"tailscale.com/net/tsaddr"
+ 	"tailscale.com/net/tstun"
+ 	"tailscale.com/syncs"
+ 	"tailscale.com/tailcfg"
+@@ -155,6 +156,11 @@ type metrics struct {
+ 
+ // A Conn routes UDP packets and actively manages a list of its endpoints.
+ type Conn struct {
++	// Optional per-process underlay settings, immutable after construction.
++	bindIPv4Port  uint16
++	bindIPv6      netip.Addr
++	redundantPeer netip.Addr
++
+ 	// This block mirrors the contents and field order of the Options
+ 	// struct. Initialized once at construction, then constant.
+ 
+@@ -589,7 +595,6 @@ func newConn(logf logger.Logf) *Conn {
+ 	c.receiveBatchPool = sync.Pool{New: func() any {
+ 		msgs := make([]ipv6.Message, c.bind.BatchSize())
+ 		for i := range msgs {
+-			msgs[i].Buffers = make([][]byte, 1)
+ 			msgs[i].OOB = make([]byte, batching.MinControlMessageSize())
+ 		}
+ 		batch := &receiveBatch{
+@@ -644,7 +649,32 @@ func NewConn(opts Options) (*Conn, error) {
+ 		return nil, errors.New("magicsock.Options.EventBus must be non-nil")
+ 	}
+ 
++	var bindIPv4Port uint16
++	if value := envknob.String("W2_BIND_IPV4_PORT"); value != "" {
++		port, err := strconv.ParseUint(value, 10, 16)
++		if err != nil {
++			return nil, fmt.Errorf("invalid W2_BIND_IPV4_PORT %q: %w", value, err)
++		}
++		bindIPv4Port = uint16(port)
++	}
++	var bindIPv6, redundantPeer netip.Addr
++	if value := envknob.String("W2_BIND_IPV6"); value != "" {
++		ip, err := netip.ParseAddr(value)
++		if err != nil || !ip.Is6() || ip.Is4In6() || !ip.IsGlobalUnicast() {
++			return nil, fmt.Errorf("invalid W2_BIND_IPV6 %q", value)
++		}
++		bindIPv6 = ip
++	}
++	if value := envknob.String("W2_REDUNDANT_PEER"); value != "" {
++		ip, err := netip.ParseAddr(value)
++		if err != nil || !tsaddr.IsTailscaleIP(ip) {
++			return nil, fmt.Errorf("invalid W2_REDUNDANT_PEER %q", value)
++		}
++		redundantPeer = ip
++	}
+ 	c := newConn(opts.logf())
++	c.bindIPv4Port = bindIPv4Port
++	c.bindIPv6, c.redundantPeer = bindIPv6, redundantPeer
+ 	if !opts.ForceDiscoKey.IsZero() {
+ 		c.discoAtomic.Set(opts.ForceDiscoKey)
+ 	}
+@@ -1381,6 +1411,11 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
+ 		addAddr(ep, tailcfg.EndpointExplicitConf)
+ 	}
+ 
++	if c.bindIPv6.IsValid() {
++		if addr := c.pconn6.LocalAddr(); addr != nil && addr.AddrPort().Addr() == c.bindIPv6 {
++			addAddr(addr.AddrPort(), tailcfg.EndpointLocal)
++		}
++	}
+ 	if localAddr := c.pconn4.LocalAddr(); localAddr.IP.IsUnspecified() {
+ 		ips, loopback, err := netmon.LocalAddresses()
+ 		if err != nil {
+@@ -1395,6 +1430,9 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
+ 			ips = loopback
+ 		}
+ 		for _, ip := range ips {
++			if ip.Is6() && c.bindIPv6.IsValid() {
++				continue // The bound IPv6 socket was advertised with its own port.
++			}
+ 			addAddr(netip.AddrPortFrom(ip, uint16(localAddr.Port)), tailcfg.EndpointLocal)
+ 		}
+ 	} else {
+@@ -1689,23 +1727,24 @@ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, is
+ }
+ 
+ type receiveBatch struct {
+-	msgs []ipv6.Message
++	msgs  []ipv6.Message
++	buffs [][]byte
+ }
+ 
+-func (c *Conn) getReceiveBatchForBuffs(buffs [][]byte) *receiveBatch {
+-	batch := c.receiveBatchPool.Get().(*receiveBatch)
++func (batch *receiveBatch) bindBuffers(buffs [][]byte) {
++	if len(buffs) == len(batch.buffs) && (len(buffs) == 0 || &buffs[0] == &batch.buffs[0]) {
++		return
++	}
++	// WireGuard replaces individual packet buffers after each read but normally
++	// reuses the slice of descriptors. Point each message at its descriptor so
++	// the next read sees those replacements without rebuilding the whole batch.
+ 	for i := range buffs {
+-		batch.msgs[i].Buffers[0] = buffs[i]
+-		batch.msgs[i].OOB = batch.msgs[i].OOB[:cap(batch.msgs[i].OOB)]
++		batch.msgs[i].Buffers = buffs[i : i+1 : i+1]
+ 	}
+-	return batch
+-}
+-
+-func (c *Conn) putReceiveBatch(batch *receiveBatch) {
+-	for i := range batch.msgs {
+-		batch.msgs[i] = ipv6.Message{Buffers: batch.msgs[i].Buffers, OOB: batch.msgs[i].OOB}
++	for i := len(buffs); i < len(batch.buffs); i++ {
++		batch.msgs[i].Buffers = nil
+ 	}
+-	c.receiveBatchPool.Put(batch)
++	batch.buffs = buffs
+ }
+ 
+ func (c *Conn) receiveIPv4() conn.ReceiveFunc {
+@@ -1747,8 +1786,9 @@ func (c *Conn) mkReceiveFunc(ruc *RebindingUDPConn, healthItem *health.ReceiveFu
+ 			panic("nil RebindingUDPConn")
+ 		}
+ 
+-		batch := c.getReceiveBatchForBuffs(buffs)
+-		defer c.putReceiveBatch(batch)
++		batch := c.receiveBatchPool.Get().(*receiveBatch)
++		defer c.receiveBatchPool.Put(batch)
++		batch.bindBuffers(buffs)
+ 		for {
+ 			numMsgs, err := ruc.ReadBatch(batch.msgs[:len(buffs)], 0)
+ 			if err != nil {
+@@ -3678,9 +3718,16 @@ func (c *Conn) listenPacket(network string, port uint16) (nettype.PacketConn, er
+ 		ctx = sockstats.WithSockStats(ctx, sockstats.LabelMagicsockConnUDP6, c.logf)
+ 	}
+ 	addr := net.JoinHostPort("", fmt.Sprint(port))
++	if network == "udp6" && c.bindIPv6.IsValid() {
++		addr = netip.AddrPortFrom(c.bindIPv6, port).String()
++	}
+ 	if c.testOnlyPacketListener != nil {
+ 		return nettype.MakePacketListenerWithNetIP(c.testOnlyPacketListener).ListenPacket(ctx, network, addr)
+ 	}
++	if network == "udp6" && c.bindIPv6.IsValid() {
++		// Let the host route this source address through its own interface.
++		return nettype.MakePacketListenerWithNetIP(&net.ListenConfig{}).ListenPacket(ctx, network, addr)
++	}
+ 	return nettype.MakePacketListenerWithNetIP(netns.Listener(c.logf, c.netMon)).ListenPacket(ctx, network, addr)
+ }
+ 
+@@ -3716,7 +3763,11 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
+ 	// Second best is the port that is currently in use.
+ 	// If those fail, fall back to 0.
+ 	var ports []uint16
+-	if port := uint16(c.port.Load()); port != 0 {
++	port := uint16(c.port.Load())
++	if network == "udp4" && c.bindIPv4Port != 0 {
++		port = c.bindIPv4Port
++	}
++	if port != 0 {
+ 		ports = append(ports, port)
+ 	}
+ 	if ruc.pconn != nil && curPortFate == keepCurrentPort {
+diff --git a/wgengine/magicsock/magicsock_test.go b/wgengine/magicsock/magicsock_test.go
+index 322252f2b394819e9e8eb67d51ae6a150ace0cc1..d80c0736b2b3d86c9dd7848077aedd9133d5faca 100644
+--- a/wgengine/magicsock/magicsock_test.go
++++ b/wgengine/magicsock/magicsock_test.go
+@@ -39,6 +39,7 @@
+ 	"go4.org/mem"
+ 	"golang.org/x/net/icmp"
+ 	"golang.org/x/net/ipv4"
++	"golang.org/x/net/ipv6"
+ 	"tailscale.com/control/controlknobs"
+ 	"tailscale.com/derp/derpserver"
+ 	"tailscale.com/disco"
+@@ -408,6 +409,65 @@ func meshStacks(logf logger.Logf, mutateNetmap func(idx int, nm *netmap.NetworkM
+ 	}
+ }
+ 
++// Observe requested binds without depending on a particular local port being free.
++type portRecordingListener struct {
++	localhostListener
++	requested map[string][]uint16
++}
++
++func (l *portRecordingListener) ListenPacket(ctx context.Context, network, addr string) (net.PacketConn, error) {
++	_, raw, err := net.SplitHostPort(addr)
++	if err != nil {
++		return nil, err
++	}
++	port, err := strconv.ParseUint(raw, 10, 16)
++	if err != nil {
++		return nil, err
++	}
++	l.requested[network] = append(l.requested[network], uint16(port))
++	if port != 0 {
++		return nil, syscall.EADDRINUSE
++	}
++	return l.localhostListener.ListenPacket(ctx, network, addr)
++}
++
++func TestIPv4BindPortFallback(t *testing.T) {
++	t.Setenv("W2_BIND_IPV4_PORT", "49101")
++	bus := eventbustest.NewBus(t)
++	mon, err := netmon.New(bus, t.Logf)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer mon.Close()
++	listener := &portRecordingListener{requested: map[string][]uint16{}}
++	opts := Options{NetMon: mon, EventBus: bus, Metrics: new(usermetric.Registry),
++		HealthTracker: health.NewTracker(bus), Logf: t.Logf, DisablePortMapper: true,
++		Port: 49102, TestOnlyPacketListener: listener}
++	conn, err := NewConn(opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	for _, port := range []uint16{49102, 0} {
++		clear(listener.requested)
++		conn.port.Store(uint32(port))
++		if err := conn.rebind(dropCurrentPort); err != nil {
++			t.Fatal(err)
++		}
++		if got := listener.requested["udp4"]; !reflect.DeepEqual(got, []uint16{49101, 0}) {
++			t.Errorf("configured port %d: udp4 bind attempts %v", port, got)
++		}
++		if got := listener.requested["udp6"]; len(got) == 0 || got[0] != port {
++			t.Errorf("configured port %d: udp6 bind attempts %v", port, got)
++		}
++	}
++	t.Setenv("W2_BIND_IPV4_PORT", "65536")
++	if invalid, err := NewConn(opts); err == nil {
++		invalid.Close()
++		t.Fatal("accepted out-of-range port")
++	}
++}
++
+ func TestNewConn(t *testing.T) {
+ 	tstest.PanicOnLog()
+ 	tstest.ResourceCheck(t)
+@@ -4514,3 +4574,27 @@ func TestSendingTSMPDiscoTimer(t *testing.T) {
+ 		t.Errorf("expected only one event, got: %s", err)
+ 	}
+ }
++
++func TestReceiveBatchBindBuffers(t *testing.T) {
++	b := receiveBatch{msgs: make([]ipv6.Message, 3)}
++	first := [][]byte{{1}, {2}, {3}}
++	b.bindBuffers(first)
++	first[1] = []byte{4}
++	b.bindBuffers(first)
++	if got := b.msgs[1].Buffers[0][0]; got != 4 {
++		t.Fatalf("replacement buffer = %d", got)
++	}
++	next := [][]byte{{5}, {6}, {7}}
++	b.bindBuffers(next)
++	if got := b.msgs[0].Buffers[0][0]; got != 5 {
++		t.Fatalf("different batch of same length = %d", got)
++	}
++	b.bindBuffers(next[1:])
++	if b.msgs[2].Buffers != nil || b.msgs[0].Buffers[0][0] != 6 {
++		t.Fatal("shorter batch retained stale descriptors")
++	}
++	b.bindBuffers(nil)
++	if b.msgs[0].Buffers != nil || b.msgs[1].Buffers != nil {
++		t.Fatal("empty batch retained caller buffers")
++	}
++}

@@ -1,0 +1,10 @@
+diff --git a/go.mod b/go.mod
+index f800c6143908adca6608ce56a6913008871f3d4c..f4cf1a94b290ee7bc72dffd857dcf77fc71bfe11 100644
+--- a/go.mod
++++ b/go.mod
+@@ -514,3 +514,5 @@ require (
+ )
+ 
+ tool github.com/stacklok/frizbee
++
++replace gvisor.dev/gvisor => ../gvisor

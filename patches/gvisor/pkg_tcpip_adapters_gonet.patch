@@ -1,0 +1,64 @@
+diff --git a/pkg/tcpip/adapters/gonet/gonet.go b/pkg/tcpip/adapters/gonet/gonet.go
+index 1a14663bef77b71a7645c337ffa9596fd938c966..8fecce8dd363e8b83ce23c77c47a72ff498ef991 100644
+--- a/pkg/tcpip/adapters/gonet/gonet.go
++++ b/pkg/tcpip/adapters/gonet/gonet.go
+@@ -711,3 +711,59 @@ func (c *UDPConn) LocalAddr() net.Addr {
+ 	}
+ 	return fullToUDPAddr(a)
+ }
++
++// TCPMetrics snapshots the sending endpoint, including its configured algorithm.
++func (c *TCPConn) TCPMetrics() (string, time.Duration, uint64) {
++	var cc tcpip.CongestionControlOption
++	var info tcpip.TCPInfoOption
++	c.ep.GetSockOpt(&cc)
++	c.ep.GetSockOpt(&info)
++	return string(cc), info.RTT, c.ep.Stats().(*tcp.Stats).SendErrors.Retransmits.Value()
++}
++
++// TCPBufferSizes returns the endpoint's current send and receive capacities in bytes.
++func (c *TCPConn) TCPBufferSizes() (int64, int64) {
++	opts := c.ep.SocketOptions()
++	return opts.GetSendBufferSize(), opts.GetReceiveBufferSize()
++}
++
++// BrutalMetrics snapshots the peer group attached to this sending endpoint.
++func (c *TCPConn) BrutalMetrics() (tcp.BrutalMetrics, bool) {
++	ep, ok := c.ep.(*tcp.Endpoint)
++	if !ok {
++		return tcp.BrutalMetrics{}, false
++	}
++	return ep.BrutalMetrics()
++}
++
++// SetBrutal sets the pacing group, payload bytes per second and cwnd gain in tenths.
++func (c *TCPConn) SetBrutal(key string, rate int64, gain int) error {
++	return c.SetBrutalWithDataCopies(key, rate, gain, false)
++}
++
++// SetBrutalWithDataCopies configures per-connection TCP data duplication.
++func (c *TCPConn) SetBrutalWithDataCopies(key string, rate int64, gain int, enabled bool) error {
++	ep, ok := c.ep.(*tcp.Endpoint)
++	if !ok {
++		return errors.New("expected TCP endpoint")
++	}
++	return ep.SetBrutalWithDataCopies(key, rate, gain, enabled)
++}
++
++// SetBrutalRepairCopies configures one additional payload copy on retransmission.
++func (c *TCPConn) SetBrutalRepairCopies(key string, rate int64, gain int) error {
++	ep, ok := c.ep.(*tcp.Endpoint)
++	if !ok {
++		return errors.New("expected TCP endpoint")
++	}
++	return ep.SetBrutalRepairCopies(key, rate, gain)
++}
++
++// SetCongestionControl selects a congestion controller for this TCP socket.
++func (c *TCPConn) SetCongestionControl(cc string) error {
++	ep, ok := c.ep.(*tcp.Endpoint)
++	if !ok {
++		return errors.New("expected TCP endpoint")
++	}
++	return ep.SetCongestionControl(cc)
++}

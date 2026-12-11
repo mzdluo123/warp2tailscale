@@ -1,0 +1,25 @@
+diff --git a/net/dns/resolver/tsdns.go b/net/dns/resolver/tsdns.go
+index 8a0ce2f486f51326ce8c3a16e7dfa0b9e75c9f57..41dc8ed0ee9712e7ce2919dd38f950071c9bd3f3 100644
+--- a/net/dns/resolver/tsdns.go
++++ b/net/dns/resolver/tsdns.go
+@@ -212,6 +212,9 @@ func (c *Config) RoutesRequireNoCustomResolvers() bool {
+ // If it is asked to resolve a domain that is not of that form,
+ // it delegates to upstream nameservers if any are set.
+ type Resolver struct {
++	// PeerForward handles permitted exit DNS queries when supplied before startup.
++	PeerForward func(context.Context, []byte, netip.AddrPort) ([]byte, error)
++
+ 	logf               logger.Logf
+ 	netMon             *netmon.Monitor  // non-nil
+ 	dialer             *tsdial.Dialer   // non-nil
+@@ -421,6 +424,10 @@ func (r *Resolver) HandlePeerDNSQuery(ctx context.Context, q []byte, from netip.
+ 		return marshalResponse(resp)
+ 	}
+ 
++	if r.PeerForward != nil {
++		return r.PeerForward(ctx, q, from)
++	}
++
+ 	switch runtime.GOOS {
+ 	default:
+ 		return nil, errors.New("unsupported exit node OS")

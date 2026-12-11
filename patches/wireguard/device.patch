@@ -1,0 +1,110 @@
+diff --git a/device/send.go b/device/send.go
+index ff8f7da507434464fbb52989a41656377ec93b2c..f64e1ab22f4c4f1df6cf72571015d1404af882cb 100644
+--- a/device/send.go
++++ b/device/send.go
+@@ -484,47 +484,72 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
+ 
+ 	bufs := make([][]byte, 0, maxBatchSize)
+ 
+-	for elemsContainer := range peer.queue.outbound.c {
+-		bufs = bufs[:0]
+-		if elemsContainer == nil {
+-			return
+-		}
+-		if !peer.isRunning.Load() {
+-			// peer has been stopped; return re-usable elems to the shared pool.
+-			// This is an optimization only. It is possible for the peer to be stopped
+-			// immediately after this check, in which case, elem will get processed.
+-			// The timers and SendBuffers code are resilient to a few stragglers.
+-			// TODO: rework peer shutdown order to ensure
+-			// that we never accidentally keep timers alive longer than necessary.
+-			elemsContainer.Lock()
+-			for _, elem := range elemsContainer.elems {
+-				device.PutMessageBuffer(elem.buffer)
+-				device.PutOutboundElement(elem)
++	// The TUN can hand us one (possibly segmented) packet per read.
++	// Coalesce already encrypted containers for the same peer into one
++	// socket write, without waiting for another packet or encryption job.
++	containers := make([]*QueueOutboundElementsContainer, 0, maxBatchSize)
++	q := peer.queue.outbound.c
++	var pending *QueueOutboundElementsContainer
++	stop := false
++	for !stop {
++		if pending == nil {
++			pending = <-q
++			if pending == nil {
++				return
+ 			}
+-			device.PutOutboundElementsContainer(elemsContainer)
+-			continue
+ 		}
++		pending.Lock()
++		bufs = bufs[:0]
++		containers = containers[:0]
+ 		dataSent := false
+-		elemsContainer.Lock()
+-		for _, elem := range elemsContainer.elems {
+-			if len(elem.packet) != MessageKeepaliveSize {
+-				dataSent = true
++		for {
++			containers = append(containers, pending)
++			for _, elem := range pending.elems {
++				dataSent = dataSent || len(elem.packet) != MessageKeepaliveSize
++				bufs = append(bufs, elem.packet)
++			}
++			pending = nil
++			if len(bufs) >= maxBatchSize {
++				break
++			}
++			select {
++			case pending = <-q:
++				stop = pending == nil
++			default:
++			}
++			if pending == nil || !pending.TryLock() {
++				break
++			}
++			if len(bufs)+len(pending.elems) > maxBatchSize {
++				pending.Unlock()
++				break
+ 			}
+-			bufs = append(bufs, elem.packet)
+ 		}
+ 
+-		peer.timersAnyAuthenticatedPacketTraversal()
+-		peer.timersAnyAuthenticatedPacketSent()
+-
+-		err := peer.SendBuffers(bufs)
+-		if dataSent {
+-			peer.timersDataSent()
++		var err error
++		running := peer.isRunning.Load()
++		if running {
++			peer.timersAnyAuthenticatedPacketTraversal()
++			peer.timersAnyAuthenticatedPacketSent()
++			err = peer.SendBuffers(bufs)
++			if dataSent {
++				peer.timersDataSent()
++			}
+ 		}
+-		for _, elem := range elemsContainer.elems {
+-			device.PutMessageBuffer(elem.buffer)
+-			device.PutOutboundElement(elem)
++		for _, c := range containers {
++			for _, elem := range c.elems {
++				device.PutMessageBuffer(elem.buffer)
++				device.PutOutboundElement(elem)
++			}
++			device.PutOutboundElementsContainer(c)
+ 		}
+-		device.PutOutboundElementsContainer(elemsContainer)
++		// Drop references to pooled packet storage while the peer is idle.
++		clear(bufs)
++		clear(containers)
++		if !running {
++			continue
++		}
++
+ 		if err != nil {
+ 			var errGSO conn.ErrUDPGSODisabled
+ 			if errors.As(err, &errGSO) {

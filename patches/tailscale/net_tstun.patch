@@ -1,0 +1,411 @@
+diff --git a/net/tstun/exit_copy_test.go b/net/tstun/exit_copy_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..74e465b7beb6c31545275689db69b9060b9e6866
+--- /dev/null
++++ b/net/tstun/exit_copy_test.go
+@@ -0,0 +1,204 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build !ts_omit_netstack
++
++package tstun
++
++import (
++	"bytes"
++	"encoding/binary"
++	"fmt"
++	"net/netip"
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"tailscale.com/net/packet"
++	"tailscale.com/types/ipproto"
++	"tailscale.com/util/eventbus/eventbustest"
++)
++
++func injectedTCP(b testing.TB, ipv6 bool, segments int) (*stack.PacketBuffer, []byte, int) {
++	b.Helper()
++	var h packet.Header = &packet.IP4Header{IPProto: ipproto.TCP, Src: netip.MustParseAddr("192.0.2.1"), Dst: netip.MustParseAddr("192.0.2.2")}
++	gso := stack.GSOTCPv4
++	if ipv6 {
++		h = &packet.IP6Header{IPProto: ipproto.TCP, Src: netip.MustParseAddr("2001:db8::1"), Dst: netip.MustParseAddr("2001:db8::2")}
++		gso = stack.GSOTCPv6
++	}
++	tcp := make([]byte, 20+segments*1200)
++	tcp[12], tcp[13] = 0x50, 0x10 // 20-byte TCP header and ACK.
++	binary.BigEndian.PutUint32(tcp[4:8], 123)
++	for i := 20; i < len(tcp); i++ {
++		tcp[i] = byte(i % 251)
++	}
++	raw := packet.Generate(h, tcp)
++	payload := raw[h.Len()+20:]
++	var views buffer.Buffer
++	// Deliberately cross both packet and MSS boundaries in the view list.
++	for len(payload) != 0 {
++		n := min(631, len(payload))
++		views.Append(buffer.NewViewWithData(payload[:n]))
++		payload = payload[n:]
++	}
++	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: h.Len() + 20 + 32, Payload: views})
++	copy(pkt.TransportHeader().Push(20), tcp[:20])
++	copy(pkt.NetworkHeader().Push(h.Len()), raw[:h.Len()])
++	copy(pkt.LinkHeader().Push(4), []byte{1, 2, 3, 4}) // not part of the IP packet
++	if segments > 1 {
++		pkt.GSOOptions = stack.GSO{Type: gso, L3HdrLen: uint16(h.Len()), CsumOffset: 16, MSS: 1200}
++	}
++	return pkt, raw, h.Len()
++}
++
++func TestInjectedScatterPacket(t *testing.T) {
++	for _, ipv6 := range []bool{false, true} {
++		for _, segments := range []int{1, 3} {
++			t.Run(fmt.Sprintf("IPv6_%t/segments_%d", ipv6, segments), func(t *testing.T) {
++				pkt, raw, ipLen := injectedTCP(t, ipv6, segments)
++				const offset = 16
++				out := make([][]byte, segments)
++				for i := range out {
++					out[i] = bytes.Repeat([]byte{0xcc}, offset+len(raw))
++				}
++				sizes := make([]int, len(out))
++				var w Wrapper
++				n, err := w.injectedRead(tunInjectedRead{packet: pkt}, out, sizes, offset)
++				if err != nil || n != segments {
++					t.Fatalf("injectedRead: %d segments, %v", n, err)
++				}
++				for i := range out {
++					if !bytes.Equal(out[i][:offset], bytes.Repeat([]byte{0xcc}, offset)) || sizes[i] != ipLen+20+1200 {
++						t.Fatalf("segment %d: wrong headroom or size %d", i, sizes[i])
++					}
++					got := out[i][offset : offset+sizes[i]]
++					if segments == 1 {
++						if !bytes.Equal(got, raw) {
++							t.Fatal("non-GSO packet changed")
++						}
++						continue
++					}
++					var p packet.Parsed
++					p.Decode(got)
++					if p.IPProto != ipproto.TCP || binary.BigEndian.Uint32(got[ipLen+4:]) != uint32(123+i*1200) ||
++						!bytes.Equal(p.Payload(), raw[ipLen+20+i*1200:ipLen+20+(i+1)*1200]) {
++						t.Fatalf("segment %d: wrong TCP sequence or payload", i)
++					}
++				}
++			})
++		}
++	}
++}
++
++func TestCloseReleasesInjectedPacket(t *testing.T) {
++	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
++	released := 0
++	inject := func() {
++		t.Helper()
++		p := stack.NewPacketBuffer(stack.PacketBufferOptions{
++			Payload:   buffer.MakeWithData([]byte{1, 2, 3}),
++			OnRelease: func() { released++ },
++		})
++		if err := w.InjectOutboundPacketBuffer(p); err != nil {
++			t.Fatal(err)
++		}
++	}
++	inject() // Waits in the injection queue, with no reader.
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++	inject() // A late delivery after shutdown must release its reference too.
++	if released != 2 {
++		t.Fatalf("released %d of 2 packets", released)
++	}
++}
++
++func TestReadInjectedBatchDefersGSO(t *testing.T) {
++	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
++	defer w.Close()
++	w.Start()
++	for _, segments := range []int{1, 1, 3} {
++		pkt, _, _ := injectedTCP(t, false, segments)
++		if err := w.InjectOutboundPacketBuffer(pkt); err != nil {
++			t.Fatal(err)
++		}
++	}
++	bufs := make([][]byte, 3)
++	sizes := make([]int, len(bufs))
++	for i := range bufs {
++		bufs[i] = make([]byte, 4096)
++	}
++	for _, want := range []int{2, 3} {
++		if n, err := w.Read(bufs, sizes, 0); err != nil || n != want {
++			t.Fatalf("got %d packets, %v; want %d", n, err, want)
++		}
++	}
++}
++
++func TestNextReadPreservesDeviceRead(t *testing.T) {
++	w := &Wrapper{vectorOutbound: make(chan tunVectorReadResult, 2)}
++	devicePacket := []byte("device")
++	w.vectorOutbound <- tunVectorReadResult{data: [][]byte{devicePacket}}
++	w.vectorOutbound <- tunVectorReadResult{injected: tunInjectedRead{data: []byte("injected")}}
++	close(w.vectorOutbound)
++	if _, ok := w.nextRead(3); ok {
++		t.Fatal("consumed device data in an injected batch")
++	}
++	if r, ok := w.nextRead(0); !ok || len(r.data) != 1 || !bytes.Equal(r.data[0], devicePacket) {
++		t.Fatal("lost deferred device read")
++	}
++	if r, ok := w.nextRead(0); !ok || string(r.injected.data) != "injected" {
++		t.Fatal("lost following packet")
++	}
++	if _, ok := w.nextRead(0); ok {
++		t.Fatal("expected EOF")
++	}
++}
++
++func TestCloseReleasesDeferredRead(t *testing.T) {
++	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
++	released := 0
++	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
++		Payload:   buffer.MakeWithData(make([]byte, 2400)),
++		OnRelease: func() { released++ },
++	})
++	pkt.GSOOptions = stack.GSO{Type: stack.GSOTCPv4, MSS: 1200}
++	if err := w.InjectOutboundPacketBuffer(pkt); err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := w.nextRead(1); ok {
++		t.Fatal("GSO packet consumed too early")
++	}
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if released != 1 {
++		t.Fatalf("released %d packets, want 1", released)
++	}
++}
++
++func BenchmarkExitInjectedPacket(b *testing.B) {
++	for _, segments := range []int{1, 8} {
++		b.Run(fmt.Sprintf("segments%d", segments), func(b *testing.B) {
++			pkt, raw, _ := injectedTCP(b, false, segments)
++			defer pkt.DecRef()
++			var w Wrapper
++			const offset = 16
++			out := make([][]byte, segments)
++			for i := range out {
++				out[i] = make([]byte, offset+len(raw))
++			}
++			sizes := make([]int, len(out))
++			b.SetBytes(int64(segments * 1200))
++			b.ReportAllocs()
++			for b.Loop() {
++				pkt.IncRef()
++				n, err := w.injectedRead(tunInjectedRead{packet: pkt}, out, sizes, offset)
++				if err != nil || n != segments {
++					b.Fatalf("injectedRead: %d segments, %v", n, err)
++				}
++			}
++		})
++	}
++}
+diff --git a/net/tstun/netstack_disabled.go b/net/tstun/netstack_disabled.go
+index 6425668a36c873c4456051d15f819f34349a5ba3..3e6f2cad05b4ec702e54c282aaa249c583280745 100644
+--- a/net/tstun/netstack_disabled.go
++++ b/net/tstun/netstack_disabled.go
+@@ -9,8 +9,9 @@ type netstack_PacketBuffer struct {
+ 	GSOOptions netstack_GSO
+ }
+ 
+-func (*netstack_PacketBuffer) DecRef()   { panic("unreachable") }
+-func (*netstack_PacketBuffer) Size() int { panic("unreachable") }
++func (*netstack_PacketBuffer) DecRef()                      { panic("unreachable") }
++func (*netstack_PacketBuffer) Size() int                    { panic("unreachable") }
++func (*netstack_PacketBuffer) CopyNetworkPacket([]byte) int { panic("unreachable") }
+ 
+ type netstack_GSOType int
+ 
+@@ -67,3 +68,4 @@ func (s slicer) Slice() []byte { panic("unreachable") }
+ type netstack_Buffer struct{}
+ 
+ func (netstack_Buffer) Flatten() []byte { panic("unreachable") }
++func (netstack_Buffer) Release()        { panic("unreachable") }
+diff --git a/net/tstun/wrap.go b/net/tstun/wrap.go
+index ef4c98fd2c75ef9d9d02a4fcfe1924db1c8c377b..f2e166c0f2b81a1753d95fdf7e32f68a8ac35f9c 100644
+--- a/net/tstun/wrap.go
++++ b/net/tstun/wrap.go
+@@ -157,6 +157,12 @@ type Wrapper struct {
+ 	// Close closes vectorOutbound and sets outboundClosed to true.
+ 	vectorOutbound chan tunVectorReadResult
+ 
++	// readMu protects lookahead when an injected batch ends before the next
++	// queued item (a device read, or a GSO packet needing more slots).
++	readMu         sync.Mutex
++	pendingRead    tunVectorReadResult
++	hasPendingRead bool
++
+ 	// eventsUpDown yields up and down tun.Events that arrive on a Wrapper's events channel.
+ 	eventsUpDown chan tun.Event
+ 	// eventsOther yields non-up-and-down tun.Events that arrive on a Wrapper's events channel.
+@@ -173,6 +179,8 @@ type Wrapper struct {
+ 	// PreFilterPacketInboundFromWireGuard is the inbound filter function that runs before the main filter
+ 	// and therefore sees the packets that may be later dropped by it.
+ 	PreFilterPacketInboundFromWireGuard FilterFunc
++	// NormalizeExitPacket reassembles selected exit traffic before applying peer ACLs.
++	NormalizeExitPacket func(*packet.Parsed) bool
+ 	// PostFilterPacketInboundFromWireGuardAppConnector runs after the filter, but before PostFilterPacketInboundFromWireGuard.
+ 	// Non-app connector traffic is passed along. Invalid app connector traffic is dropped.
+ 	PostFilterPacketInboundFromWireGuardAppConnector FilterFunc
+@@ -291,7 +299,7 @@ func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry,
+ 		bufferConsumed: make(chan struct{}, 1),
+ 		closed:         make(chan struct{}),
+ 		// vectorOutbound can be unbuffered; the buffer is an optimization.
+-		vectorOutbound: make(chan tunVectorReadResult, 1),
++		vectorOutbound: make(chan tunVectorReadResult, 32),
+ 		eventsUpDown:   make(chan tun.Event),
+ 		eventsOther:    make(chan tun.Event),
+ 		// TODO(dmytro): (highly rate-limited) hexdumps should happen on unknown packets.
+@@ -379,6 +387,20 @@ func (t *Wrapper) Close() error {
+ 		t.outboundClosed = true
+ 		close(t.vectorOutbound)
+ 		t.outboundMu.Unlock()
++		// The WireGuard reader may already have stopped. Release any queued
++		// packet that it did not take from us.
++		for r := range t.vectorOutbound {
++			if r.injected.packet != nil {
++				r.injected.packet.DecRef()
++			}
++		}
++		t.readMu.Lock()
++		if pkt := t.pendingRead.injected.packet; pkt != nil {
++			pkt.DecRef()
++		}
++		t.pendingRead = tunVectorReadResult{}
++		t.hasPendingRead = false
++		t.readMu.Unlock()
+ 		err = t.tdev.Close()
+ 		t.eventClient.Close()
+ 		if t.tunDevStatsCloser != nil {
+@@ -518,14 +540,18 @@ func (t *Wrapper) sendBufferConsumed() {
+ 
+ // injectOutbound does t.vectorOutbound <- r
+ func (t *Wrapper) injectOutbound(r tunInjectedRead) {
++	queued := false
+ 	t.outboundMu.Lock()
+-	defer t.outboundMu.Unlock()
+-	if t.outboundClosed {
+-		return
++	if !t.outboundClosed {
++		select {
++		case t.vectorOutbound <- tunVectorReadResult{injected: r}:
++			queued = true
++		case <-t.closed:
++		}
+ 	}
+-	select {
+-	case t.vectorOutbound <- tunVectorReadResult{injected: r}:
+-	case <-t.closed:
++	t.outboundMu.Unlock()
++	if !queued && r.packet != nil {
++		r.packet.DecRef()
+ 	}
+ }
+ 
+@@ -968,12 +994,49 @@ func (t *Wrapper) awaitStart() {
+ 	}
+ }
+ 
++// nextRead takes the first item in blocking mode (slots == 0). While
++// appending to a batch it only takes immediately available injected packets
++// that fit. Keep the next item in order for a fresh read otherwise.
++func (t *Wrapper) nextRead(slots int) (r tunVectorReadResult, ok bool) {
++	t.readMu.Lock()
++	defer t.readMu.Unlock()
++	switch {
++	case t.hasPendingRead:
++		r, ok = t.pendingRead, true
++	case slots == 0:
++		r, ok = <-t.vectorOutbound
++	default:
++		select {
++		case r, ok = <-t.vectorOutbound:
++		default:
++			return r, false
++		}
++	}
++	if slots > 0 && ok {
++		fits := r.err == nil && r.data == nil
++		if pkt := r.injected.packet; fits && pkt != nil && pkt.GSOOptions.Type != netstack_GSONone {
++			// Packet size includes headers, so this upper bound may defer
++			// a packet but cannot truncate its final segment.
++			mss := int(pkt.GSOOptions.MSS)
++			fits = mss > 0 && (pkt.Size()+mss-1)/mss <= slots
++		}
++		if !fits {
++			t.pendingRead, t.hasPendingRead = r, true
++			return tunVectorReadResult{}, false
++		}
++	}
++	if t.hasPendingRead {
++		t.pendingRead, t.hasPendingRead = tunVectorReadResult{}, false
++	}
++	return r, ok
++}
++
+ func (t *Wrapper) Read(buffs [][]byte, sizes []int, offset int) (int, error) {
+ 	if !t.started.Load() {
+ 		t.awaitStart()
+ 	}
+ 	// packet from OS read and sent to WG
+-	res, ok := <-t.vectorOutbound
++	res, ok := t.nextRead(0)
+ 	if !ok {
+ 		return 0, io.EOF
+ 	}
+@@ -981,7 +1044,17 @@ func (t *Wrapper) Read(buffs [][]byte, sizes []int, offset int) (int, error) {
+ 		return 0, res.err
+ 	}
+ 	if res.data == nil {
+-		return t.injectedRead(res.injected, buffs, sizes, offset)
++		n, err := t.injectedRead(res.injected, buffs, sizes, offset)
++		for err == nil && n < len(buffs) {
++			next, ok := t.nextRead(len(buffs) - n)
++			if !ok {
++				break
++			}
++			var added int
++			added, err = t.injectedRead(next.injected, buffs[n:], sizes[n:], offset)
++			n += added
++		}
++		return n, err
+ 	}
+ 
+ 	metricPacketOut.Add(int64(len(res.data)))
+@@ -1105,9 +1178,7 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, outBuffs [][]byte, sizes []i
+ 		if !buildfeatures.HasNetstack {
+ 			panic("unreachable")
+ 		}
+-		bufN := copy(pkt, res.packet.NetworkHeader().Slice())
+-		bufN += copy(pkt[bufN:], res.packet.TransportHeader().Slice())
+-		bufN += copy(pkt[bufN:], res.packet.Data().AsRange().ToSlice())
++		bufN := res.packet.CopyNetworkPacket(pkt)
+ 		gso = res.packet.GSOOptions
+ 		pkt = pkt[:bufN]
+ 		defer res.packet.DecRef() // defer DecRef so we may continue to reference it
+@@ -1193,6 +1264,9 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
+ 		return filter.DropSilently, gro
+ 	}
+ 
++	if t.NormalizeExitPacket != nil && !t.NormalizeExitPacket(p) {
++		return filter.DropSilently, gro
++	}
+ 	if t.PreFilterPacketInboundFromWireGuard != nil {
+ 		if res := t.PreFilterPacketInboundFromWireGuard(p, t); res.IsDrop() {
+ 			return res, gro
+@@ -1521,6 +1595,7 @@ func (t *Wrapper) InjectOutboundPacketBuffer(pkt *netstack_PacketBuffer) error {
+ 	if capt := t.captureHook.Load(); capt != nil {
+ 		b := pkt.ToBuffer()
+ 		capt(packet.SynthesizedToPeer, t.now(), b.Flatten(), packet.CaptureMeta{})
++		b.Release()
+ 	}
+ 
+ 	t.injectOutbound(tunInjectedRead{packet: pkt})

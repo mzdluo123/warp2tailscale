@@ -1,0 +1,271 @@
+diff --git a/tun/netstack/forward.go b/tun/netstack/forward.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7a0db4f8083c923bf33702a03becdd4ddc64268
+--- /dev/null
++++ b/tun/netstack/forward.go
+@@ -0,0 +1,104 @@
++package netstack
++
++import (
++	"context"
++	"fmt"
++	"net/netip"
++
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++// Forwarder provides the client-facing interface of an in-memory IP router.
++// The existing TUN remains the WAN, and owns the WARP-assigned addresses.
++type Forwarder struct{ client *channel.Endpoint }
++
++// EnableForwarding delivers routed replies by transferring one packet reference
++// to deliver, which must release it even if delivery fails.
++func (n *Net) EnableForwarding(ctx context.Context, prefixes []netip.Prefix, deliver func(*stack.PacketBuffer) error) (*Forwarder, error) {
++	const clientNIC = 2
++	client := channel.New(128, uint32(n.mtu), "")
++	if err := n.stack.CreateNIC(clientNIC, client); err != nil {
++		return nil, fmt.Errorf("create client NIC: %v", err)
++	}
++	for _, prefix := range prefixes {
++		addr := tcpip.AddrFromSlice(prefix.Masked().Addr().AsSlice())
++		subnet := tcpip.AddressWithPrefix{Address: addr, PrefixLen: prefix.Bits()}.Subnet()
++		ipv6 := prefix.Addr().Is6()
++		proto := header.IPv4ProtocolNumber
++		router := prefix.Addr()
++		filter := stack.EmptyFilter4()
++		if ipv6 {
++			proto = header.IPv6ProtocolNumber
++			filter = stack.EmptyFilter6()
++		}
++		// A local source on the client interface is needed for TTL/MTU errors.
++		if err := n.stack.AddProtocolAddress(clientNIC, tcpip.ProtocolAddress{Protocol: proto, AddressWithPrefix: tcpip.AddrFromSlice(router.AsSlice()).WithPrefix()}, stack.AddressProperties{}); err != nil {
++			return nil, fmt.Errorf("router address: %v", err)
++		}
++		n.stack.AddRoute(tcpip.Route{Destination: subnet, NIC: clientNIC})
++		table := n.stack.IPTables().GetTable(stack.NATID, ipv6)
++		filter.Src = addr
++		mask := subnet.Mask()
++		filter.SrcMask = tcpip.AddrFromSlice(mask.AsSlice())
++		filter.Dst, filter.DstMask, filter.DstInvert = filter.Src, filter.SrcMask, true
++		table.BuiltinChains[stack.Postrouting] = len(table.Rules)
++		table.Rules = append(table.Rules, stack.Rule{Filter: filter, Target: &stack.MasqueradeTarget{NetworkProtocol: proto}}, table.Rules[table.Underflows[stack.Postrouting]])
++		table.Underflows[stack.Postrouting] = len(table.Rules) - 1
++		n.stack.IPTables().ReplaceTable(stack.NATID, table, ipv6)
++		if err := n.stack.SetForwardingDefaultAndAllNICs(proto, true); err != nil {
++			return nil, fmt.Errorf("enable forwarding: %v", err)
++		}
++	}
++	go func() {
++		defer client.Close()
++		for {
++			pkt := client.ReadContext(ctx)
++			if pkt == nil {
++				return
++			}
++			if ctx.Err() != nil {
++				pkt.DecRef()
++				return
++			}
++			_ = deliver(pkt)
++		}
++	}()
++	return &Forwarder{client}, nil
++}
++
++func (f *Forwarder) Inject(ipv6 bool, data []byte, sourceFragmented bool) {
++	injectIP(f.client, ipv6, data, sourceFragmented)
++}
++func (n *Net) InjectReassembledWAN(data []byte) {
++	injectIP(n.ep, data[0]>>4 == 6, data, true)
++}
++func injectIP(ep *channel.Endpoint, ipv6 bool, data []byte, sourceFragmented bool) {
++	proto := header.IPv4ProtocolNumber
++	if ipv6 {
++		proto = header.IPv6ProtocolNumber
++	}
++	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(data)})
++	pkt.NetworkPacketInfo.SourceFragmented = sourceFragmented
++	ep.InjectInbound(proto, pkt)
++	pkt.DecRef()
++}
++
++// copyPacket copies from the first network header, skipping reserved headroom.
++func copyPacket(dst []byte, pkt *stack.PacketBuffer) int {
++	views, skip := pkt.AsViewList()
++	n := 0
++	for v := views.Front(); v != nil && n < len(dst); v = v.Next() {
++		data := v.AsSlice()
++		if skip >= len(data) {
++			skip -= len(data)
++			continue
++		}
++		n += copy(dst[n:], data[skip:])
++		skip = 0
++	}
++	return n
++}
+diff --git a/tun/netstack/tun.go b/tun/netstack/tun.go
+index a7aec9e82b36cbe28805e593a203abea84ce27e7..ca13f3f2fbf5ac1eebdf7b508ebfb2d167e9516e 100644
+--- a/tun/netstack/tun.go
++++ b/tun/netstack/tun.go
+@@ -40,38 +40,49 @@ import (
+ )
+ 
+ type netTun struct {
+-	ep             *channel.Endpoint
+-	stack          *stack.Stack
+-	events         chan tun.Event
+-	notifyHandle   *channel.NotificationHandle
+-	incomingPacket chan *buffer.View
+-	mtu            int
+-	dnsServers     []netip.Addr
+-	hasV4, hasV6   bool
++	ep           *channel.Endpoint
++	stack        *stack.Stack
++	events       chan tun.Event
++	readContext  context.Context
++	stopRead     context.CancelFunc
++	mtu          int
++	dnsServers   []netip.Addr
++	hasV4, hasV6 bool
+ }
+ 
+ type Net netTun
+ 
++func (n *Net) SetTCPBufferSizes(send, receive int) error {
++	return tcp.SetBufferSizes(n.stack, send, receive)
++}
++
+ func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device, *Net, error) {
++	return CreateNetTUNWithQueue(localAddresses, dnsServers, mtu, 32)
++}
++
++func CreateNetTUNWithQueue(localAddresses, dnsServers []netip.Addr, mtu, queue int) (tun.Device, *Net, error) {
++	if queue < 1 || queue > 256 {
++		return nil, nil, fmt.Errorf("packet queue must be 1..256")
++	}
+ 	opts := stack.Options{
+ 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+ 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4},
+ 		HandleLocal:        true,
+ 	}
++	readContext, stopRead := context.WithCancel(context.Background())
+ 	dev := &netTun{
+-		ep:             channel.New(1024, uint32(mtu), ""),
+-		stack:          stack.New(opts),
+-		events:         make(chan tun.Event, 10),
+-		incomingPacket: make(chan *buffer.View),
+-		dnsServers:     dnsServers,
+-		mtu:            mtu,
++		ep:          channel.New(queue, uint32(mtu), ""),
++		stack:       stack.New(opts),
++		events:      make(chan tun.Event, 10),
++		readContext: readContext, stopRead: stopRead,
++		dnsServers: dnsServers,
++		mtu:        mtu,
+ 	}
+ 	sackEnabledOpt := tcpip.TCPSACKEnabled(true) // TCP SACK is disabled by default
+ 	tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
+ 	if tcpipErr != nil {
+ 		return nil, nil, fmt.Errorf("could not enable TCP SACK: %v", tcpipErr)
+ 	}
+-	dev.notifyHandle = dev.ep.AddNotify(dev)
+ 	tcpipErr = dev.stack.CreateNIC(1, dev.ep)
+ 	if tcpipErr != nil {
+ 		return nil, nil, fmt.Errorf("CreateNIC: %v", tcpipErr)
+@@ -121,12 +132,7 @@ func (tun *netTun) Events() <-chan tun.Event {
+ }
+ 
+ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
+-	view, ok := <-tun.incomingPacket
+-	if !ok {
+-		return 0, os.ErrClosed
+-	}
+-
+-	n, err := view.Read(buf[0][offset:])
++	n, err := tun.readPacket(buf[0][offset:], false)
+ 	if err != nil {
+ 		return 0, err
+ 	}
+@@ -134,6 +140,34 @@ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
+ 	return 1, nil
+ }
+ 
++// ReadConnectIP returns an inner packet for a CONNECT-IP writer, which accounts
++// for the router hop itself. Locally originated packets keep their initial TTL.
++func (tun *netTun) ReadConnectIP(dst []byte) (int, error) { return tun.readPacket(dst, true) }
++
++func (tun *netTun) readPacket(dst []byte, connectIP bool) (int, error) {
++	pkt := tun.ep.ReadContext(tun.readContext)
++	if pkt == nil {
++		return 0, os.ErrClosed
++	}
++	defer pkt.DecRef()
++	if connectIP && len(dst) < pkt.Size() {
++		return 0, io.ErrShortBuffer
++	}
++	n := copyPacket(dst, pkt)
++	if connectIP && pkt.NetworkPacketInfo.IsForwardedPacket {
++		if pkt.NetworkProtocolNumber == header.IPv4ProtocolNumber && n >= header.IPv4MinimumSize {
++			h := header.IPv4(dst[:n])
++			h.SetTTL(h.TTL() + 1)
++			h.SetChecksum(0)
++			h.SetChecksum(^h.CalculateChecksum())
++		} else if pkt.NetworkProtocolNumber == header.IPv6ProtocolNumber && n >= header.IPv6MinimumSize {
++			h := header.IPv6(dst[:n])
++			h.SetHopLimit(h.HopLimit() + 1)
++		}
++	}
++	return n, nil
++}
++
+ func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
+ 	for _, buf := range buf {
+ 		packet := buf[offset:]
+@@ -148,38 +182,25 @@ func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
+ 		case 6:
+ 			tun.ep.InjectInbound(header.IPv6ProtocolNumber, pkb)
+ 		default:
++			pkb.DecRef()
+ 			return 0, syscall.EAFNOSUPPORT
+ 		}
++		pkb.DecRef()
+ 	}
+ 	return len(buf), nil
+ }
+ 
+-func (tun *netTun) WriteNotify() {
+-	pkt := tun.ep.Read()
+-	if pkt == nil {
+-		return
+-	}
+-
+-	view := pkt.ToView()
+-	pkt.DecRef()
+-
+-	tun.incomingPacket <- view
+-}
+-
++func (tun *netTun) InterruptPackets() { tun.stopRead() }
+ func (tun *netTun) Close() error {
++	tun.InterruptPackets()
+ 	tun.stack.RemoveNIC(1)
+ 	tun.stack.Close()
+-	tun.ep.RemoveNotify(tun.notifyHandle)
+ 	tun.ep.Close()
+ 
+ 	if tun.events != nil {
+ 		close(tun.events)
+ 	}
+ 
+-	if tun.incomingPacket != nil {
+-		close(tun.incomingPacket)
+-	}
+-
+ 	return nil
+ }
+ 

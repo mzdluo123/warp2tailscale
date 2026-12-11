@@ -60,6 +60,8 @@ jobs:
         env:
           CGO_ENABLED: "1"
         run: go test -race -count=1 gvisor.dev/gvisor/pkg/tcpip/transport/tcp gvisor.dev/gvisor/pkg/tcpip/network/ipfragment
+      - name: BBR path simulation still compiles
+        run: go vet -tags bbrsim gvisor.dev/gvisor/pkg/tcpip/transport/tcp
       - name: gVisor, Tailscale and WARP data paths
         run: |
           go test -run '^Test(InjectedScatterPacket|CloseReleasesInjectedPacket|UDPReceiveIPv6Ownership)$' tailscale.com/net/tstun gvisor.dev/gvisor/pkg/tcpip/network/ipv6

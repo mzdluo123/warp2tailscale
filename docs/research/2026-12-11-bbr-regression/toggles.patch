@@ -1,0 +1,90 @@
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/bbr.go b/third_party/gvisor/pkg/tcpip/transport/tcp/bbr.go
+index e2e1b17..d7d86c4 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/bbr.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/bbr.go
+@@ -184,7 +184,33 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
+ 			b.feedback.heights[b.round%len(b.feedback.heights)] = bbrAckHeight{}
+ 		}
+ 	}
+-	measuredRound := b.updateBandwidth(now, snap)
++	var measuredRound bool
++	if bbrxOldAging {
++		if newRound {
++			slot := b.round % len(b.peak)
++			expiredPeak := b.peak[slot]
++			b.peak[slot] = 0
++			if expiredPeak == b.bw {
++				b.bw = slices.Max(b.peak[:])
++			}
++		}
++		if snap != nil {
++			b.firstSent = snap.sent
++			interval := max(now.Sub(snap.lastACK), snap.sendElapsed)
++			if interval > 0 {
++				sample := float64(b.delivered-snap.bytes) / interval.Seconds()
++				if b.tuning.conservative {
++					sample = b.feedback.limitAckSample(sample, now, b.delivered, snap)
++				}
++				slot := b.round % len(b.peak)
++				b.peak[slot] = max(b.peak[slot], sample)
++				b.bw = max(b.bw, sample)
++			}
++		}
++		measuredRound = newRound
++	} else {
++		measuredRound = b.updateBandwidth(now, snap)
++	}
+ 	b.lastACK = now
+ 	expired := now.Sub(b.minStamp) >= 10*time.Second
+ 	if rtt > 0 && (b.minRTT == 0 || rtt <= b.minRTT || expired) {
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/bbr_pacer.go b/third_party/gvisor/pkg/tcpip/transport/tcp/bbr_pacer.go
+index 38d02de..11c8394 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/bbr_pacer.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/bbr_pacer.go
+@@ -67,7 +67,7 @@ func (b *bbrController) onSend(seg *segment) {
+ 		if (next == nil || next.payloadSize() == 0) && seg.payloadSize() > 0 && !s.inRecovery() &&
+ 			s.Outstanding+s.pCount(seg, s.MaxPayloadSize) < s.SndCwnd &&
+ 			end.Add(seqnum.Size(s.MaxPayloadSize)).LessThanEq(s.SndUna.Add(s.SndWnd)) {
+-			b.appLimited, b.appLimitedEnd = true, end
++			b.appLimited, b.appLimitedEnd = !bbrxNoAppLimited, end
+ 			// Earlier segments of this write can be ACKed separately. Mark the
+ 			// unsampled burst back to the most recent delivery or existing mark.
+ 			for prev := seg.Prev(); prev != nil && prev.xmitCount == 1 && prev.delivery.valid &&
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/bbrx_toggles.go b/third_party/gvisor/pkg/tcpip/transport/tcp/bbrx_toggles.go
+new file mode 100644
+index 0000000..ffc23ea
+--- /dev/null
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/bbrx_toggles.go
+@@ -0,0 +1,10 @@
++package tcp
++
++import "os"
++
++var (
++	bbrxNoAppLimited  = os.Getenv("BBRX_NO_APPLIMITED") != ""
++	bbrxNoSACKSample  = os.Getenv("BBRX_NO_SACK_SAMPLE") != ""
++	bbrxOldAging      = os.Getenv("BBRX_OLD_AGING") != ""
++	bbrxOldRTOReset   = os.Getenv("BBRX_OLD_RTO_RESET") != ""
++)
+diff --git a/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go b/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
+index 7a77aea..f90cfa3 100644
+--- a/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
++++ b/third_party/gvisor/pkg/tcpip/transport/tcp/snd.go
+@@ -1430,7 +1430,7 @@ func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot) bool {
+ // keeps the old ranges solely to recognize bytes it has already credited.
+ func (s *sender) resetSACKAfterRTO() {
+ 	board := s.ep.scoreboard
+-	if b, ok := s.cc.(*bbrController); ok && s.ep.SACKPermitted && b.deliverySACK == nil && !board.Empty() {
++	if b, ok := s.cc.(*bbrController); ok && s.ep.SACKPermitted && (!bbrxOldRTOReset || s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0) && b.deliverySACK == nil && !board.Empty() {
+ 		b.deliverySACK = board
+ 		s.ep.scoreboard = NewSACKScoreboard(board.SMSS(), board.MaxSACKED())
+ 		return
+@@ -1612,7 +1612,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 	rackEnabled := s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0
+ 	var selectiveSample *deliverySnapshot
+ 	var deliveredBefore seqnum.Value
+-	if bbr != nil && s.ep.SACKPermitted {
++	if bbr != nil && s.ep.SACKPermitted && (!bbrxNoSACKSample || rackEnabled) {
+ 		selectiveSample = &snapshot
+ 		deliveredBefore = bbr.deliverySequence()
+ 	}

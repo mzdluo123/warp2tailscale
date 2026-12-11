@@ -174,7 +174,7 @@ func registerEgressHandlers(ctx context.Context, cfg config, s *tsnet.Server, ba
 				log.Printf("egress=%s TCP %s -> %s family=%s ready=%t", mode, src, dst, family(dst), backend.ready())
 				metrics.Buffers(c, u, src, dst)
 			}
-			up, down := exit.Relay(ctx, c, u)
+			up, down := exit.Relay(ctx, c, u, cfg.TCP.IdleTimeout)
 			if traceFlows {
 				metrics.TCP(c, src, dst, up, down)
 			}

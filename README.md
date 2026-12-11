@@ -73,6 +73,8 @@ dig @100.100.100.100 example.com AAAA
 
 计划重启时，出口先拒绝新的 TCP 连接，再通过仍在线的 Tailscale 隧道向存续连接发送 RST。`tcp.shutdown_grace_period` 为报文送出和处理客户端响应预留时间，默认 2 秒。正常完成的 TCP 传输继续使用 FIN。断电、强制终止或链路丢包时，客户端仍可能超时。
 
+出口节点和 Tailnet 代理中继的 TCP 连接只要任一方向仍有数据流动就保持打开。双向无数据达到 `tcp.idle_timeout`（默认 1 小时）时，节点关闭两端；对端停止读取、发送缓冲一直写不进去也算无进展。SSH、WebSocket 等长连接如果可能静默超过 1 小时，应开启应用层 keepalive 或调大该值。
+
 ## Tailnet 单端口 HTTP / SOCKS5 代理
 
 在同一出口节点上设置以下配置并重启。代理默认关闭。启用后，Tailnet 客户端可以在应用中指定节点的 Tailscale IP 或 MagicDNS 名称，无需先将它选作系统出口。

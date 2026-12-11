@@ -37,6 +37,7 @@ congestion:
 tcp:
   # rack_loss_detection: true  # client-facing TCP; single-stream direct profile in docs/single-core.md
   shutdown_grace_period: 2s
+  idle_timeout: 1h  # close a relayed TCP flow after no bytes in either direction; 0 uses 1h
   # Per TCP endpoint, in bytes, on the Tailscale stack and on the WARP stack when selected.
   # 0 keeps native defaults; explicit sizes range from 4096 to 67108864.
   send_buffer_bytes: 8388608

@@ -54,6 +54,7 @@ type config struct {
 		Send              int           `yaml:"send_buffer_bytes"`
 		Receive           int           `yaml:"receive_buffer_bytes"`
 		ShutdownGrace     time.Duration `yaml:"shutdown_grace_period"`
+		IdleTimeout       time.Duration `yaml:"idle_timeout"`
 	}
 	Tailscale struct {
 		Hostname      string
@@ -148,6 +149,9 @@ func (cfg config) validate() error {
 	}
 	if cfg.Proxy.IdleTimeout < 0 {
 		return errors.New("proxy.idle_timeout must be nonnegative")
+	}
+	if cfg.TCP.IdleTimeout < 0 {
+		return errors.New("tcp.idle_timeout must be nonnegative")
 	}
 	if cfg.TCP.ShutdownGrace < 0 {
 		return errors.New("tcp.shutdown_grace_period must be nonnegative")
@@ -295,12 +299,13 @@ func run(ctx context.Context, cfg config) error {
 				}
 				return ""
 			},
-			MaxMbps:     cfg.Proxy.MaxMbps,
-			Gain:        gain,
-			IdleTimeout: cfg.Proxy.IdleTimeout,
-			DNSOnly:     cfg.Policy.UDP == "dns-only",
-			BlockQUIC:   cfg.Policy.BlockQUIC443,
-			Quiet:       cfg.Logging.QuietFlows,
+			MaxMbps:        cfg.Proxy.MaxMbps,
+			Gain:           gain,
+			IdleTimeout:    cfg.Proxy.IdleTimeout,
+			TCPIdleTimeout: cfg.TCP.IdleTimeout,
+			DNSOnly:        cfg.Policy.UDP == "dns-only",
+			BlockQUIC:      cfg.Policy.BlockQUIC443,
+			Quiet:          cfg.Logging.QuietFlows,
 		}
 		proxyDone = make(chan error, 1)
 		go func() { defer close(proxyDone); proxyDone <- server.Serve(flowCtx, ln) }()

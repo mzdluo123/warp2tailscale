@@ -31,7 +31,8 @@ type Server struct {
 	PeerID                    func(context.Context, netip.AddrPort) string
 	MaxMbps                   float64
 	Gain                      int
-	IdleTimeout               time.Duration
+	IdleTimeout               time.Duration // SOCKS5 UDP association
+	TCPIdleTimeout            time.Duration // relayed TCP; 0 uses exit.DefaultTCPIdleTimeout
 	DNSOnly, BlockQUIC, Quiet bool
 }
 
@@ -203,7 +204,7 @@ func (f *session) logOpen(c net.Conn, dst netip.AddrPort) {
 }
 func (f *session) tunnel(ctx context.Context, client, c net.Conn, dst netip.AddrPort) {
 	f.logOpen(c, dst)
-	up, down := exit.Relay(ctx, client, c)
+	up, down := exit.Relay(ctx, client, c, f.TCPIdleTimeout)
 	if !f.Quiet {
 		metrics.TCP(f.Conn, f.src, dst, up, down)
 	}

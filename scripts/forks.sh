@@ -27,9 +27,14 @@ field() { awk -v d="$1" -v n="$2" '$1 == d {print $n}' "$manifest"; }
 # upstream <module> <version> <dest>: a git repository holding the pristine module.
 upstream() {
   local dir
-  dir=$(cd "$work" && GOFLAGS=-mod=mod go mod download -json "$1@$2" |
-    sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p')
-  [[ -n $dir ]] || { echo "cannot download $1@$2" >&2; return 1; }
+  local info
+  info=$(cd "$work" && GOFLAGS=-mod=mod go mod download -json "$1@$2" || true)
+  dir=$(sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p' <<<"$info")
+  [[ -n $dir ]] || {
+    echo "cannot download $1@$2" >&2
+    sed -n 's/^[[:space:]]*"Error": //p' <<<"$info" >&2
+    return 1
+  }
   mkdir -p "$3"
   cp -R "$dir/." "$3/"
   chmod -R u+w "$3"
@@ -44,7 +49,7 @@ regen() {
   local name=$1 module version up out
   module=$(field "$name" 2) version=$(field "$name" 3)
   up=$work/$name out=$root/patches/$name
-  upstream "$module" "$version" "$up"
+  upstream "$module" "$version" "$up" || exit 1
   (cd "$up" && git ls-files | sort) >"$work/$name.upstream"
   tracked "$name" >"$work/$name.fork"
   rm -rf "$out"
@@ -76,9 +81,9 @@ regen() {
 # git apply --3way can merge each patch onto the newer upstream.
 build() {
   local name=$1 dest=$2 next=${3:-} p
-  upstream "$(field "$name" 2)" "$(field "$name" 3)" "$dest"
+  upstream "$(field "$name" 2)" "$(field "$name" 3)" "$dest" || exit 1
   if [[ -n $next ]]; then
-    upstream "$(field "$name" 2)" "$next" "$work/next"
+    upstream "$(field "$name" 2)" "$next" "$work/next" || exit 1
     git -C "$dest" rm -rqf .
     rm -rf "$work/next/.git"
     cp -R "$work/next/." "$dest/"

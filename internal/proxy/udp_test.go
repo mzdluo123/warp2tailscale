@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,30 +65,137 @@ func dnsDial(t *testing.T) Dial {
 
 func TestDestination(t *testing.T) {
 	s := Server{DialTCP: dnsDial(t), Ready: func() bool { return true }}
+	var mu sync.Mutex
 	var attempts []netip.Addr
 	dial := func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+		mu.Lock()
 		attempts = append(attempts, dst.Addr())
-		if dst.Addr().Is4() {
-			return nil, errors.New("no v4 route")
+		mu.Unlock()
+		if dst.Addr().Is6() {
+			return nil, errors.New("no v6 route")
 		}
 		return echoDial(ctx, dst)
 	}
+	// IPv6 is tried first; its failure starts IPv4 at once.
 	c, ap, err := s.dial(t.Context(), target{"public.test", 443}, dial)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.Close()
-	if ap.String() != "[2606:4700::1111]:443" || len(attempts) != 2 || attempts[0].String() != "8.8.8.8" {
+	if ap.String() != "8.8.8.8:443" || len(attempts) != 2 || attempts[0].String() != "2606:4700::1111" {
 		t.Fatal(ap, attempts)
 	}
+	// Datagram destinations keep IPv4 first.
+	c, ap, err = s.dialDatagram(t.Context(), target{"public.test", 53}, dial)
+	if err != nil || ap.String() != "8.8.8.8:53" {
+		t.Fatal(ap, err)
+	}
+	c.Close()
+	attempts = nil
 	for _, host := range []string{"private.test", "::1", "100.64.0.1", "127.0.0.1", "::ffff:8.8.8.8", "bad host", "a..test"} {
 		if _, _, err = s.dial(t.Context(), target{host, 443}, dial); err == nil {
 			t.Error("allowed", host)
 		}
 	}
-	if len(attempts) != 2 {
+	if len(attempts) != 0 {
 		t.Fatal("dialed denied address", attempts)
 	}
+}
+
+// staticDNS answers A and AAAA after the given delays.
+func staticDNS(v4, v6 []string, delay4, delay6 time.Duration) func(context.Context, []byte) ([]byte, error) {
+	return func(ctx context.Context, wire []byte) ([]byte, error) {
+		var m dnsmessage.Message
+		if err := m.Unpack(wire); err != nil {
+			return nil, err
+		}
+		q := m.Questions[0]
+		m.Response = true
+		ips, delay := v4, delay4
+		if q.Type == dnsmessage.TypeAAAA {
+			ips, delay = v6, delay6
+		}
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		for _, ip := range ips {
+			a := netip.MustParseAddr(ip)
+			hdr := dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: dnsmessage.ClassINET}
+			if a.Is4() {
+				m.Answers = append(m.Answers, dnsmessage.Resource{Header: hdr, Body: &dnsmessage.AResource{A: a.As4()}})
+			} else {
+				m.Answers = append(m.Answers, dnsmessage.Resource{Header: hdr, Body: &dnsmessage.AAAAResource{AAAA: a.As16()}})
+			}
+		}
+		return m.Pack()
+	}
+}
+
+func TestHappyEyeballs(t *testing.T) {
+	type attempt struct {
+		ip string
+		at time.Duration
+	}
+	run := func(t *testing.T, dns func(context.Context, []byte) ([]byte, error), works func(netip.Addr) bool) (netip.AddrPort, []attempt, error) {
+		t.Helper()
+		s := &Server{DNS: dns, Ready: func() bool { return true }}
+		var mu sync.Mutex
+		var log []attempt
+		start := time.Now()
+		c, dst, err := s.dial(t.Context(), target{"public.test", 443}, func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+			mu.Lock()
+			log = append(log, attempt{dst.Addr().String(), time.Since(start)})
+			mu.Unlock()
+			if works(dst.Addr()) {
+				return echoDial(ctx, dst)
+			}
+			<-ctx.Done() // blackholed: only the race or the attempt timeout ends it
+			return nil, ctx.Err()
+		})
+		if c != nil {
+			c.Close()
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return dst, append([]attempt(nil), log...), err
+	}
+	v4 := []string{"8.8.8.8", "8.8.4.4"}
+	v6 := []string{"2606:4700::1111", "2606:4700::1001"}
+
+	t.Run("blackholed IPv6 falls back after the attempt delay", func(t *testing.T) {
+		dst, log, err := run(t, staticDNS(v4, v6, 0, 0), func(a netip.Addr) bool { return a.Is4() })
+		if err != nil || dst.Addr().String() != "8.8.8.8" {
+			t.Fatal(dst, err, log)
+		}
+		if len(log) != 2 || log[0].ip != v6[0] || log[1].at < attemptDelay || log[1].at > attemptDelay+time.Second {
+			t.Fatal(log)
+		}
+	})
+	t.Run("IPv4 answer waits briefly for AAAA", func(t *testing.T) {
+		dst, log, err := run(t, staticDNS(v4, v6, 0, 20*time.Millisecond), func(netip.Addr) bool { return true })
+		if err != nil || !dst.Addr().Is6() || len(log) != 1 {
+			t.Fatal(dst, err, log)
+		}
+	})
+	t.Run("slow AAAA does not hold IPv4 back", func(t *testing.T) {
+		dst, log, err := run(t, staticDNS(v4, v6, 0, 2*time.Second), func(netip.Addr) bool { return true })
+		if err != nil || !dst.Addr().Is4() || log[0].at > resolutionDelay+time.Second {
+			t.Fatal(dst, err, log)
+		}
+	})
+	t.Run("families interleave", func(t *testing.T) {
+		_, log, err := run(t, staticDNS(v4, v6, 0, 0), func(a netip.Addr) bool { return a.String() == "8.8.4.4" })
+		if err != nil || len(log) != 4 {
+			t.Fatal(err, log)
+		}
+		for i, want := range []string{v6[0], v4[0], v6[1], v4[1]} {
+			if log[i].ip != want {
+				t.Fatal(log)
+			}
+		}
+	})
 }
 
 func associateTest(t *testing.T, c net.Conn) *net.UDPAddr {

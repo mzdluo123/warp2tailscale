@@ -84,7 +84,7 @@ func (f *session) associate(parent context.Context, hint target) {
 				continue
 			}
 			var dst netip.AddrPort
-			c, dst, err = f.dial(ctx, t, f.DialUDP)
+			c, dst, err = f.dialDatagram(ctx, t, f.DialUDP)
 			if err != nil {
 				continue
 			}

@@ -14,8 +14,10 @@ Tailscale 客户端 ⇄ WireGuard ⇄ tsnet ── TCP/UDP 中继 ── 宿主�
 |---|---|---|
 | 公网 IPv4 / IPv6 TCP | 通过 WARP gVisor 栈连接公网。 | 通过宿主机 TCP socket 连接公网。 |
 | 公网 IPv4 / IPv6 UDP | WARP 内存栈做源地址转换。 | 按流使用宿主机 UDP socket。 |
-| Tailscale 出口 DNS | PeerAPI 检查客户端权限和查询名，再经 WARP 向 `1.1.1.1:53` 查询。 | 同样的 PeerAPI 校验，经宿主机连接 `1.1.1.1:53`。 |
+| Tailscale 出口 DNS | PeerAPI 检查客户端权限和查询名，再经 WARP 向 `dns.upstreams`（默认 `1.1.1.1`、`1.0.0.1`、`2606:4700:4700::1111` 的 53 端口）查询。 | 同样的 PeerAPI 校验，经宿主机连接 `dns.upstreams`。 |
 | 公网 IPv4 / IPv6 ICMP | 支持 echo 和流关联的 ICMP 错误，包括超时、不可达和 MTU 通知。 | 支持 echo。UDP socket 收到的不可达、Packet Too Big 等错误目前不会转成客户端侧 ICMP 报文。 |
+
+出口 DNS 和代理解析共用一个解析器：按顺序尝试 `dns.upstreams`，每个上游保持一条可流水线复用的 TCP 连接（RFC 7766），空闲 10 秒后关闭；未命中缓存的查询只需一个往返，不再每次握手。成功和否定应答（NXDOMAIN、NODATA，按 SOA 计算）按 TTL 缓存，最长 1 小时，`dns.cache_entries` 控制条数（0 为 4096，-1 关闭）。缓存按查询名的原始大小写、类型以及 RD、CD、DO 位区分，返回时按已缓存时长递减各记录 TTL。
 
 `policy.udp: all` 允许任意公网目的端口，默认拦截 UDP/443 上可识别的 QUIC 流量。`dns-only` 限制为 UDP/53。PeerAPI DNS 在两种模式下都使用 TCP。设置 `policy.icmp: true` 开启公网 echo。 直连在隔离网络中验证了双栈 1200 字节 UDP 回显。超过 Tailscale MTU 的 UDP 回包依赖客户端路径上的分片重组，2400 字节 IPv4 回显在 tsnet 客户端测试中超时。
 
@@ -88,7 +90,7 @@ proxy:
   idle_timeout: 5m
 ```
 
-同一 TCP 端口接受明文 HTTP 转发、HTTP CONNECT 和 SOCKS5。默认免认证，可用 Tailnet 访问规则限制客户端。目的域名通过当前出口向 `1.1.1.1:53` 做 TCP DNS 查询，仅连接策略允许的公网地址。SOCKS5 UDP ASSOCIATE 在节点同地址族的 Tailnet IP 上分配临时 UDP 端口，客户端需要能访问返回的端口。中继遵守 `policy.udp` 和 `policy.block_quic_443`，控制连接关闭或双向空闲达 `idle_timeout` 时释放。超时设为 0 时使用 5 分钟。
+同一 TCP 端口接受明文 HTTP 转发、HTTP CONNECT 和 SOCKS5。默认免认证，可用 Tailnet 访问规则限制客户端。目的域名经同一 DNS 解析器查询，仅连接策略允许的公网地址。TCP 目标同时查询 A 和 AAAA，按 Happy Eyeballs（RFC 8305）优先尝试 IPv6、两族交替，每 250 ms 或上一个尝试失败时发起下一个，先建立的连接胜出；只有 A 先返回时最多等 AAAA 50 ms。UDP 目标仍先用 IPv4 地址。SOCKS5 UDP ASSOCIATE 在节点同地址族的 Tailnet IP 上分配临时 UDP 端口，客户端需要能访问返回的端口。中继遵守 `policy.udp` 和 `policy.block_quic_443`，控制连接关闭或双向空闲达 `idle_timeout` 时释放。超时设为 0 时使用 5 分钟。
 
 ```bash
 curl --proxy http://warp-bbr-exit-mvp:1080 https://example.com/

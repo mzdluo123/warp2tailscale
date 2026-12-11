@@ -11,6 +11,10 @@ tailscale:
   tcp_send_buffer_bytes: 0  # 131072 for the 384-stream WAN benchmark in docs/single-core.md
 egress:
   mode: warp  # warp / direct; omit the warp section in direct mode
+dns:
+  # Exit DNS and proxy name lookups, over persistent TCP through the egress, tried in order.
+  upstreams: ["1.1.1.1:53", "1.0.0.1:53", "[2606:4700:4700::1111]:53"]
+  cache_entries: 4096  # answers cached by TTL (max 1h); 0 uses 4096, -1 disables
 proxy:
   enabled: false
   listen: ":1080"

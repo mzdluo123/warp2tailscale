@@ -129,11 +129,11 @@ func normalizeExitFragments(join func([]byte) []byte, udp, icmp bool) func(*pack
 	}
 }
 
-func registerEgressHandlers(ctx context.Context, cfg config, s *tsnet.Server, backend egress) {
+func registerEgressHandlers(ctx context.Context, cfg config, s *tsnet.Server, backend egress, dns *exit.Resolver) {
 	mode := cfg.egressMode()
 	traceFlows := !cfg.Logging.QuietFlows
 	s.ExitDNSForward = func(ctx context.Context, q []byte, src netip.AddrPort) ([]byte, error) {
-		answer, err := exit.PeerDNS(ctx, q, backend.dialTCP)
+		answer, err := dns.Exchange(ctx, q)
 		if !traceFlows {
 			return answer, err
 		}

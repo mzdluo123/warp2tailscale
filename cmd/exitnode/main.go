@@ -24,6 +24,8 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
 
+	"warp2tailscale/internal/exit"
+	"warp2tailscale/internal/policy"
 	"warp2tailscale/internal/proxy"
 )
 
@@ -43,6 +45,10 @@ type config struct {
 	}
 	Egress struct {
 		Mode string
+	}
+	DNS struct {
+		Upstreams    []string
+		CacheEntries int `yaml:"cache_entries"`
 	}
 	Logging struct {
 		QuietFlows bool `yaml:"quiet_flows"`
@@ -119,6 +125,19 @@ func (cfg config) egressMode() string {
 	return cfg.Egress.Mode
 }
 
+// dnsUpstreams parses dns.upstreams; an empty list selects the defaults.
+func (cfg config) dnsUpstreams() ([]netip.AddrPort, error) {
+	var out []netip.AddrPort
+	for _, u := range cfg.DNS.Upstreams {
+		ap, err := netip.ParseAddrPort(u)
+		if err != nil || !policy.Allowed(ap) {
+			return nil, fmt.Errorf("dns.upstreams: %q must be a public IP:port", u)
+		}
+		out = append(out, ap)
+	}
+	return out, nil
+}
+
 func (cfg config) validate() error {
 	switch cfg.egressMode() {
 	case egressWarp:
@@ -133,6 +152,12 @@ func (cfg config) validate() error {
 		return fmt.Errorf("unsupported egress.mode %q (expected warp or direct)", cfg.Egress.Mode)
 	}
 
+	if _, err := cfg.dnsUpstreams(); err != nil {
+		return err
+	}
+	if cfg.DNS.CacheEntries < -1 || cfg.DNS.CacheEntries > 1<<20 {
+		return errors.New("dns.cache_entries must be -1 (off), 0 (default) or up to 1048576")
+	}
 	if cfg.Proxy.Enabled {
 		host, port, err := net.SplitHostPort(cfg.Proxy.Listen)
 		n, perr := strconv.ParseUint(port, 10, 16)
@@ -275,7 +300,10 @@ func run(ctx context.Context, cfg config) error {
 			<-proxyDone
 		}
 	}()
-	registerEgressHandlers(flowCtx, cfg, s, backend)
+	upstreams, _ := cfg.dnsUpstreams()
+	dns := exit.NewResolver(backend.dialTCP, upstreams, cfg.DNS.CacheEntries)
+	defer dns.Close()
+	registerEgressHandlers(flowCtx, cfg, s, backend, dns)
 	if _, e = s.Up(ctx); e != nil {
 		return e
 	}
@@ -298,6 +326,7 @@ func run(ctx context.Context, cfg config) error {
 		server := &proxy.Server{
 			DialTCP:      backend.dialTCP,
 			DialUDP:      backend.dialUDP,
+			DNS:          dns.Exchange,
 			Ready:        backend.ready,
 			ListenPacket: s.ListenPacket,
 			PeerID: func(ctx context.Context, src netip.AddrPort) string {

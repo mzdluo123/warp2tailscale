@@ -28,10 +28,13 @@ type Dial func(context.Context, netip.AddrPort) (net.Conn, error)
 // Server holds per-device Brutal accounting and must not be copied after first use.
 type Server struct {
 	DialTCP, DialUDP Dial
-	Ready            func() bool
-	ListenPacket     func(string, string) (net.PacketConn, error)
-	PeerID           func(context.Context, netip.AddrPort) string
-	MaxMbps          float64 // per requested rate; 0 means 1,000,000
+	// DNS answers a wire query, such as exit.Resolver.Exchange. When nil,
+	// each lookup opens its own TCP connection to 1.1.1.1 through DialTCP.
+	DNS          func(context.Context, []byte) ([]byte, error)
+	Ready        func() bool
+	ListenPacket func(string, string) (net.PacketConn, error)
+	PeerID       func(context.Context, netip.AddrPort) string
+	MaxMbps      float64 // per requested rate; 0 means 1,000,000
 	// MaxMbpsPerPeer caps the sum of one device's distinct active Brutal
 	// rates; 0 uses the effective MaxMbps. MaxBrutalGroupsPerPeer caps how many
 	// distinct rates it may hold; 0 uses DefaultMaxBrutalGroups.

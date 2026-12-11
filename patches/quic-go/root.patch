@@ -1,10 +1,10 @@
 diff --git a/connection.go b/connection.go
-index 1cb396fcc24ff43c6bc5100bafe9fc36883bbaae..cde51ea972e27cad3de2134ac26b94c6ee8d1f6d 100644
+index 41c7cf6913e8b803fc068c2f5bf9c8408f1e7237..369ca037f35fcdc96c59658414bc18f67a160385 100644
 --- a/connection.go
 +++ b/connection.go
-@@ -3022,23 +3022,35 @@ func (c *Conn) onStreamCompleted(id protocol.StreamID) {
+@@ -3181,25 +3181,40 @@ func (c *Conn) recordStreamPriorityUpdated(id protocol.StreamID, urgency int8, i
  // In addition, a datagram may be dropped before being sent out if the available packet size suddenly decreases.
- // If the payload is too large to be sent at the current time, a DatagramTooLargeError is returned.
+ // If the payload is too large to be sent at the current time, a [DatagramTooLargeError] is returned.
  func (c *Conn) SendDatagram(p []byte) error {
 +	return c.SendDatagramParts(p)
 +}
@@ -12,7 +12,8 @@ index 1cb396fcc24ff43c6bc5100bafe9fc36883bbaae..cde51ea972e27cad3de2134ac26b94c6
 +// SendDatagramParts is like SendDatagram, but sends the supplied slices as one
 +// datagram, in order. The slices are not retained after the call returns.
 +func (c *Conn) SendDatagramParts(parts ...[]byte) error {
- 	if !c.supportsDatagrams() {
+ 	params := c.peerParams.Load()
+ 	if params.MaxDatagramFrameSize <= 0 {
  		return errors.New("datagram support disabled")
  	}
  
@@ -20,12 +21,18 @@ index 1cb396fcc24ff43c6bc5100bafe9fc36883bbaae..cde51ea972e27cad3de2134ac26b94c6
  	// The payload size estimate is conservative.
  	// Under many circumstances we could send a few more bytes.
  	maxDataLen := min(
--		f.MaxDataLen(c.peerParams.MaxDatagramFrameSize, c.version),
-+		(&wire.DatagramFrame{DataLenPresent: true}).MaxDataLen(c.peerParams.MaxDatagramFrameSize, c.version),
- 		protocol.ByteCount(c.currentMTUEstimate.Load()),
+-		f.MaxDataLen(params.MaxDatagramFrameSize, c.version),
++		(&wire.DatagramFrame{DataLenPresent: true}).MaxDataLen(params.MaxDatagramFrameSize, c.version),
+ 		protocol.ByteCount(c.maxPayloadSizeEstimate.Load()),
  	)
--	if protocol.ByteCount(len(p)) > maxDataLen {
--		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
+ 	// An empty DATAGRAM frame with a length field is 2 bytes.
+-	if protocol.ByteCount(len(p)) > maxDataLen || params.MaxDatagramFrameSize == 1 {
++	if params.MaxDatagramFrameSize == 1 {
+ 		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
+ 	}
+-	f.Data = make([]byte, len(p))
+-	copy(f.Data, p)
+-	return c.datagramQueue.Add(f)
 +	var dataLen protocol.ByteCount
 +	for _, p := range parts {
 +		partLen := protocol.ByteCount(len(p))
@@ -37,19 +44,16 @@ index 1cb396fcc24ff43c6bc5100bafe9fc36883bbaae..cde51ea972e27cad3de2134ac26b94c6
 +	data := make([]byte, 0, dataLen)
 +	for _, p := range parts {
 +		data = append(data, p...)
- 	}
--	f.Data = make([]byte, len(p))
--	copy(f.Data, p)
--	return c.datagramQueue.Add(f)
++	}
 +	return c.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: data})
  }
  
  // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.
 diff --git a/datagram_queue.go b/datagram_queue.go
-index e26285b26156aa513ac497a89fb14936a5d03f36..d647196ab6b76d56e734e68f52a755e0db088435 100644
+index bdf5dfd665cbd1b41f993e2c7f86dffc6c63d720..0b00c55ea323339eb0a39e39670c8eaed2962ca9 100644
 --- a/datagram_queue.go
 +++ b/datagram_queue.go
-@@ -20,7 +20,7 @@ type datagramQueue struct {
+@@ -22,7 +22,7 @@ type datagramQueue struct {
  	sent      chan struct{} // used to notify Add that a datagram was dequeued
  
  	rcvMx    sync.Mutex
@@ -58,7 +62,7 @@ index e26285b26156aa513ac497a89fb14936a5d03f36..d647196ab6b76d56e734e68f52a755e0
  	rcvd     chan struct{} // used to notify Receive that a new datagram was received
  
  	closeErr error
-@@ -89,14 +89,13 @@ func (h *datagramQueue) Pop() {
+@@ -102,14 +102,13 @@ func (h *datagramQueue) Pop() {
  	}
  }
  
@@ -77,8 +81,8 @@ index e26285b26156aa513ac497a89fb14936a5d03f36..d647196ab6b76d56e734e68f52a755e0
  		queued = true
  		select {
  		case h.rcvd <- struct{}{}:
-@@ -113,9 +112,8 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
- func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
+@@ -139,9 +138,8 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
+ 	}
  	for {
  		h.rcvMx.Lock()
 -		if len(h.rcvQueue) > 0 {
@@ -90,24 +94,24 @@ index e26285b26156aa513ac497a89fb14936a5d03f36..d647196ab6b76d56e734e68f52a755e0
  			return data, nil
  		}
 diff --git a/datagram_queue_test.go b/datagram_queue_test.go
-index eb0cd5d79bdbdc357dd9be12340946e5ffcc23d9..c2bba5176ba88873417d59cbc554137d9d98bdb3 100644
+index e72618637b4306f8310a5033e9c60f4524476f97..9dd2579e29d1ad8a4874564a290a5b5cebf002cf 100644
 --- a/datagram_queue_test.go
 +++ b/datagram_queue_test.go
-@@ -4,6 +4,7 @@ import (
- 	"context"
- 	"testing"
+@@ -6,6 +6,7 @@ import (
+ 	"testing/synctest"
+ 	"time"
  
 +	"github.com/quic-go/quic-go/internal/protocol"
- 	"github.com/quic-go/quic-go/internal/synctest"
  	"github.com/quic-go/quic-go/internal/utils"
  	"github.com/quic-go/quic-go/internal/wire"
-@@ -86,6 +87,24 @@ func TestDatagramQueueReceive(t *testing.T) {
- 	require.Equal(t, []byte("bar"), data)
+ 	"github.com/quic-go/quic-go/qlog"
+@@ -136,6 +137,24 @@ func TestDatagramQueueReceiveOverflow(t *testing.T) {
+ 	require.Len(t, qlogger.Events(), 1)
  }
  
 +func TestReceivedDatagramOwnsPayload(t *testing.T) {
 +	parser := wire.NewFrameParser(true, false, false)
-+	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
++	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
 +	packet := []byte("one")
 +	for _, payload := range []string{"one", "two"} {
 +		copy(packet, payload)
@@ -125,19 +129,19 @@ index eb0cd5d79bdbdc357dd9be12340946e5ffcc23d9..c2bba5176ba88873417d59cbc554137d
 +
  func TestDatagramQueueReceiveBlocking(t *testing.T) {
  	synctest.Test(t, func(t *testing.T) {
- 		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
-@@ -178,3 +197,86 @@ func TestDatagramQueueClose(t *testing.T) {
- 		}
- 	})
+ 		queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
+@@ -235,3 +254,86 @@ func TestDatagramQueueAddAfterClose(t *testing.T) {
+ 	require.ErrorIs(t, queue.Add(&wire.DatagramFrame{Data: []byte("foo")}), assert.AnError)
+ 	require.Nil(t, queue.Peek())
  }
 +
 +func TestSendDatagramParts(t *testing.T) {
 +	c := &Conn{
-+		peerParams:    &wire.TransportParameters{MaxDatagramFrameSize: 64},
-+		datagramQueue: newDatagramQueue(func() {}, utils.DefaultLogger),
++		datagramQueue: newDatagramQueue(func() {}, utils.DefaultLogger, nil),
 +		version:       protocol.Version1,
 +	}
-+	c.currentMTUEstimate.Store(8)
++	c.peerParams.Store(&wire.TransportParameters{MaxDatagramFrameSize: 64})
++	c.maxPayloadSizeEstimate.Store(8)
 +	quarterStreamID, contextID, payload := []byte{0x40, 0x40}, []byte{0}, []byte("hello")
 +	require.NoError(t, c.SendDatagramParts(quarterStreamID, contextID, payload))
 +	clear(quarterStreamID)
@@ -154,8 +158,8 @@ index eb0cd5d79bdbdc357dd9be12340946e5ffcc23d9..c2bba5176ba88873417d59cbc554137d
 +	require.EqualValues(t, 8, tooLarge.MaxDatagramPayloadSize)
 +	require.Nil(t, c.datagramQueue.Peek())
 +
-+	c.currentMTUEstimate.Store(64)
-+	c.peerParams.MaxDatagramFrameSize = 9
++	c.maxPayloadSizeEstimate.Store(64)
++	c.peerParams.Store(&wire.TransportParameters{MaxDatagramFrameSize: 9})
 +	require.ErrorAs(t, c.SendDatagramParts(quarterStreamID, contextID, payload), &tooLarge)
 +	require.EqualValues(t, 7, tooLarge.MaxDatagramPayloadSize)
 +	require.Nil(t, c.datagramQueue.Peek())
@@ -165,11 +169,11 @@ index eb0cd5d79bdbdc357dd9be12340946e5ffcc23d9..c2bba5176ba88873417d59cbc554137d
 +	quarterStreamID, contextID, payload := []byte{0x40, 0x40}, []byte{0}, make([]byte, 1280)
 +	run := func(b *testing.B, send func(*Conn) error) {
 +		c := &Conn{
-+			peerParams:    &wire.TransportParameters{MaxDatagramFrameSize: wire.MaxDatagramSize},
-+			datagramQueue: newDatagramQueue(func() {}, utils.DefaultLogger),
++			datagramQueue: newDatagramQueue(func() {}, utils.DefaultLogger, nil),
 +			version:       protocol.Version1,
 +		}
-+		c.currentMTUEstimate.Store(1400)
++		c.peerParams.Store(&wire.TransportParameters{MaxDatagramFrameSize: wire.MaxDatagramSize})
++		c.maxPayloadSizeEstimate.Store(1400)
 +		b.SetBytes(int64(len(payload)))
 +		b.ReportAllocs()
 +		for b.Loop() {
@@ -198,7 +202,7 @@ index eb0cd5d79bdbdc357dd9be12340946e5ffcc23d9..c2bba5176ba88873417d59cbc554137d
 +func BenchmarkParseEnqueueReceiveDatagram(b *testing.B) {
 +	packet := make([]byte, 1200)
 +	parser := wire.NewFrameParser(true, false, false)
-+	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
++	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
 +	ctx := b.Context()
 +	b.SetBytes(int64(len(packet)))
 +	b.ReportAllocs()
@@ -213,3 +217,41 @@ index eb0cd5d79bdbdc357dd9be12340946e5ffcc23d9..c2bba5176ba88873417d59cbc554137d
 +		}
 +	}
 +}
+diff --git a/go.sum b/go.sum
+index 9eb10976abb5dffaefb7010f972540bd640d6791..731060113605eb4875989323bdd1804870f19005 100644
+--- a/go.sum
++++ b/go.sum
+@@ -1,5 +1,4 @@
+ github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+-github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/google/go-cmp v0.6.0 h1:ofyhxvXcZhMsU5ulbFiLKl/XBFqE1GSq7atu8tAmTRI=
+ github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
+ github.com/jordanlewis/gcassert v0.0.0-20250430164644-389ef753e22e h1:a+PGEeXb+exwBS3NboqXHyxarD9kaboBbrSp+7GuBuc=
+@@ -10,7 +9,6 @@ github.com/quic-go/go-ossfuzz-seeds v0.1.0/go.mod h1:3IOHRbJIc+L6YKMwfDtJAM9Vj9k
+ github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
+ github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
+ github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
+-github.com/stretchr/objx v0.5.3/go.mod h1:rDQraq+vQZU7Fde9LOZLr8Tax6zZvy4kuNKF+QYS+U0=
+ github.com/stretchr/testify v1.6.1/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
+ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
+ github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
+@@ -58,14 +56,12 @@ golang.org/x/sys v0.12.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+ golang.org/x/sys v0.16.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
+ golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
+ golang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
+-golang.org/x/telemetry v0.0.0-20260625142307-59b4966ccb57/go.mod h1:3AWMyWHS+caVoiEXpiq6+tzKA40J4vQT3MYr80ZtQpc=
+ golang.org/x/term v0.0.0-20201126162022-7de9c90e9dd1/go.mod h1:bj7SfCRtBDWHUb9snDiAeCFNEtKQo2Wmx5Cou7ajbmo=
+ golang.org/x/term v0.0.0-20210927222741-03fcf44c2211/go.mod h1:jbD1KX2456YbFQfuXm/mYQcufACuNUgVhRMnK/tPxf8=
+ golang.org/x/term v0.5.0/go.mod h1:jMB1sMXY+tzblOD4FWmEbocvup2/aLOaQEp7JmGp78k=
+ golang.org/x/term v0.8.0/go.mod h1:xPskH00ivmX89bAKVGSKKtLOWNx2+17Eiy94tnKShWo=
+ golang.org/x/term v0.12.0/go.mod h1:owVbMEjm3cBLCHdkQu9b1opXd4ETQWc3BhuQGKgXgvU=
+ golang.org/x/term v0.16.0/go.mod h1:yn7UURbUtPyrVJPGPq404EukNFxcm/foM+bV/bfcDsY=
+-golang.org/x/term v0.45.0/go.mod h1:9aqxs0blBcrm/n0L9QW0aRVD+ktan8ssZromtqJC43w=
+ golang.org/x/text v0.3.0/go.mod h1:NqM8EUOU14njkJ3fqMW+pc6Ldnwhi/IjpwHt7yyuwOQ=
+ golang.org/x/text v0.3.3/go.mod h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ=
+ golang.org/x/text v0.3.7/go.mod h1:u+2+/6zg+i71rQMx5EYifcz6MCKuco9NR6JIITiCfzQ=
+@@ -86,4 +82,3 @@ golang.org/x/tools v0.47.0/go.mod h1:dFHnyTvFWY212G+h7ZY4Vsp/K3U4/7W9TyVaAul8uCA
+ golang.org/x/xerrors v0.0.0-20190717185122-a985d3407aa7/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
+ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+ gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+-gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=

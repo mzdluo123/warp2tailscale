@@ -1,6 +1,7 @@
 package handshake
 
 import (
+	"crypto/fips140"
 	"crypto/rand"
 	"crypto/tls"
 	"fmt"
@@ -76,30 +77,38 @@ func bothSides(ev qlogwriter.Event) []qlogwriter.Event {
 }
 
 func TestChaChaTestVector(t *testing.T) {
+	if fips140.Enabled() {
+		t.Skip("ChaCha20-Poly1305 is not allowed in FIPS 140-3 mode")
+	}
+
 	testCases := []struct {
-		name            string
-		version         protocol.Version
-		expectedPayload []byte
-		expectedPacket  []byte
+		name              string
+		version           protocol.Version
+		expectedPayload   []byte
+		expectedPacket    []byte
+		nextTrafficSecret []byte
 	}{
 		{
-			version:         protocol.Version1,
-			expectedPayload: splitHexString(t, "655e5cd55c41f69080575d7999c25a5bfb"),
-			expectedPacket:  splitHexString(t, "4cfe4189655e5cd55c41f69080575d7999c25a5bfb"),
+			version:           protocol.Version1,
+			expectedPayload:   splitHexString(t, "655e5cd55c41f69080575d7999c25a5bfb"),
+			expectedPacket:    splitHexString(t, "4cfe4189655e5cd55c41f69080575d7999c25a5bfb"),
+			nextTrafficSecret: splitHexString(t, "1223504755036d556342ee9361d25342 1a826c9ecdf3c7148684b36b714881f9"),
 		},
 		{
-			version:         protocol.Version2,
-			expectedPayload: splitHexString(t, "0ae7b6b932bc27d786f4bc2bb20f2162ba"),
-			expectedPacket:  splitHexString(t, "5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba"),
+			version:           protocol.Version2,
+			expectedPayload:   splitHexString(t, "0ae7b6b932bc27d786f4bc2bb20f2162ba"),
+			expectedPacket:    splitHexString(t, "5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba"),
+			nextTrafficSecret: splitHexString(t, "c69374c49e3d2a9466fa689e49d476db 5d0dfbc87d32ceeaa6343fd0ae4c7d88"),
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(fmt.Sprintf("QUIC %s", tc.version), func(t *testing.T) {
 			secret := splitHexString(t, "9ac312a7f877468ebe69422748ad00a1 5443f18203a07d6060f688f30f21632b")
-			aead := newUpdatableAEAD(utils.NewRTTStats(), nil, nil, tc.version)
-			chacha := cipherSuites[2]
+			aead := newUpdatableAEAD(utils.NewRTTStats(), nil, utils.DefaultLogger, tc.version)
+			chacha := getCipherSuite(tls.TLS_CHACHA20_POLY1305_SHA256)
 			require.Equal(t, tls.TLS_CHACHA20_POLY1305_SHA256, chacha.ID)
+			aead.SetReadKey(chacha, secret)
 			aead.SetWriteKey(chacha, secret)
 			const pnOffset = 1
 			header := splitHexString(t, "4200bff4")
@@ -110,6 +119,17 @@ func TestChaChaTestVector(t *testing.T) {
 			packet := append(header, payload...)
 			aead.EncryptHeader(packet[pnOffset+4:pnOffset+4+16], &packet[0], packet[pnOffset:payloadOffset])
 			require.Equal(t, tc.expectedPacket, packet)
+
+			aead.SetHandshakeConfirmed()
+			peer := newUpdatableAEAD(utils.NewRTTStats(), nil, utils.DefaultLogger, tc.version)
+			peer.SetWriteKey(chacha, tc.nextTrafficSecret)
+			header = splitHexString(t, "4600bff5")
+			payload = peer.Seal(nil, plaintext, 654360565, header)
+			decrypted, err := aead.Open(nil, payload, monotime.Now(), 654360565, protocol.KeyPhaseOne, header)
+			require.NoError(t, err)
+			require.Equal(t, plaintext, decrypted)
+			require.Equal(t, protocol.KeyPhaseOne, aead.KeyPhase())
+			require.Equal(t, payload, aead.Seal(nil, plaintext, 654360565, header))
 		})
 	}
 }
@@ -131,7 +151,7 @@ func TestUpdatableAEADHeaderProtection(t *testing.T) {
 				server.SetWriteKey(cs, trafficSecret2)
 
 				var lastFiveBitsDifferent int
-				for i := 0; i < 100; i++ {
+				for range 100 {
 					sample := make([]byte, 16)
 					rand.Read(sample)
 					header := []byte{0xb5, 1, 2, 3, 4, 5, 6, 7, 8, 0xde, 0xad, 0xbe, 0xef}
@@ -178,47 +198,33 @@ func TestUpdatableAEADEncryptDecryptMessage(t *testing.T) {
 				require.Equal(t, msg, opened)
 
 				_, err = client.Open(nil, encrypted, monotime.Now(), 0x1337, protocol.KeyPhaseZero, []byte("wrong ad"))
-				require.Equal(t, ErrDecryptionFailed, err)
+				require.ErrorIs(t, err, ErrDecryptionFailed)
 
 				_, err = client.Open(nil, encrypted, monotime.Now(), 0x42, protocol.KeyPhaseZero, ad)
-				require.Equal(t, ErrDecryptionFailed, err)
+				require.ErrorIs(t, err, ErrDecryptionFailed)
 			})
 		}
 	}
 }
 
 func TestUpdatableAEADPacketNumbers(t *testing.T) {
-	client, server, _ := setupEndpoints(t, utils.NewRTTStats())
+	_, server, _ := setupEndpoints(t, utils.NewRTTStats())
 	msg := []byte("Lorem ipsum")
 	ad := []byte("Donec in velit neque.")
 
-	encrypted := server.Seal(nil, msg, 0x1337, ad)
+	_ = server.Seal(nil, msg, 0x1337, ad)
 	require.Equal(t, protocol.PacketNumber(0x1337), server.FirstPacketNumber()) // make sure we save the first packet number
 	_ = server.Seal(nil, msg, 0x1338, ad)
 	require.Equal(t, protocol.PacketNumber(0x1337), server.FirstPacketNumber()) // make sure we save the first packet number
-
-	// check that decoding the packet number works as expected
-	_, err := client.Open(nil, encrypted[:len(encrypted)-1], monotime.Now(), 0x1337, protocol.KeyPhaseZero, ad)
-	require.Error(t, err)
-	require.Equal(t, protocol.PacketNumber(0x38), client.DecodePacketNumber(0x38, protocol.PacketNumberLen1))
-
-	_, err = client.Open(nil, encrypted, monotime.Now(), 0x1337, protocol.KeyPhaseZero, ad)
-	require.NoError(t, err)
-	require.Equal(t, protocol.PacketNumber(0x1338), client.DecodePacketNumber(0x38, protocol.PacketNumberLen1))
 }
 
 func TestAEADLimitReached(t *testing.T) {
 	client, _, _ := setupEndpoints(t, utils.NewRTTStats())
-	client.invalidPacketLimit = 10
-	for i := 0; i < 9; i++ {
-		_, err := client.Open(nil, []byte("foobar"), monotime.Now(), protocol.PacketNumber(i), protocol.KeyPhaseZero, []byte("ad"))
-		require.Equal(t, ErrDecryptionFailed, err)
-	}
-	_, err := client.Open(nil, []byte("foobar"), monotime.Now(), 10, protocol.KeyPhaseZero, []byte("ad"))
-	require.Error(t, err)
-	var transportErr *qerr.TransportError
-	require.ErrorAs(t, err, &transportErr)
-	require.Equal(t, qerr.AEADLimitReached, transportErr.ErrorCode)
+	client.invalidPacketCount = client.suite.IntegrityLimit() - 4*protocol.InvalidPacketLimitLongHeader - 2
+	_, err := client.Open(nil, []byte("foobar"), monotime.Now(), 1, protocol.KeyPhaseZero, []byte("ad"))
+	require.ErrorIs(t, err, ErrDecryptionFailed)
+	_, err = client.Open(nil, []byte("foobar"), monotime.Now(), 2, protocol.KeyPhaseZero, []byte("ad"))
+	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached})
 }
 
 func TestKeyUpdates(t *testing.T) {
@@ -233,7 +239,7 @@ func TestKeyUpdates(t *testing.T) {
 	require.NotEqual(t, encrypted0, encrypted1)
 
 	_, err := client.Open(nil, encrypted1, now, 0x1337, protocol.KeyPhaseZero, []byte(ad))
-	require.Equal(t, ErrDecryptionFailed, err)
+	require.ErrorIs(t, err, ErrDecryptionFailed)
 
 	client.rollKeys()
 	decrypted, err := client.Open(nil, encrypted1, now, 0x1337, protocol.KeyPhaseOne, []byte(ad))
@@ -304,6 +310,31 @@ func TestReorderedPacketAfterKeyUpdate(t *testing.T) {
 	require.Equal(t, protocol.KeyPhaseOne, server.KeyPhase())
 }
 
+func TestKeyUpdateOldKeysOnlyBelowLowestNewKeyPacket(t *testing.T) {
+	client, server, _ := setupEndpoints(t, utils.NewRTTStats())
+	now := monotime.Now()
+
+	old14 := client.Seal(nil, []byte(msg), 14, []byte(ad))
+	old17 := client.Seal(nil, []byte(msg), 17, []byte(ad))
+	client.rollKeys()
+	new15 := client.Seal(nil, []byte(msg), 15, []byte(ad))
+	new20 := client.Seal(nil, []byte(msg), 20, []byte(ad))
+
+	_, err := server.Open(nil, new20, now, 20, protocol.KeyPhaseOne, []byte(ad))
+	require.NoError(t, err)
+	// reordered: 17 is below every packet received with the new keys
+	_, err = server.Open(nil, old17, now, 17, protocol.KeyPhaseZero, []byte(ad))
+	require.NoError(t, err)
+
+	_, err = server.Open(nil, new15, now, 15, protocol.KeyPhaseOne, []byte(ad))
+	require.NoError(t, err)
+	// 15 used the new keys, so 17 can't use the old keys anymore
+	_, err = server.Open(nil, old17, now, 17, protocol.KeyPhaseZero, []byte(ad))
+	require.ErrorIs(t, err, ErrDecryptionFailed)
+	_, err = server.Open(nil, old14, now, 14, protocol.KeyPhaseZero, []byte(ad))
+	require.NoError(t, err)
+}
+
 func TestDropsKeys3PTOsAfterKeyUpdate(t *testing.T) {
 	rttStats := utils.NewRTTStats()
 	client, server, eventRecorder := setupEndpoints(t, rttStats)
@@ -331,7 +362,7 @@ func TestDropsKeys3PTOsAfterKeyUpdate(t *testing.T) {
 
 	// packet arrived too late, the key was already dropped
 	_, err = server.Open(nil, encrypted02, now.Add(3*pto).Add(time.Nanosecond), 0x43, protocol.KeyPhaseZero, []byte(ad))
-	require.Equal(t, ErrKeysDropped, err)
+	require.ErrorIs(t, err, ErrKeysDropped)
 	require.Equal(t,
 		bothSides(qlog.KeyDiscarded{KeyPhase: 0}),
 		eventRecorder.Events(),
@@ -345,7 +376,7 @@ func TestAllowsFirstKeyUpdateImmediately(t *testing.T) {
 
 	// if decryption failed, we don't expect a key phase update
 	_, err := server.Open(nil, encrypted[:len(encrypted)-1], monotime.Now(), 0x1337, protocol.KeyPhaseOne, []byte(ad))
-	require.Equal(t, ErrDecryptionFailed, err)
+	require.ErrorIs(t, err, ErrDecryptionFailed)
 
 	// the key phase is updated on first successful decryption
 	_, err = server.Open(nil, encrypted, monotime.Now(), 0x1337, protocol.KeyPhaseOne, []byte(ad))
@@ -368,10 +399,10 @@ func TestRejectFrequentKeyUpdates(t *testing.T) {
 	client.rollKeys()
 	encrypted1 := client.Seal(nil, []byte(msg), 0x42, []byte(ad))
 	_, err = server.Open(nil, encrypted1, monotime.Now(), 0x42, protocol.KeyPhaseZero, []byte(ad))
-	require.Equal(t, &qerr.TransportError{
-		ErrorCode:    qerr.KeyUpdateError,
-		ErrorMessage: "keys updated too quickly",
-	}, err)
+	var transportErr *qerr.TransportError
+	require.ErrorAs(t, err, &transportErr)
+	require.Equal(t, qerr.KeyUpdateError, transportErr.ErrorCode)
+	require.Equal(t, "keys updated too quickly", transportErr.ErrorMessage)
 }
 
 func setKeyUpdateIntervals(t *testing.T, firstKeyUpdateInterval, keyUpdateInterval uint64) {
@@ -435,7 +466,7 @@ func TestInitiateKeyUpdateAfterSendingMaxPackets(t *testing.T) {
 
 func TestKeyUpdateEnforceACKKeyPhase(t *testing.T) {
 	const firstKeyUpdateInterval = 5
-	setKeyUpdateIntervals(t, firstKeyUpdateInterval, protocol.KeyUpdateInterval)
+	setKeyUpdateIntervals(t, firstKeyUpdateInterval, defaultKeyUpdateInterval)
 
 	_, server, eventRecorder := setupEndpoints(t, utils.NewRTTStats())
 	server.SetHandshakeConfirmed()
@@ -466,7 +497,6 @@ func TestKeyUpdateEnforceACKKeyPhase(t *testing.T) {
 	// We haven't decrypted any packet in the new key phase yet.
 	// This means that the ACK must have been sent in the old key phase.
 	err := server.SetLargestAcked(nextPN)
-	require.Error(t, err)
 	var transportErr *qerr.TransportError
 	require.ErrorAs(t, err, &transportErr)
 	require.Equal(t, qerr.KeyUpdateError, transportErr.ErrorCode)
@@ -556,8 +586,8 @@ func TestKeyUpdateKeyPhaseSkipping(t *testing.T) {
 
 	// The server never received a packet at key phase 1.
 	// Make sure the key phase 0 is still there at a much later point.
-	data2 := client.Seal(nil, []byte(msg), 1, []byte(ad))
-	_, err = server.Open(nil, data2, now.Add(10*rttStats.PTO(true)), 1, protocol.KeyPhaseZero, []byte(ad))
+	data2 := client.Seal(nil, []byte(msg), 2, []byte(ad))
+	_, err = server.Open(nil, data2, now.Add(10*rttStats.PTO(true)), 2, protocol.KeyPhaseZero, []byte(ad))
 	require.NoError(t, err)
 	require.Empty(t, eventRecorder.Events())
 }

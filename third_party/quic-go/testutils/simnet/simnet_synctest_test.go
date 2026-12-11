@@ -1,12 +1,12 @@
 package simnet
 
 import (
-	"math"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/quic-go/quic-go/internal/synctest"
+	"github.com/quic-go/quic-go/internal/protocol"
 
 	"github.com/stretchr/testify/require"
 )
@@ -37,7 +37,6 @@ func TestSimpleSimNet(t *testing.T) {
 		}
 		connB := newConn(router, &addressB, linkSettings)
 
-		router.Start()
 		defer router.Close()
 
 		start := time.Now()
@@ -50,11 +49,14 @@ func TestSimpleSimNet(t *testing.T) {
 		observedLatency := time.Since(start)
 
 		// Only downlink has latency now (uplink is instant)
-		expectedLatency := latency
-		percentDiff := math.Abs(float64(observedLatency-expectedLatency) / float64(expectedLatency))
-		t.Logf("observed latency: %v, expected latency: %v, percent diff: %v", observedLatency, expectedLatency, percentDiff)
-		if percentDiff > 0.30 {
-			t.Fatalf("latency is wrong: %v. percent off: %v", observedLatency, percentDiff)
-		}
+		t.Logf("observed latency: %v, expected latency: %v", observedLatency, latency)
+		require.InEpsilon(t, latency, observedLatency, 0.30)
+
+		// ECN marks are delivered with the packet.
+		_, err = connA.WritePacket([]byte("hello"), &addressB, nil, 0, protocol.ECT1)
+		require.NoError(t, err)
+		p, err := connB.ReadPacket()
+		require.NoError(t, err)
+		require.Equal(t, protocol.ECT1, p.ECN)
 	})
 }

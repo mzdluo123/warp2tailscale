@@ -1,5 +1,358 @@
+diff --git a/capsule_test.go b/capsule_test.go
+index 10f33aa53dde8a04f952f346c5fc9de39b940e16..d88c42259fa1d5bc501dbeb4ec947936704b211a 100644
+--- a/capsule_test.go
++++ b/capsule_test.go
+@@ -28,7 +28,7 @@ func TestParseAddressAssignCapsule(t *testing.T) {
+ 	data = append(data, addr2...)
+ 
+ 	r := bytes.NewReader(data)
+-	typ, cr, err := http3.ParseCapsule(r)
++	typ, cr, err := http3.NewCapsuleParser(r).Next()
+ 	require.NoError(t, err)
+ 	require.Equal(t, capsuleTypeAddressAssign, typ)
+ 	capsule, err := parseAddressAssignCapsule(cr)
+@@ -52,7 +52,7 @@ func TestWriteAddressAssignCapsule(t *testing.T) {
+ 	}
+ 	data := c.append(nil)
+ 	r := bytes.NewReader(data)
+-	typ, cr, err := http3.ParseCapsule(r)
++	typ, cr, err := http3.NewCapsuleParser(r).Next()
+ 	require.NoError(t, err)
+ 	require.Equal(t, capsuleTypeAddressAssign, typ)
+ 	parsed, err := parseAddressAssignCapsule(cr)
+@@ -78,7 +78,7 @@ func testParseAddressCapsuleInvalid(t *testing.T, typ http3.CapsuleType, f func(
+ 		data = quicvarint.Append(data, uint64(len(addr1))) // Length
+ 		data = append(data, addr1...)
+ 
+-		_, cr, err := http3.ParseCapsule(bytes.NewReader(data))
++		_, cr, err := http3.NewCapsuleParser(bytes.NewReader(data)).Next()
+ 		require.NoError(t, err)
+ 		require.ErrorContains(t, f(cr), "invalid IP version: 5")
+ 	})
+@@ -92,7 +92,7 @@ func testParseAddressCapsuleInvalid(t *testing.T, typ http3.CapsuleType, f func(
+ 		data = quicvarint.Append(data, uint64(len(addr1))) // Length
+ 		data = append(data, addr1...)
+ 
+-		_, cr, err := http3.ParseCapsule(bytes.NewReader(data))
++		_, cr, err := http3.NewCapsuleParser(bytes.NewReader(data)).Next()
+ 		require.NoError(t, err)
+ 		require.ErrorContains(t, f(cr), "prefix length 33 exceeds IP address length (32)")
+ 	})
+@@ -106,7 +106,7 @@ func testParseAddressCapsuleInvalid(t *testing.T, typ http3.CapsuleType, f func(
+ 		data = quicvarint.Append(data, uint64(len(addr1))) // Length
+ 		data = append(data, addr1...)
+ 
+-		_, cr, err := http3.ParseCapsule(bytes.NewReader(data))
++		_, cr, err := http3.NewCapsuleParser(bytes.NewReader(data)).Next()
+ 		require.NoError(t, err)
+ 		require.ErrorContains(t, f(cr), "lower bits not covered by prefix length are not all zero")
+ 	})
+@@ -125,11 +125,11 @@ func testParseAddressCapsuleInvalid(t *testing.T, typ http3.CapsuleType, f func(
+ 		data = append(data, addr1...)
+ 		data = append(data, addr2...)
+ 
+-		_, cr, err := http3.ParseCapsule(bytes.NewReader(data))
++		_, cr, err := http3.NewCapsuleParser(bytes.NewReader(data)).Next()
+ 		require.NoError(t, err)
+ 		require.NoError(t, f(cr))
+ 		for i := range data {
+-			_, cr, err := http3.ParseCapsule(bytes.NewReader(data[:i]))
++			_, cr, err := http3.NewCapsuleParser(bytes.NewReader(data[:i])).Next()
+ 			if err != nil {
+ 				if i == 0 {
+ 					require.ErrorIs(t, err, io.EOF)
+@@ -159,7 +159,7 @@ func TestParseAddressRequestCapsule(t *testing.T) {
+ 	data = append(data, addr2...)
+ 
+ 	r := bytes.NewReader(data)
+-	typ, cr, err := http3.ParseCapsule(r)
++	typ, cr, err := http3.NewCapsuleParser(r).Next()
+ 	require.NoError(t, err)
+ 	require.Equal(t, capsuleTypeAddressRequest, typ)
+ 	capsule, err := parseAddressRequestCapsule(cr)
+@@ -183,7 +183,7 @@ func TestWriteAddressRequestCapsule(t *testing.T) {
+ 	}
+ 	data := c.append(nil)
+ 	r := bytes.NewReader(data)
+-	typ, cr, err := http3.ParseCapsule(r)
++	typ, cr, err := http3.NewCapsuleParser(r).Next()
+ 	require.NoError(t, err)
+ 	require.Equal(t, capsuleTypeAddressRequest, typ)
+ 	parsed, err := parseAddressRequestCapsule(cr)
+@@ -215,7 +215,7 @@ func TestParseRouteAdvertisementCapsule(t *testing.T) {
+ 	data = append(data, iprange2...)
+ 
+ 	r := bytes.NewReader(data)
+-	typ, cr, err := http3.ParseCapsule(r)
++	typ, cr, err := http3.NewCapsuleParser(r).Next()
+ 	require.NoError(t, err)
+ 	require.Equal(t, capsuleTypeRouteAdvertisement, typ)
+ 	capsule, err := parseRouteAdvertisementCapsule(cr)
+@@ -247,7 +247,7 @@ func TestWriteRouteAdvertisementCapsule(t *testing.T) {
+ 	}
+ 	data := c.append(nil)
+ 	r := bytes.NewReader(data)
+-	typ, cr, err := http3.ParseCapsule(r)
++	typ, cr, err := http3.NewCapsuleParser(r).Next()
+ 	require.NoError(t, err)
+ 	require.Equal(t, capsuleTypeRouteAdvertisement, typ)
+ 	parsed, err := parseRouteAdvertisementCapsule(cr)
+@@ -265,7 +265,7 @@ func TestParseRouteAdvertisementCapsuleInvalid(t *testing.T) {
+ 		data := quicvarint.Append(nil, uint64(capsuleTypeRouteAdvertisement))
+ 		data = quicvarint.Append(data, uint64(len(iprange1))) // Length
+ 		data = append(data, iprange1...)
+-		_, cr, err := http3.ParseCapsule(bytes.NewReader(data))
++		_, cr, err := http3.NewCapsuleParser(bytes.NewReader(data)).Next()
+ 		require.NoError(t, err)
+ 		_, err = parseRouteAdvertisementCapsule(cr)
+ 		require.ErrorContains(t, err, "invalid IP version: 5")
+@@ -280,7 +280,7 @@ func TestParseRouteAdvertisementCapsuleInvalid(t *testing.T) {
+ 		data = quicvarint.Append(data, uint64(len(iprange1))) // Length
+ 		data = append(data, iprange1...)
+ 
+-		_, cr, err := http3.ParseCapsule(bytes.NewReader(data))
++		_, cr, err := http3.NewCapsuleParser(bytes.NewReader(data)).Next()
+ 		require.NoError(t, err)
+ 		_, err = parseRouteAdvertisementCapsule(cr)
+ 		require.ErrorContains(t, err, "start IP is greater than end IP")
+@@ -303,13 +303,13 @@ func TestParseRouteAdvertisementCapsuleInvalid(t *testing.T) {
+ 		data = append(data, iprange2...)
+ 
+ 		r := bytes.NewReader(data)
+-		_, cr, err := http3.ParseCapsule(r)
++		_, cr, err := http3.NewCapsuleParser(r).Next()
+ 		require.NoError(t, err)
+ 		_, err = parseRouteAdvertisementCapsule(cr)
+ 		require.NoError(t, err)
+ 		require.Zero(t, r.Len())
+ 		for i := range data {
+-			_, cr, err := http3.ParseCapsule(bytes.NewReader(data[:i]))
++			_, cr, err := http3.NewCapsuleParser(bytes.NewReader(data[:i])).Next()
+ 			if err != nil {
+ 				if i == 0 {
+ 					require.ErrorIs(t, err, io.EOF)
+diff --git a/client.go b/client.go
+index dfb58a11f6b95a9967ac7261e4e75816f67e577b..b8fcb6e9bdd8a7bd8de56f52ddb6e7a996c720ee 100644
+--- a/client.go
++++ b/client.go
+@@ -46,13 +46,20 @@ func Dial(ctx context.Context, conn *http3.ClientConn, template *uritemplate.Tem
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("connect-ip: failed to open request stream: %w", err)
+ 	}
+-	if err := rstr.SendRequestHeader(&http.Request{
++	req := &http.Request{
+ 		Method: http.MethodConnect,
+ 		Proto:  requestProtocol,
+ 		Host:   u.Host,
+ 		Header: headers,
+ 		URL:    u,
+-	}); err != nil {
++	}
++	sendRequestHeader := rstr.SendRequestHeader
++	if ignoreExtendedConnect {
++		// quic-go refuses Extended CONNECT unless the server's SETTINGS enabled it,
++		// but some servers (e.g. Cloudflare's MASQUE endpoint) don't advertise it.
++		sendRequestHeader = rstr.SendRequestHeaderIgnoringExtendedConnectSetting
++	}
++	if err := sendRequestHeader(req); err != nil {
+ 		return nil, nil, fmt.Errorf("connect-ip: failed to send request: %w", err)
+ 	}
+ 	// TODO: optimistically return the connection
+diff --git a/client_h2.go b/client_h2.go
+index b4880eff696dab191f7a22e4ce277a6f2fcacf7e..644d5d908c0aa67c7c40f822f3f5543a247d1e0e 100644
+--- a/client_h2.go
++++ b/client_h2.go
+@@ -7,6 +7,7 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"net/url"
++	"slices"
+ 	"sync"
+ 
+ 	"github.com/quic-go/quic-go"
+@@ -121,7 +122,25 @@ func (s *h2DatagramStream) ReceiveDatagram(_ context.Context) ([]byte, error) {
+ }
+ 
+ func (s *h2DatagramStream) SendDatagram(data []byte) error {
+-	contextID, n, err := quicvarint.Parse(data)
++	return s.SendDatagramWithPrefix(nil, data)
++}
++
++// SendDatagramWithPrefix sends prefix followed by payload as one HTTP Datagram
++// (Context ID followed by the proxied packet). Neither slice is retained.
++func (s *h2DatagramStream) SendDatagramWithPrefix(prefix, payload []byte) error {
++	var contextID uint64
++	var n int
++	var err error
++	if len(prefix) == 0 {
++		contextID, n, err = quicvarint.Parse(payload)
++		payload = payload[min(n, len(payload)):]
++	} else {
++		contextID, n, err = quicvarint.Parse(prefix)
++		if err == nil && n < len(prefix) {
++			// The prefix carries more than the Context ID.
++			payload = append(slices.Clip(prefix[n:]), payload...)
++		}
++	}
+ 	if err != nil {
+ 		return fmt.Errorf("connect-ip: malformed datagram: %w", err)
+ 	}
+@@ -129,10 +148,10 @@ func (s *h2DatagramStream) SendDatagram(data []byte) error {
+ 		return fmt.Errorf("connect-ip: unsupported datagram context ID: %d", contextID)
+ 	}
+ 
+-	frame := make([]byte, 0, 2*quicvarint.Len(0)+len(data[n:]))
++	frame := make([]byte, 0, quicvarint.Len(h2DatagramCapsuleType)+quicvarint.Len(uint64(len(payload)))+len(payload))
+ 	frame = quicvarint.Append(frame, h2DatagramCapsuleType)
+-	frame = quicvarint.Append(frame, uint64(len(data[n:])))
+-	frame = append(frame, data[n:]...)
++	frame = quicvarint.Append(frame, uint64(len(payload)))
++	frame = append(frame, payload...)
+ 
+ 	s.writeMu.Lock()
+ 	defer s.writeMu.Unlock()
+diff --git a/client_h2_test.go b/client_h2_test.go
+index a52e9f27c1fbb8e5a3f5af06f57daaa15fe4d509..6ab6c69394515d60969d4eaa5b5ab1dfe6ec8c77 100644
+--- a/client_h2_test.go
++++ b/client_h2_test.go
+@@ -76,3 +76,45 @@ func buildCapsule(capsuleType uint64, payload []byte) []byte {
+ 	buf = append(buf, payload...)
+ 	return buf
+ }
++
++func TestH2DatagramStreamSendDatagramWithPrefix(t *testing.T) {
++	payload := []byte{0x45, 0x00, 0x00, 0x14}
++	for _, tc := range []struct {
++		name            string
++		prefix, payload []byte
++		wantErr         string
++	}{
++		{name: "context ID prefix", prefix: contextIDZero, payload: payload},
++		{name: "two-byte context ID prefix", prefix: []byte{0x40, 0}, payload: payload},
++		{name: "prefix with data", prefix: []byte{0, 0x45, 0}, payload: payload[2:]},
++		{name: "no prefix", payload: append([]byte{0}, payload...)},
++		{name: "unsupported context ID", prefix: []byte{1}, payload: payload, wantErr: "unsupported datagram context ID: 1"},
++		{name: "malformed", prefix: []byte{0x40}, payload: payload, wantErr: "malformed datagram"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var buf bytes.Buffer
++			reader, writer := io.Pipe()
++			done := make(chan struct{})
++			go func() {
++				defer close(done)
++				_, _ = io.Copy(&buf, reader)
++			}()
++			stream := &h2DatagramStream{requestBody: writer, responseBody: io.NopCloser(bytes.NewReader(nil))}
++			err := stream.SendDatagramWithPrefix(tc.prefix, tc.payload)
++			require.NoError(t, writer.Close())
++			<-done
++			if tc.wantErr != "" {
++				require.ErrorContains(t, err, tc.wantErr)
++				require.Zero(t, buf.Len())
++				return
++			}
++			require.NoError(t, err)
++			capType, capPayload, consumed, ok, err := parseCapsule(buf.Bytes())
++			require.NoError(t, err)
++			require.True(t, ok)
++			require.Equal(t, buf.Len(), consumed)
++			require.Equal(t, h2DatagramCapsuleType, capType)
++			require.Equal(t, payload, capPayload)
++		})
++	}
++}
+diff --git a/client_test.go b/client_test.go
+index 0aeb8ebf70bc1c31ffe7183101f7608fe50d7614..7375bd614b9a22830cad15c62e564f8ee7f27c7e 100644
+--- a/client_test.go
++++ b/client_test.go
+@@ -3,6 +3,7 @@ package connectip
+ import (
+ 	"context"
+ 	"crypto/tls"
++	"fmt"
+ 	"net"
+ 	"net/http"
+ 	"testing"
+@@ -94,3 +95,77 @@ func TestClientDatagramCheck(t *testing.T) {
+ 	)
+ 	require.ErrorContains(t, err, "connect-ip: server didn't enable datagrams")
+ }
++
++// Some servers (e.g. Cloudflare's MASQUE endpoint) accept Extended CONNECT
++// without advertising SETTINGS_ENABLE_CONNECT_PROTOCOL.
++func TestClientIgnoreExtendedConnect(t *testing.T) {
++	for _, ignore := range []bool{false, true} {
++		t.Run(fmt.Sprintf("ignore=%t", ignore), func(t *testing.T) {
++			conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
++			require.NoError(t, err)
++			defer conn.Close()
++			ln, err := quic.Listen(conn, tlsConf, &quic.Config{EnableDatagrams: true})
++			require.NoError(t, err)
++			defer ln.Close()
++
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++			serverErr := make(chan error, 1)
++			go func() {
++				sconn, err := ln.Accept(ctx)
++				if err != nil {
++					serverErr <- err
++					return
++				}
++				defer sconn.CloseWithError(0, "")
++				ctrl, err := sconn.OpenUniStream()
++				if err != nil {
++					serverErr <- err
++					return
++				}
++				// control stream with a SETTINGS frame enabling only HTTP Datagrams (0x33)
++				if _, err := ctrl.Write([]byte{0x00, 0x04, 0x02, 0x33, 0x01}); err != nil {
++					serverErr <- err
++					return
++				}
++				str, err := sconn.AcceptStream(ctx)
++				if err != nil {
++					serverErr <- err
++					return
++				}
++				// HEADERS frame with the QPACK static table entry for ":status: 200"
++				_, err = str.Write([]byte{0x01, 0x03, 0x00, 0x00, 0xc0 | 25})
++				serverErr <- err
++				<-ctx.Done()
++			}()
++
++			cconn, err := quic.DialAddr(
++				ctx,
++				conn.LocalAddr().String(),
++				&tls.Config{ServerName: "localhost", RootCAs: certPool, NextProtos: []string{http3.NextProtoH3}},
++				&quic.Config{EnableDatagrams: true},
++			)
++			require.NoError(t, err)
++			defer cconn.CloseWithError(0, "")
++			tr := &http3.Transport{EnableDatagrams: true}
++			defer tr.Close()
++
++			c, rsp, err := Dial(
++				ctx,
++				tr.NewClientConn(cconn),
++				uritemplate.MustNew("https://example.org/.well-known/masque/ip/"),
++				"cf-connect-ip",
++				http.Header{},
++				ignore,
++			)
++			if !ignore {
++				require.ErrorContains(t, err, "connect-ip: server didn't enable Extended CONNECT")
++				return
++			}
++			require.NoError(t, err)
++			defer c.Close()
++			require.Equal(t, http.StatusOK, rsp.StatusCode)
++			require.NoError(t, <-serverErr)
++		})
++	}
++}
 diff --git a/conn.go b/conn.go
-index 988cc5f8d272d3a6896402c7c51f1fbf4954a502..d5a711d4fb72e33b81801bf55a689f6de04a2010 100644
+index b001a2d3a69637b7d08d1f607fccf56e3f450d9c..807a4d5b9ad40655286e14b59575c4415a4c1660 100644
 --- a/conn.go
 +++ b/conn.go
 @@ -42,7 +42,7 @@ const (
@@ -11,50 +364,62 @@ index 988cc5f8d272d3a6896402c7c51f1fbf4954a502..d5a711d4fb72e33b81801bf55a689f6d
  	CancelRead(quic.StreamErrorCode)
  }
  
-@@ -256,21 +256,29 @@ func (c *Conn) writeToStream() error {
+@@ -207,9 +207,9 @@ func (c *Conn) Routes(ctx context.Context) ([]IPRoute, error) {
+ 
+ func (c *Conn) readFromStream() error {
+ 	defer c.str.Close()
+-	r := quicvarint.NewReader(c.str)
++	parser := http3.NewCapsuleParser(c.str)
+ 	for {
+-		t, cr, err := http3.ParseCapsule(r)
++		t, cr, err := parser.Next()
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -273,18 +273,24 @@ func (c *Conn) writeToStream() error {
  	}
  }
  
 -func (c *Conn) ReadPacket(b []byte, allowAny bool) (n int, err error) {
+-	packet, err := c.ReadPacketZeroCopy(allowAny)
+-	if err != nil {
+-		return 0, err
+-	}
+-	return copy(b, packet), nil
 +// ReadPacket reads an IP packet into b, truncating it if necessary.
 +func (c *Conn) ReadPacket(b []byte, allowAny bool) (int, error) {
 +	pkt, err := c.ReadPacketSlice(allowAny)
 +	return copy(b, pkt), err
+ }
+ 
+-// ReadPacketZeroCopy reads and validates an IP packet, returning a slice backed
+-// by the transport's receive buffer. The caller must finish using the returned
+-// packet before calling ReadPacketZeroCopy again.
++// ReadPacketZeroCopy reads and validates an IP packet without copying it.
++// It is equivalent to ReadPacketSlice, whose ownership guarantee is stronger
++// than this method's historical contract (the packet must not be used after
++// the next call).
+ func (c *Conn) ReadPacketZeroCopy(allowAny bool) ([]byte, error) {
++	return c.ReadPacketSlice(allowAny)
 +}
 +
 +// ReadPacketSlice reads an IP packet and transfers ownership of its bytes to
-+// the caller. The packet is not copied or truncated.
++// the caller. The packet is not copied or truncated. Its capacity is clipped to
++// its length, so appending to it never overwrites transport memory.
 +func (c *Conn) ReadPacketSlice(allowAny bool) ([]byte, error) {
  start:
  	data, err := c.str.ReceiveDatagram(context.Background())
  	if err != nil {
- 		select {
- 		case <-c.closeChan:
--			return 0, c.closeErr
-+			return nil, c.closeErr
- 		default:
--			return 0, err
-+			return nil, err
- 		}
- 	}
- 	contextID, n, err := quicvarint.Parse(data)
- 	if err != nil {
- 		// TODO: close connection
--		return 0, fmt.Errorf("connect-ip: malformed datagram: %w", err)
-+		return nil, fmt.Errorf("connect-ip: malformed datagram: %w", err)
- 	}
- 	if contextID != 0 {
- 		// Drop this datagram. We currently only support proxying of IP payloads.
-@@ -280,7 +288,7 @@ start:
+@@ -308,7 +314,7 @@ start:
  		log.Printf("dropping proxied packet: %s", err)
  		goto start
  	}
--	return copy(b, data[n:]), nil
+-	return data[n:], nil
 +	return data[n:len(data):len(data)], nil
  }
  
  func (c *Conn) handleIncomingProxiedPacket(data []byte, allowAny bool) error {
-@@ -360,13 +368,17 @@ func (c *Conn) handleIncomingProxiedPacket(data []byte, allowAny bool) error {
+@@ -388,38 +394,29 @@ func (c *Conn) handleIncomingProxiedPacket(data []byte, allowAny bool) error {
  // WritePacket writes an IP packet to the stream.
  // If sending the packet fails, it might return an ICMP packet.
  // It is the caller's responsibility to send the ICMP packet to the sender.
@@ -62,70 +427,68 @@ index 988cc5f8d272d3a6896402c7c51f1fbf4954a502..d5a711d4fb72e33b81801bf55a689f6d
  func (c *Conn) WritePacket(b []byte) (icmp []byte, err error) {
 -	data, err := c.composeDatagram(b)
 -	if err != nil {
--		log.Printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)
--		return nil, nil
-+	var prefix []byte
-+	if len(b) > 0 {
-+		if err := preparePacket(b); err != nil {
-+			log.Printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)
-+			return nil, nil
-+		}
-+		prefix = contextIDZero
++	if err := validateOutgoingPacket(b); err != nil {
+ 		log.Printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)
+ 		return nil, nil
  	}
+-	return c.sendComposedDatagram(data, b)
++	return c.sendPacket(contextIDZero, b)
+ }
+ 
+-// WritePacketBuffer writes an IP packet from buf[packetOffset:packetOffset+packetLen].
+-// If packetOffset leaves enough room for the DATAGRAM context ID, the packet is
+-// sent in place without allocating or copying the packet payload.
++// WritePacketBuffer writes the IP packet buf[packetOffset:packetOffset+packetLen].
++// The packet is sent without allocating or copying it into a staging buffer,
++// regardless of the headroom before packetOffset (which is left untouched).
++// Like WritePacket, it updates the TTL or Hop Limit in place and does not
++// retain buf.
+ func (c *Conn) WritePacketBuffer(buf []byte, packetOffset, packetLen int) (icmp []byte, err error) {
+ 	if packetOffset < 0 || packetLen < 0 || packetOffset+packetLen > len(buf) {
+ 		return nil, fmt.Errorf("connect-ip: invalid packet bounds")
+ 	}
+-	if packetOffset < len(contextIDZero) {
+-		return c.WritePacket(buf[packetOffset : packetOffset+packetLen])
+-	}
+-
+-	packet := buf[packetOffset : packetOffset+packetLen]
+-	if err := validateOutgoingPacket(packet); err != nil {
+-		log.Printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(packet), err)
+-		return nil, nil
+-	}
+-	copy(buf[packetOffset-len(contextIDZero):packetOffset], contextIDZero)
+-	data := buf[packetOffset-len(contextIDZero) : packetOffset+packetLen]
+-	return c.sendComposedDatagram(data, packet)
++	return c.WritePacket(buf[packetOffset : packetOffset+packetLen])
+ }
+ 
+-func (c *Conn) sendComposedDatagram(data, packet []byte) (icmp []byte, err error) {
 -	if err := c.str.SendDatagram(data); err != nil {
-+	if err := c.str.SendDatagramWithPrefix(prefix, b); err != nil {
++func (c *Conn) sendPacket(prefix, packet []byte) (icmp []byte, err error) {
++	if err := c.str.SendDatagramWithPrefix(prefix, packet); err != nil {
  		var errDTL *quic.DatagramTooLargeError
  		if errors.As(err, &errDTL) {
- 			icmpPacket, err := composeICMPTooLargePacket(b, minMTU)
-@@ -385,39 +397,33 @@ func (c *Conn) WritePacket(b []byte) (icmp []byte, err error) {
+ 			icmpPacket, err := composeICMPTooLargePacket(packet, minMTU)
+@@ -438,16 +435,7 @@ func (c *Conn) sendComposedDatagram(data, packet []byte) (icmp []byte, err error
  	return nil, nil
  }
  
 -func (c *Conn) composeDatagram(b []byte) ([]byte, error) {
-+func preparePacket(b []byte) error {
- 	// TODO: implement src, dst and ipproto checks
--	if len(b) == 0 {
--		return nil, nil
+-	if err := validateOutgoingPacket(b); err != nil {
+-		return nil, err
 -	}
- 	switch v := ipVersion(b); v {
- 	default:
--		return nil, fmt.Errorf("connect-ip: unknown IP versions: %d", v)
-+		return fmt.Errorf("connect-ip: unknown IP versions: %d", v)
- 	case 4:
- 		if len(b) < ipv4.HeaderLen {
--			return nil, fmt.Errorf("connect-ip: IPv4 packet too short")
-+			return fmt.Errorf("connect-ip: IPv4 packet too short")
- 		}
- 		ttl := b[8]
- 		if ttl <= 1 {
--			return nil, fmt.Errorf("connect-ip: datagram TTL too small: %d", ttl)
-+			return fmt.Errorf("connect-ip: datagram TTL too small: %d", ttl)
- 		}
- 		b[8]-- // decrement TTL
- 		// recalculate the checksum
- 		binary.BigEndian.PutUint16(b[10:12], calculateIPv4Checksum(([ipv4.HeaderLen]byte)(b[:ipv4.HeaderLen])))
- 	case 6:
- 		if len(b) < ipv6.HeaderLen {
--			return nil, fmt.Errorf("connect-ip: IPv6 packet too short")
-+			return fmt.Errorf("connect-ip: IPv6 packet too short")
- 		}
- 		hopLimit := b[7]
- 		if hopLimit <= 1 {
--			return nil, fmt.Errorf("connect-ip: datagram Hop Limit too small: %d", hopLimit)
-+			return fmt.Errorf("connect-ip: datagram Hop Limit too small: %d", hopLimit)
- 		}
- 		b[7]-- // Decrement Hop Limit
- 	}
 -	data := make([]byte, 0, len(contextIDZero)+len(b))
 -	data = append(data, contextIDZero...)
 -	data = append(data, b...)
 -	return data, nil
-+	return nil
- }
- 
- func (c *Conn) Close() error {
+-}
+-
++// validateOutgoingPacket validates b and decrements its TTL or Hop Limit in place.
+ func validateOutgoingPacket(b []byte) error {
+ 	// TODO: implement src, dst and ipproto checks
+ 	if len(b) == 0 {
 diff --git a/conn_test.go b/conn_test.go
-index a058f3d4b28958fc84cb56945d23fc9763631147..d52af12835515974a6867659a2bd4f468b81514b 100644
+index 1ef92df8c6811f1888cf27df13b1fecd98aac915..97b832466d1a4c2304c54be28b459139bf32479a 100644
 --- a/conn_test.go
 +++ b/conn_test.go
 @@ -2,6 +2,8 @@ package connectip
@@ -137,13 +500,14 @@ index a058f3d4b28958fc84cb56945d23fc9763631147..d52af12835515974a6867659a2bd4f46
  	"net"
  	"net/netip"
  	"testing"
-@@ -23,9 +25,10 @@ var ipv6Header = []byte{
+@@ -23,10 +25,10 @@ var ipv6Header = []byte{
  }
  
  type mockStream struct {
 -	reading         []byte
 -	toRead          <-chan []byte
 -	sendDatagramErr error
+-	sentDatagram    []byte
 +	reading      []byte
 +	toRead       <-chan []byte
 +	datagrams    <-chan []byte
@@ -151,17 +515,19 @@ index a058f3d4b28958fc84cb56945d23fc9763631147..d52af12835515974a6867659a2bd4f46
  }
  
  var _ http3Stream = &mockStream{}
-@@ -47,10 +50,88 @@ func (m *mockStream) Context() context.Context          { return context.Backgro
+@@ -48,13 +50,88 @@ func (m *mockStream) Context() context.Context          { return context.Backgro
  func (m *mockStream) SetWriteDeadline(time.Time) error  { return nil }
  func (m *mockStream) SetReadDeadline(time.Time) error   { return nil }
  func (m *mockStream) SetDeadline(time.Time) error       { return nil }
--func (m *mockStream) SendDatagram(data []byte) error    { return m.sendDatagramErr }
+-func (m *mockStream) SendDatagram(data []byte) error {
+-	m.sentDatagram = data
+-	return m.sendDatagramErr
 +func (m *mockStream) SendDatagramWithPrefix(prefix, payload []byte) error {
 +	if m.sendDatagram != nil {
 +		return m.sendDatagram(prefix, payload)
 +	}
 +	return nil
-+}
+ }
  func (m *mockStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 -	<-ctx.Done()
 -	return nil, ctx.Err()
@@ -220,11 +586,6 @@ index a058f3d4b28958fc84cb56945d23fc9763631147..d52af12835515974a6867659a2bd4f46
 +			calls := 0
 +			c := &Conn{str: &mockStream{sendDatagram: func(prefix, payload []byte) error {
 +				calls++
-+				if len(tc.packet) == 0 {
-+					require.Empty(t, prefix)
-+					require.Empty(t, payload)
-+					return nil
-+				}
 +				require.Equal(t, []byte{0}, prefix)
 +				require.Len(t, payload, len(tc.packet))
 +				require.Same(t, &tc.packet[0], &payload[0])
@@ -237,13 +598,18 @@ index a058f3d4b28958fc84cb56945d23fc9763631147..d52af12835515974a6867659a2bd4f46
 +			icmp, err := c.WritePacket(tc.packet)
 +			require.NoError(t, err)
 +			require.Nil(t, icmp)
-+			require.Equal(t, 1, calls)
++			if len(tc.packet) == 0 {
++				// Empty packets are dropped rather than sent without a Context ID.
++				require.Zero(t, calls)
++			} else {
++				require.Equal(t, 1, calls)
++			}
 +		})
 +	}
  }
  
  func TestIncomingDatagrams(t *testing.T) {
-@@ -235,15 +316,13 @@ func FuzzIncomingDatagram(f *testing.F) {
+@@ -239,15 +316,13 @@ func FuzzIncomingDatagram(f *testing.F) {
  
  func TestSendingDatagrams(t *testing.T) {
  	t.Run("invalid IP version", func(t *testing.T) {
@@ -251,7 +617,7 @@ index a058f3d4b28958fc84cb56945d23fc9763631147..d52af12835515974a6867659a2bd4f46
  		data := make([]byte, 20)
  		data[0] = 5 << 4 // IPv5
 -		_, err := conn.composeDatagram(data)
-+		err := preparePacket(data)
++		err := validateOutgoingPacket(data)
  		require.ErrorContains(t, err, "connect-ip: unknown IP versions: 5")
  	})
  
@@ -260,20 +626,74 @@ index a058f3d4b28958fc84cb56945d23fc9763631147..d52af12835515974a6867659a2bd4f46
  		data, err := (&ipv4.Header{
  			Src:      net.IPv4(1, 2, 3, 4),
  			Dst:      net.IPv4(159, 70, 42, 98),
-@@ -251,19 +330,18 @@ func TestSendingDatagrams(t *testing.T) {
+@@ -255,19 +330,20 @@ func TestSendingDatagrams(t *testing.T) {
  			Checksum: 89,
  		}).Marshal()
  		require.NoError(t, err)
 -		_, err = conn.composeDatagram(data[:ipv4.HeaderLen-1])
-+		err = preparePacket(data[:ipv4.HeaderLen-1])
++		err = validateOutgoingPacket(data[:ipv4.HeaderLen-1])
  		require.ErrorContains(t, err, "connect-ip: IPv4 packet too short")
  	})
  
  	t.Run("IPv6 packet too short", func(t *testing.T) {
 -		conn := newProxiedConn(&mockStream{})
 -		_, err := conn.composeDatagram(ipv6Header[:ipv6.HeaderLen-1])
-+		err := preparePacket(ipv6Header[:ipv6.HeaderLen-1])
++		err := validateOutgoingPacket(ipv6Header[:ipv6.HeaderLen-1])
  		require.ErrorContains(t, err, "connect-ip: IPv6 packet too short")
+ 	})
+ 
+-	t.Run("buffer headroom sends in place", func(t *testing.T) {
+-		str := &mockStream{}
+-		conn := newProxiedConn(str)
++	t.Run("empty packet", func(t *testing.T) {
++		require.ErrorContains(t, validateOutgoingPacket(nil), "connect-ip: empty packet")
++	})
++
++	t.Run("packet buffer sends in place", func(t *testing.T) {
+ 		packet, err := (&ipv4.Header{
+ 			Version:  4,
+ 			Len:      20,
+@@ -278,19 +354,40 @@ func TestSendingDatagrams(t *testing.T) {
+ 		}).Marshal()
+ 		require.NoError(t, err)
+ 
+-		buf := make([]byte, len(contextIDZero)+len(packet))
+-		copy(buf[len(contextIDZero):], packet)
+-		icmp, err := conn.WritePacketBuffer(buf, len(contextIDZero), len(packet))
+-		require.NoError(t, err)
+-		require.Nil(t, icmp)
+-		require.Equal(t, contextIDZero, str.sentDatagram[:len(contextIDZero)])
+-		require.Equal(t, byte(63), str.sentDatagram[len(contextIDZero)+8])
+-		require.Same(t, &buf[0], &str.sentDatagram[0])
++		for _, headroom := range []int{0, len(contextIDZero), 4} {
++			buf := make([]byte, headroom+len(packet)+3)
++			copy(buf[headroom:], packet)
++			var calls int
++			conn := &Conn{str: &mockStream{sendDatagram: func(prefix, payload []byte) error {
++				calls++
++				require.Equal(t, contextIDZero, prefix)
++				require.Len(t, payload, len(packet))
++				require.Equal(t, byte(63), payload[8])
++				require.Same(t, &buf[headroom], &payload[0])
++				return nil
++			}}}
++			icmp, err := conn.WritePacketBuffer(buf, headroom, len(packet))
++			require.NoError(t, err)
++			require.Nil(t, icmp)
++			require.Equal(t, 1, calls)
++		}
++	})
++
++	t.Run("packet buffer bounds", func(t *testing.T) {
++		conn := &Conn{str: &mockStream{sendDatagram: func([]byte, []byte) error {
++			t.Fatal("unexpected datagram")
++			return nil
++		}}}
++		buf := make([]byte, 20)
++		for _, bounds := range [][2]int{{-1, 1}, {0, -1}, {1, 20}} {
++			_, err := conn.WritePacketBuffer(buf, bounds[0], bounds[1])
++			require.ErrorContains(t, err, "connect-ip: invalid packet bounds")
++		}
  	})
  }
  
@@ -284,105 +704,120 @@ index a058f3d4b28958fc84cb56945d23fc9763631147..d52af12835515974a6867659a2bd4f46
  	data, err := (&ipv4.Header{
  		Version:  4,
 diff --git a/go.mod b/go.mod
-index edfa644093fccdfdf3bb7fb695ac41648f2bdfc4..0a85ab06433f53f2666049e7fb7d36a7fdd11ec1 100644
+index e4e1da523dafcac3c07a34b7315794a7f9da7ba9..78744e6846a7f2d605eded49477cc54f1d9f54d7 100644
 --- a/go.mod
 +++ b/go.mod
-@@ -1,27 +1,24 @@
+@@ -1,22 +1,21 @@
  module github.com/Diniboy1123/connect-ip-go
  
--go 1.23
-+go 1.24.0
+-go 1.24
++go 1.26.0
  
  require (
- 	github.com/dunglas/httpsfv v1.0.2
--	github.com/quic-go/quic-go v0.53.0
--	github.com/stretchr/testify v1.9.0
-+	github.com/quic-go/quic-go v0.59.0
-+	github.com/stretchr/testify v1.11.1
+-	github.com/dunglas/httpsfv v1.0.2
+-	github.com/quic-go/quic-go v0.59.0
+-	github.com/stretchr/testify v1.11.1
++	github.com/dunglas/httpsfv v1.1.0
++	github.com/quic-go/quic-go v0.66.0
++	github.com/stretchr/testify v1.12.1
  	github.com/yosida95/uritemplate/v3 v3.0.2
--	golang.org/x/net v0.28.0
-+	golang.org/x/net v0.43.0
+-	golang.org/x/net v0.43.0
++	golang.org/x/net v0.56.0
  )
  
  require (
- 	github.com/davecgh/go-spew v1.1.1 // indirect
--	github.com/kr/pretty v0.3.1 // indirect
-+	github.com/kr/text v0.2.0 // indirect
- 	github.com/pmezard/go-difflib v1.0.0 // indirect
--	github.com/quic-go/qpack v0.5.1 // indirect
--	go.uber.org/mock v0.5.0 // indirect
--	golang.org/x/crypto v0.26.0 // indirect
--	golang.org/x/mod v0.18.0 // indirect
--	golang.org/x/sync v0.8.0 // indirect
--	golang.org/x/sys v0.23.0 // indirect
--	golang.org/x/text v0.17.0 // indirect
--	golang.org/x/tools v0.22.0 // indirect
--	gopkg.in/check.v1 v1.0.0-20180628173108-788fd7840127 // indirect
-+	github.com/quic-go/qpack v0.6.0 // indirect
-+	golang.org/x/crypto v0.41.0 // indirect
-+	golang.org/x/sys v0.35.0 // indirect
-+	golang.org/x/text v0.28.0 // indirect
- 	gopkg.in/yaml.v3 v3.0.1 // indirect
+-	github.com/davecgh/go-spew v1.1.1 // indirect
+-	github.com/kr/text v0.2.0 // indirect
+-	github.com/pmezard/go-difflib v1.0.0 // indirect
+ 	github.com/quic-go/qpack v0.6.0 // indirect
+-	golang.org/x/crypto v0.41.0 // indirect
+-	golang.org/x/sys v0.35.0 // indirect
+-	golang.org/x/text v0.28.0 // indirect
+-	gopkg.in/yaml.v3 v3.0.1 // indirect
++	go.yaml.in/yaml/v3 v3.0.5 // indirect
++	golang.org/x/crypto v0.54.0 // indirect
++	golang.org/x/sys v0.47.0 // indirect
++	golang.org/x/text v0.40.0 // indirect
  )
 +
 +replace github.com/quic-go/quic-go => ../quic-go
 diff --git a/go.sum b/go.sum
-index 0b3983e42672d6022d2ca578851198887b7c185a..10f9e5cc67592b5554cef067fab94bc20cab74d9 100644
+index 31e603a6d244b901ebcc327598734f2bb4a0eab7..c3bb3bacb0d67bd8070d1d2bb8b313a6389ce7fe 100644
 --- a/go.sum
 +++ b/go.sum
-@@ -7,37 +7,28 @@ github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
- github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
- github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=
- github.com/kr/text v0.2.0/go.mod h1:eLer722TekiGuMkidMxC/pM04lWEeraHUUmBw8l2grE=
--github.com/pkg/diff v0.0.0-20210226163009-20ebb0f2a09e/go.mod h1:pJLUxLENpZxwdsKMEsNbx1VGcRFpLqf3715MtcvvzbA=
- github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
- github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
--github.com/quic-go/qpack v0.5.1 h1:giqksBPnT/HDtZ6VhtFKgoLOWmlyo9Ei6u9PqzIMbhI=
--github.com/quic-go/qpack v0.5.1/go.mod h1:+PC4XFrEskIVkcLzpEkbLqq1uCoxPhQuvK5rH1ZgaEg=
--github.com/quic-go/quic-go v0.53.0 h1:QHX46sISpG2S03dPeZBgVIZp8dGagIaiu2FiVYvpCZI=
--github.com/quic-go/quic-go v0.53.0/go.mod h1:e68ZEaCdyviluZmy44P6Iey98v/Wfz6HCjQEm+l8zTY=
--github.com/rogpeppe/go-internal v1.9.0 h1:73kH8U+JUqXU8lRuOHeVHaa/SZPifC7BkcraZVejAe8=
--github.com/rogpeppe/go-internal v1.9.0/go.mod h1:WtVeX8xhTBvf0smdhujwtBcq4Qrzq/fJaraNFVN+nFs=
--github.com/stretchr/testify v1.9.0 h1:HtqpIVDClZ4nwg75+f6Lvsy/wHu+3BoSGCbBAcpTsTg=
--github.com/stretchr/testify v1.9.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
-+github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
-+github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
-+github.com/rogpeppe/go-internal v1.10.0 h1:TMyTOH3F/DB16zRVcYyreMH6GnZZrwQVAoYjRBZyWFQ=
-+github.com/rogpeppe/go-internal v1.10.0/go.mod h1:UQnix2H7Ngw/k4C5ijL5+65zddjncjaFoBhdsK/akog=
-+github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
-+github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
+@@ -1,36 +1,22 @@
+-github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
+-github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
+-github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+-github.com/dunglas/httpsfv v1.0.2 h1:iERDp/YAfnojSDJ7PW3dj1AReJz4MrwbECSSE59JWL0=
+-github.com/dunglas/httpsfv v1.0.2/go.mod h1:zID2mqw9mFsnt7YC3vYQ9/cjq30q41W+1AnDwH8TiMg=
+-github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
+-github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
+-github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=
+-github.com/kr/text v0.2.0/go.mod h1:eLer722TekiGuMkidMxC/pM04lWEeraHUUmBw8l2grE=
+-github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
+-github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
++github.com/dunglas/httpsfv v1.1.0 h1:Jw76nAyKWKZKFrpMMcL76y35tOpYHqQPzHQiwDvpe54=
++github.com/dunglas/httpsfv v1.1.0/go.mod h1:zID2mqw9mFsnt7YC3vYQ9/cjq30q41W+1AnDwH8TiMg=
++github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=
++github.com/quic-go/go-ossfuzz-seeds v0.1.0/go.mod h1:3IOHRbJIc+L6YKMwfDtJAM9Vj9k0YY4muhuyUYk5tbk=
+ github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
+ github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
+-github.com/quic-go/quic-go v0.59.0 h1:OLJkp1Mlm/aS7dpKgTc6cnpynnD2Xg7C1pwL6vy/SAw=
+-github.com/quic-go/quic-go v0.59.0/go.mod h1:upnsH4Ju1YkqpLXC305eW3yDZ4NfnNbmQRCMWS58IKU=
+-github.com/rogpeppe/go-internal v1.10.0 h1:TMyTOH3F/DB16zRVcYyreMH6GnZZrwQVAoYjRBZyWFQ=
+-github.com/rogpeppe/go-internal v1.10.0/go.mod h1:UQnix2H7Ngw/k4C5ijL5+65zddjncjaFoBhdsK/akog=
+-github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
+-github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
++github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
++github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
  github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
  github.com/yosida95/uritemplate/v3 v3.0.2/go.mod h1:ILOh0sOhIJR3+L/8afwt/kE++YT040gmv5BQTMR2HP4=
--go.uber.org/mock v0.5.0 h1:KAMbZvZPyBPWgD14IrIQ38QCyjwpvVVV6K/bHl1IwQU=
--go.uber.org/mock v0.5.0/go.mod h1:ge71pBPLYDk7QIi1LupWxdAykm7KIEFchiOqd6z7qMM=
--golang.org/x/crypto v0.26.0 h1:RrRspgV4mU+YwB4FYnuBoKsUapNIL5cohGAmSH3azsw=
--golang.org/x/crypto v0.26.0/go.mod h1:GY7jblb9wI+FOo5y8/S2oY4zWP07AkOJ4+jxCqdqn54=
--golang.org/x/mod v0.18.0 h1:5+9lSbEzPSdWkH32vYPBwEpX8KwDbM52Ud9xBUvNlb0=
--golang.org/x/mod v0.18.0/go.mod h1:hTbmBsO62+eylJbnUtE2MGJUyE7QWk4xUqPFrRgJ+7c=
--golang.org/x/net v0.28.0 h1:a9JDOJc5GMUJ0+UDqmLT86WiEy7iWyIhz8gz8E4e5hE=
--golang.org/x/net v0.28.0/go.mod h1:yqtgsTWOOnlGLG9GFRrK3++bGOUEkNBoHZc8MEDWPNg=
--golang.org/x/sync v0.8.0 h1:3NFvSEYkUoMifnESzZl15y791HH1qU2xm6eCJU5ZPXQ=
--golang.org/x/sync v0.8.0/go.mod h1:Czt+wKu1gCyEFDUtn0jG5QVvpJ6rzVqr5aXyt9drQfk=
--golang.org/x/sys v0.23.0 h1:YfKFowiIMvtgl1UERQoTPPToxltDeZfbj4H7dVUCwmM=
--golang.org/x/sys v0.23.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
--golang.org/x/text v0.17.0 h1:XtiM5bkSOt+ewxlOE/aE/AKEHibwj/6gvWMl9Rsh0Qc=
--golang.org/x/text v0.17.0/go.mod h1:BuEKDfySbSR4drPmRPG/7iBdf8hvFMuRexcpahXilzY=
--golang.org/x/tools v0.22.0 h1:gqSGLZqv+AI9lIQzniJ0nZDRG5GBPsSi+DRNHWNz6yA=
--golang.org/x/tools v0.22.0/go.mod h1:aCwcsjqvq7Yqt6TNyX7QMU2enbQ/Gt0bo6krSeEri+c=
-+go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=
-+go.uber.org/mock v0.5.2/go.mod h1:wLlUxC2vVTPTaE3UD51E0BGOAElKrILxhVSDYQLld5o=
-+golang.org/x/crypto v0.41.0 h1:WKYxWedPGCTVVl5+WHSSrOBT0O8lx32+zxmHxijgXp4=
-+golang.org/x/crypto v0.41.0/go.mod h1:pO5AFd7FA68rFak7rOAGVuygIISepHftHnr8dr6+sUc=
-+golang.org/x/net v0.43.0 h1:lat02VYK2j4aLzMzecihNvTlJNQUq316m2Mr9rnM6YE=
-+golang.org/x/net v0.43.0/go.mod h1:vhO1fvI4dGsIjh73sWfUVjj3N7CA9WkKJNQm2svM6Jg=
-+golang.org/x/sys v0.35.0 h1:vz1N37gP5bs89s7He8XuIYXpyY0+QlsKmzipCbUtyxI=
-+golang.org/x/sys v0.35.0/go.mod h1:BJP2sWEmIv4KK5OTEluFJCKSidICx8ciO85XgH3Ak8k=
-+golang.org/x/text v0.28.0 h1:rhazDwis8INMIwQ4tpjLDzUhx6RlXqZNPEM0huQojng=
-+golang.org/x/text v0.28.0/go.mod h1:U8nCwOR8jO/marOQ0QbDiOngZVEBB7MAiitBuMjXiNU=
- gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
--gopkg.in/check.v1 v1.0.0-20180628173108-788fd7840127 h1:qIbj1fsPNlZgppZ+VLlY7N33q108Sa+fhmuc+sWQYwY=
--gopkg.in/check.v1 v1.0.0-20180628173108-788fd7840127/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
-+gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c h1:Hei/4ADfdWqJk1ZMxUNpqntNwaWcugrBjAiHlqqRiVk=
-+gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c/go.mod h1:JHkPIbrfpd72SG/EVd6muEfDQjcINNoR0C8j2r3qZ4Q=
- gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
- gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+ go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=
+ go.uber.org/mock v0.5.2/go.mod h1:wLlUxC2vVTPTaE3UD51E0BGOAElKrILxhVSDYQLld5o=
+-golang.org/x/crypto v0.41.0 h1:WKYxWedPGCTVVl5+WHSSrOBT0O8lx32+zxmHxijgXp4=
+-golang.org/x/crypto v0.41.0/go.mod h1:pO5AFd7FA68rFak7rOAGVuygIISepHftHnr8dr6+sUc=
+-golang.org/x/net v0.43.0 h1:lat02VYK2j4aLzMzecihNvTlJNQUq316m2Mr9rnM6YE=
+-golang.org/x/net v0.43.0/go.mod h1:vhO1fvI4dGsIjh73sWfUVjj3N7CA9WkKJNQm2svM6Jg=
+-golang.org/x/sys v0.35.0 h1:vz1N37gP5bs89s7He8XuIYXpyY0+QlsKmzipCbUtyxI=
+-golang.org/x/sys v0.35.0/go.mod h1:BJP2sWEmIv4KK5OTEluFJCKSidICx8ciO85XgH3Ak8k=
+-golang.org/x/text v0.28.0 h1:rhazDwis8INMIwQ4tpjLDzUhx6RlXqZNPEM0huQojng=
+-golang.org/x/text v0.28.0/go.mod h1:U8nCwOR8jO/marOQ0QbDiOngZVEBB7MAiitBuMjXiNU=
+-gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+-gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c h1:Hei/4ADfdWqJk1ZMxUNpqntNwaWcugrBjAiHlqqRiVk=
+-gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c/go.mod h1:JHkPIbrfpd72SG/EVd6muEfDQjcINNoR0C8j2r3qZ4Q=
+-gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
+-gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
++go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
++go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
++golang.org/x/crypto v0.54.0 h1:YLIA59K4fiNzHzjnZt2tUJQjQtUWfWbeHBqKtk3eScw=
++golang.org/x/crypto v0.54.0/go.mod h1:KWL8ny2AZdGR2cWmzeHrp2azQPGogOv+HeQaVEXC2dk=
++golang.org/x/net v0.56.0 h1:Rw8j/hFzGvJUZwNBXnAtf5sVDVt+65SK2C7IxCxZt5o=
++golang.org/x/net v0.56.0/go.mod h1:D3Ku6r+V6JROoZK144D2XfMHFcMq/0zSfLelVTCFKec=
++golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
++golang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
++golang.org/x/text v0.40.0 h1:Ub2Z6/xjgF1WrYQz2nuITOEegKFtiIy+rieRJ5lHZKs=
++golang.org/x/text v0.40.0/go.mod h1:hpnzDAfGV753zIKo+wk3u1bVKCGPbrnF7+7LBF/UHVY=
+diff --git a/proxy.go b/proxy.go
+index 2e24715c18271e4597be54a2479b818883876c8c..9c76f72e49df70e3ddbdeffd6c2219e2e2a9491c 100644
+--- a/proxy.go
++++ b/proxy.go
+@@ -1,6 +1,7 @@
+ package connectip
+ 
+ import (
++	"fmt"
+ 	"net/http"
+ 
+ 	"github.com/quic-go/quic-go/http3"
+@@ -14,6 +15,10 @@ type Proxy struct{}
+ func (s *Proxy) Proxy(w http.ResponseWriter, _ *Request) (*Conn, error) {
+ 	w.Header().Set(http3.CapsuleProtocolHeader, capsuleProtocolHeaderValue)
+ 	w.WriteHeader(http.StatusOK)
++	// Since quic-go v0.6x, HTTPStream no longer sends the response header.
++	if err := http.NewResponseController(w).Flush(); err != nil {
++		return nil, fmt.Errorf("connect-ip: failed to send response: %w", err)
++	}
+ 
+ 	str := w.(http3.HTTPStreamer).HTTPStream()
+ 	return newProxiedConn(str), nil

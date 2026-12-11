@@ -2,19 +2,21 @@ package quic
 
 import (
 	"net"
+	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/synctest"
+	"github.com/quic-go/quic-go/internal/udp"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
 
-func getPacketWithContents(b []byte) *packetBuffer {
-	buf := getPacketBuffer()
+func getPacketWithContents(b []byte) *udp.PacketBuffer {
+	buf := udp.GetPacketBuffer()
 	buf.Data = buf.Data[:len(b)]
 	copy(buf.Data, b)
 	return buf
@@ -196,6 +198,11 @@ func TestSendQueueSendProbe(t *testing.T) {
 	q := newSendQueue(c)
 
 	addr := &net.UDPAddr{IP: net.IPv4(42, 42, 42, 42), Port: 42}
-	c.EXPECT().WriteTo([]byte("foobar"), addr)
-	q.SendProbe(getPacketWithContents([]byte("foobar")), addr)
+	localAddr := netip.MustParseAddr("43.43.43.43")
+	c.EXPECT().WriteTo([]byte("foobar"), addr, udp.PacketInfo{
+		Addr: localAddr,
+	})
+	q.SendProbe(getPacketWithContents([]byte("foobar")), addr, udp.PacketInfo{
+		Addr: localAddr,
+	})
 }

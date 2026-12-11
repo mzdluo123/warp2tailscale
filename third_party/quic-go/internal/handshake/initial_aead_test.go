@@ -2,6 +2,7 @@ package handshake
 
 import (
 	"bytes"
+	"crypto/fips140"
 	"crypto/rand"
 	"testing"
 
@@ -9,6 +10,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func computeInitialSecretsForTest(connID protocol.ConnectionID, v protocol.Version) (clientSecret, serverSecret []byte) {
+	// Match NewInitialAEAD's FIPS exemption for deriving Initial secrets from a public connection ID.
+	fips140.WithoutEnforcement(func() {
+		clientSecret, serverSecret = computeSecrets(connID, v)
+	})
+	return
+}
 
 func TestComputeClientKeyAndIV(t *testing.T) {
 	connID := protocol.ParseConnectionID(splitHexString(t, "0x8394c8f03e515708"))
@@ -38,7 +47,7 @@ func TestComputeClientKeyAndIV(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			clientSecret, _ := computeSecrets(connID, tt.version)
+			clientSecret, _ := computeInitialSecretsForTest(connID, tt.version)
 			require.Equal(t, tt.expectedClientSecret, clientSecret)
 			key, iv := computeInitialKeyAndIV(clientSecret, tt.version)
 			require.Equal(t, tt.expectedKey, key)
@@ -75,7 +84,7 @@ func TestComputeServerKeyAndIV(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, serverSecret := computeSecrets(connID, tt.version)
+			_, serverSecret := computeInitialSecretsForTest(connID, tt.version)
 			require.Equal(t, tt.expectedServerSecret, serverSecret)
 			key, iv := computeInitialKeyAndIV(serverSecret, tt.version)
 			require.Equal(t, tt.expectedKey, key)
@@ -207,7 +216,7 @@ func TestInitialAEADFailsWithDifferentConnectionIDs(t *testing.T) {
 
 			clientMessage := clientSealer.Seal(nil, []byte("foobar"), 42, []byte("aad"))
 			_, err := serverOpener.Open(nil, clientMessage, 42, []byte("aad"))
-			require.Equal(t, ErrDecryptionFailed, err)
+			require.ErrorIs(t, err, ErrDecryptionFailed)
 		})
 	}
 }
@@ -272,21 +281,33 @@ func BenchmarkInitialAEAD(b *testing.B) {
 
 	b.ResetTimer()
 	b.Run("opening 100 bytes", func(b *testing.B) {
-		benchmarkOpen(b, serverOpener, clientSealer.Seal(nil, packetData[:100], 42, hdr), hdr)
+		sealer, _ := NewInitialAEAD(connectionID, protocol.PerspectiveClient, protocol.Version1)
+		_, opener := NewInitialAEAD(connectionID, protocol.PerspectiveServer, protocol.Version1)
+		benchmarkOpen(b, opener, sealer.Seal(nil, packetData[:100], 42, hdr), 42, hdr)
 	})
-	b.Run("opening 1200 bytes", func(b *testing.B) { benchmarkOpen(b, serverOpener, msg, hdr) })
+	b.Run("opening 1200 bytes", func(b *testing.B) {
+		sealer, _ := NewInitialAEAD(connectionID, protocol.PerspectiveClient, protocol.Version1)
+		_, opener := NewInitialAEAD(connectionID, protocol.PerspectiveServer, protocol.Version1)
+		benchmarkOpen(b, opener, sealer.Seal(nil, packetData, 42, hdr), 42, hdr)
+	})
 
-	b.Run("sealing 100 bytes", func(b *testing.B) { benchmarkSeal(b, clientSealer, packetData[:100], hdr) })
-	b.Run("sealing 1200 bytes", func(b *testing.B) { benchmarkSeal(b, clientSealer, packetData, hdr) })
+	b.Run("sealing 100 bytes", func(b *testing.B) {
+		sealer, _ := NewInitialAEAD(connectionID, protocol.PerspectiveClient, protocol.Version1)
+		benchmarkSeal(b, sealer, packetData[:100], hdr)
+	})
+	b.Run("sealing 1200 bytes", func(b *testing.B) {
+		sealer, _ := NewInitialAEAD(connectionID, protocol.PerspectiveClient, protocol.Version1)
+		benchmarkSeal(b, sealer, packetData, hdr)
+	})
 }
 
-func benchmarkOpen(b *testing.B, aead LongHeaderOpener, msg, hdr []byte) {
+func benchmarkOpen(b *testing.B, aead LongHeaderOpener, msg []byte, pn protocol.PacketNumber, hdr []byte) {
 	b.ReportAllocs()
 	dst := make([]byte, 0, 1500)
 
 	for b.Loop() {
 		dst = dst[:0]
-		if _, err := aead.Open(dst, msg, 42, hdr); err != nil {
+		if _, err := aead.Open(dst, msg, pn, hdr); err != nil {
 			b.Fatalf("opening failed: %s", err)
 		}
 	}

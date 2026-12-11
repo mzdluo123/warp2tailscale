@@ -46,13 +46,20 @@ func Dial(ctx context.Context, conn *http3.ClientConn, template *uritemplate.Tem
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect-ip: failed to open request stream: %w", err)
 	}
-	if err := rstr.SendRequestHeader(&http.Request{
+	req := &http.Request{
 		Method: http.MethodConnect,
 		Proto:  requestProtocol,
 		Host:   u.Host,
 		Header: headers,
 		URL:    u,
-	}); err != nil {
+	}
+	sendRequestHeader := rstr.SendRequestHeader
+	if ignoreExtendedConnect {
+		// quic-go refuses Extended CONNECT unless the server's SETTINGS enabled it,
+		// but some servers (e.g. Cloudflare's MASQUE endpoint) don't advertise it.
+		sendRequestHeader = rstr.SendRequestHeaderIgnoringExtendedConnectSetting
+	}
+	if err := sendRequestHeader(req); err != nil {
 		return nil, nil, fmt.Errorf("connect-ip: failed to send request: %w", err)
 	}
 	// TODO: optimistically return the connection

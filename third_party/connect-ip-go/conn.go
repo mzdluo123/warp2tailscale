@@ -61,6 +61,8 @@ type Conn struct {
 	str    http3Stream
 	writes chan writeCapsule
 
+	supportsControlCapsules bool
+
 	assignedAddressNotify chan struct{}
 	availableRoutesNotify chan struct{}
 
@@ -75,35 +77,46 @@ type Conn struct {
 }
 
 func newProxiedConn(str http3Stream) *Conn {
+	return newConn(str, true)
+}
+
+func newDatagramOnlyConn(str http3Stream) *Conn {
+	return newConn(str, false)
+}
+
+func newConn(str http3Stream, supportsControlCapsules bool) *Conn {
 	c := &Conn{
-		str:                   str,
-		writes:                make(chan writeCapsule),
-		assignedAddressNotify: make(chan struct{}, 1),
-		availableRoutesNotify: make(chan struct{}, 1),
-		closeChan:             make(chan struct{}),
+		str:                     str,
+		writes:                  make(chan writeCapsule),
+		supportsControlCapsules: supportsControlCapsules,
+		assignedAddressNotify:   make(chan struct{}, 1),
+		availableRoutesNotify:   make(chan struct{}, 1),
+		closeChan:               make(chan struct{}),
 	}
-	go func() {
-		if err := c.readFromStream(); err != nil {
-			log.Printf("handling stream failed: %v", err)
-			c.mu.Lock()
-			if c.closeErr == nil {
-				c.closeErr = &CloseError{Remote: true}
-				close(c.closeChan)
+	if supportsControlCapsules {
+		go func() {
+			if err := c.readFromStream(); err != nil {
+				log.Printf("handling stream failed: %v", err)
+				c.mu.Lock()
+				if c.closeErr == nil {
+					c.closeErr = &CloseError{Remote: true}
+					close(c.closeChan)
+				}
+				c.mu.Unlock()
 			}
-			c.mu.Unlock()
-		}
-	}()
-	go func() {
-		if err := c.writeToStream(); err != nil {
-			log.Printf("writing to stream failed: %v", err)
-			c.mu.Lock()
-			if c.closeErr == nil {
-				c.closeErr = &CloseError{Remote: true}
-				close(c.closeChan)
+		}()
+		go func() {
+			if err := c.writeToStream(); err != nil {
+				log.Printf("writing to stream failed: %v", err)
+				c.mu.Lock()
+				if c.closeErr == nil {
+					c.closeErr = &CloseError{Remote: true}
+					close(c.closeChan)
+				}
+				c.mu.Unlock()
 			}
-			c.mu.Unlock()
-		}
-	}()
+		}()
+	}
 	return c
 }
 
@@ -137,6 +150,10 @@ func (c *Conn) AssignAddresses(ctx context.Context, prefixes []netip.Prefix) err
 }
 
 func (c *Conn) sendCapsule(ctx context.Context, capsule appendable) error {
+	if !c.supportsControlCapsules {
+		return errors.New("connect-ip: control capsules are not supported by this transport")
+	}
+
 	res := make(chan error, 1)
 	select {
 	case c.writes <- writeCapsule{
@@ -190,9 +207,9 @@ func (c *Conn) Routes(ctx context.Context) ([]IPRoute, error) {
 
 func (c *Conn) readFromStream() error {
 	defer c.str.Close()
-	r := quicvarint.NewReader(c.str)
+	parser := http3.NewCapsuleParser(c.str)
 	for {
-		t, cr, err := http3.ParseCapsule(r)
+		t, cr, err := parser.Next()
 		if err != nil {
 			return err
 		}
@@ -262,8 +279,17 @@ func (c *Conn) ReadPacket(b []byte, allowAny bool) (int, error) {
 	return copy(b, pkt), err
 }
 
+// ReadPacketZeroCopy reads and validates an IP packet without copying it.
+// It is equivalent to ReadPacketSlice, whose ownership guarantee is stronger
+// than this method's historical contract (the packet must not be used after
+// the next call).
+func (c *Conn) ReadPacketZeroCopy(allowAny bool) ([]byte, error) {
+	return c.ReadPacketSlice(allowAny)
+}
+
 // ReadPacketSlice reads an IP packet and transfers ownership of its bytes to
-// the caller. The packet is not copied or truncated.
+// the caller. The packet is not copied or truncated. Its capacity is clipped to
+// its length, so appending to it never overwrites transport memory.
 func (c *Conn) ReadPacketSlice(allowAny bool) ([]byte, error) {
 start:
 	data, err := c.str.ReceiveDatagram(context.Background())
@@ -370,18 +396,30 @@ func (c *Conn) handleIncomingProxiedPacket(data []byte, allowAny bool) error {
 // It is the caller's responsibility to send the ICMP packet to the sender.
 // WritePacket updates the TTL or Hop Limit in b in place and does not retain b.
 func (c *Conn) WritePacket(b []byte) (icmp []byte, err error) {
-	var prefix []byte
-	if len(b) > 0 {
-		if err := preparePacket(b); err != nil {
-			log.Printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)
-			return nil, nil
-		}
-		prefix = contextIDZero
+	if err := validateOutgoingPacket(b); err != nil {
+		log.Printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)
+		return nil, nil
 	}
-	if err := c.str.SendDatagramWithPrefix(prefix, b); err != nil {
+	return c.sendPacket(contextIDZero, b)
+}
+
+// WritePacketBuffer writes the IP packet buf[packetOffset:packetOffset+packetLen].
+// The packet is sent without allocating or copying it into a staging buffer,
+// regardless of the headroom before packetOffset (which is left untouched).
+// Like WritePacket, it updates the TTL or Hop Limit in place and does not
+// retain buf.
+func (c *Conn) WritePacketBuffer(buf []byte, packetOffset, packetLen int) (icmp []byte, err error) {
+	if packetOffset < 0 || packetLen < 0 || packetOffset+packetLen > len(buf) {
+		return nil, fmt.Errorf("connect-ip: invalid packet bounds")
+	}
+	return c.WritePacket(buf[packetOffset : packetOffset+packetLen])
+}
+
+func (c *Conn) sendPacket(prefix, packet []byte) (icmp []byte, err error) {
+	if err := c.str.SendDatagramWithPrefix(prefix, packet); err != nil {
 		var errDTL *quic.DatagramTooLargeError
 		if errors.As(err, &errDTL) {
-			icmpPacket, err := composeICMPTooLargePacket(b, minMTU)
+			icmpPacket, err := composeICMPTooLargePacket(packet, minMTU)
 			if err != nil {
 				log.Printf("failed to compose ICMP too large packet: %s", err)
 			}
@@ -397,8 +435,12 @@ func (c *Conn) WritePacket(b []byte) (icmp []byte, err error) {
 	return nil, nil
 }
 
-func preparePacket(b []byte) error {
+// validateOutgoingPacket validates b and decrements its TTL or Hop Limit in place.
+func validateOutgoingPacket(b []byte) error {
 	// TODO: implement src, dst and ipproto checks
+	if len(b) == 0 {
+		return errors.New("connect-ip: empty packet")
+	}
 	switch v := ipVersion(b); v {
 	default:
 		return fmt.Errorf("connect-ip: unknown IP versions: %d", v)

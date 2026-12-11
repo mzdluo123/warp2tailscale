@@ -9,19 +9,21 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go/internal/ackhandler"
-	"github.com/quic-go/quic-go/internal/flowcontrol"
 	"github.com/quic-go/quic-go/internal/handshake"
 	"github.com/quic-go/quic-go/internal/mocks"
 	mockackhandler "github.com/quic-go/quic-go/internal/mocks/ackhandler"
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/qerr"
-	"github.com/quic-go/quic-go/internal/synctest"
+	"github.com/quic-go/quic-go/internal/udp"
 	"github.com/quic-go/quic-go/internal/utils"
 	"github.com/quic-go/quic-go/internal/wire"
 	"github.com/quic-go/quic-go/qlog"
@@ -39,8 +41,11 @@ func connectionOptCryptoSetup(cs *mocks.MockCryptoSetup) testConnectionOpt {
 	return func(conn *Conn) { conn.cryptoStreamHandler = cs }
 }
 
-func connectionOptConnFlowController(cfc flowcontrol.ConnectionFlowController) testConnectionOpt {
-	return func(conn *Conn) { conn.connFlowController = cfc }
+func connectionOptConnFlowController(cfc *connectionFlowController) testConnectionOpt {
+	return func(conn *Conn) {
+		conn.connFlowController = cfc
+		conn.framer = newFramer(cfc)
+	}
 }
 
 func connectionOptTracer(r qlogwriter.Recorder) testConnectionOpt {
@@ -63,6 +68,8 @@ func connectionOptHandshakeConfirmed() testConnectionOpt {
 	return func(conn *Conn) {
 		conn.handshakeComplete = true
 		conn.handshakeConfirmed = true
+		close(conn.handshakeCompleteChan)
+		conn.mtuDiscoverer = newMTUDiscoverer(conn.rttStats, conn.config.initialPacketSize(), conn.maxMTU(), conn.qlogger)
 	}
 }
 
@@ -73,11 +80,11 @@ func connectionOptRTT(rtt time.Duration) testConnectionOpt {
 }
 
 func connectionOptRetrySrcConnID(rcid protocol.ConnectionID) testConnectionOpt {
-	return func(conn *Conn) { conn.retrySrcConnID = &rcid }
+	return func(conn *Conn) { conn.retrySrcConnID = rcid }
 }
 
 type testConnection struct {
-	conn       *Conn
+	conn       *wrappedConn
 	connRunner *MockConnRunner
 	sendConn   *MockSendConn
 	packer     *MockPacker
@@ -104,10 +111,11 @@ func newServerTestConnection(
 	localAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}
 	connRunner := NewMockConnRunner(mockCtrl)
 	sendConn := NewMockSendConn(mockCtrl)
-	sendConn.EXPECT().capabilities().Return(connCapabilities{GSO: gso}).AnyTimes()
+	sendConn.EXPECT().capabilities().Return(udp.Capabilities{GSO: gso}).AnyTimes()
 	sendConn.EXPECT().RemoteAddr().Return(remoteAddr).AnyTimes()
 	sendConn.EXPECT().LocalAddr().Return(localAddr).AnyTimes()
 	packer := NewMockPacker(mockCtrl)
+	packer.EXPECT().SetMaxDatagramFrameSize(gomock.Any()).AnyTimes()
 	b := make([]byte, 12)
 	rand.Read(b)
 	origDestConnID := protocol.ParseConnectionID(b[:6])
@@ -122,9 +130,9 @@ func newServerTestConnection(
 		sendConn,
 		connRunner,
 		origDestConnID,
-		nil,
 		protocol.ConnectionID{},
-		protocol.ConnectionID{},
+		origDestConnID,
+		protocol.ZeroLengthConnectionID,
 		srcConnID,
 		&protocol.DefaultConnectionIDGenerator{},
 		newStatelessResetter(nil),
@@ -144,7 +152,7 @@ func newServerTestConnection(
 		opt(conn)
 	}
 	return &testConnection{
-		conn:       conn,
+		conn:       wc,
 		connRunner: connRunner,
 		sendConn:   sendConn,
 		packer:     packer,
@@ -168,10 +176,11 @@ func newClientTestConnection(
 	localAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}
 	connRunner := NewMockConnRunner(mockCtrl)
 	sendConn := NewMockSendConn(mockCtrl)
-	sendConn.EXPECT().capabilities().Return(connCapabilities{}).AnyTimes()
+	sendConn.EXPECT().capabilities().Return(udp.Capabilities{}).AnyTimes()
 	sendConn.EXPECT().RemoteAddr().Return(remoteAddr).AnyTimes()
 	sendConn.EXPECT().LocalAddr().Return(localAddr).AnyTimes()
 	packer := NewMockPacker(mockCtrl)
+	packer.EXPECT().SetMaxDatagramFrameSize(gomock.Any()).AnyTimes()
 	b := make([]byte, 12)
 	rand.Read(b)
 	destConnID := protocol.ParseConnectionID(b[:6])
@@ -202,7 +211,7 @@ func newClientTestConnection(
 		opt(conn.Conn)
 	}
 	return &testConnection{
-		conn:       conn.Conn,
+		conn:       conn,
 		connRunner: connRunner,
 		sendConn:   sendConn,
 		packer:     packer,
@@ -239,15 +248,21 @@ func TestConnectionHandleStreamRelatedFrames(t *testing.T) {
 
 func TestConnectionHandleConnectionFlowControlFrames(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
-	connFC := flowcontrol.NewConnectionFlowController(0, 0, nil, utils.NewRTTStats(), utils.DefaultLogger)
+	connFC := newConnectionFlowController(0, 0, nil, utils.NewRTTStats(), utils.DefaultLogger)
 	require.Zero(t, connFC.SendWindowSize())
 	tc := newServerTestConnection(t, mockCtrl, nil, false, connectionOptConnFlowController(connFC))
 	now := monotime.Now()
 	connID := protocol.ConnectionID{}
+	str := NewMockStreamFrameGetter(mockCtrl)
+	str.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
+	str.EXPECT().popStreamFrame(gomock.Any(), gomock.Any()).Return(ackhandler.StreamFrame{}, nil, sendStateConnBlocked)
+	tc.conn.framer.AddActiveStream(4, str)
+	tc.conn.framer.AppendStreamFrames(nil, nil, 1000, protocol.Version1)
 	// MAX_DATA frame
 	_, err := tc.conn.handleFrame(&wire.MaxDataFrame{MaximumData: 1337}, protocol.Encryption1RTT, connID, now)
 	require.NoError(t, err)
 	require.Equal(t, protocol.ByteCount(1337), connFC.SendWindowSize())
+	require.True(t, tc.conn.framer.HasData()) // the stream blocked on connection flow control is queued again
 	// DATA_BLOCKED frame
 	_, err = tc.conn.handleFrame(&wire.DataBlockedFrame{MaximumData: 1337}, protocol.Encryption1RTT, connID, now)
 	require.NoError(t, err)
@@ -294,11 +309,12 @@ func testConnectionClose(t *testing.T, useApplicationClose bool, expectedErr err
 	synctest.Test(t, func(t *testing.T) {
 		mockCtrl := gomock.NewController(t)
 		var eventRecorder events.Recorder
-		tc := newServerTestConnection(t, mockCtrl, nil, false, connectionOptTracer(&eventRecorder))
+		tc := newServerTestConnection(t, mockCtrl, nil, false, connectionOptTracer(&eventRecorder), connectionOptRTT(10*time.Millisecond))
+		tc.conn.rttStats.SetMaxAckDelay(25 * time.Millisecond)
 		errChan := make(chan error, 1)
 
 		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
-		b := getPacketBuffer()
+		b := udp.GetPacketBuffer()
 		b.Data = append(b.Data, []byte("connection close")...)
 		if useApplicationClose {
 			tc.packer.EXPECT().PackApplicationClose(expectedErr, gomock.Any(), protocol.Version1).Return(&coalescedPacket{buffer: b}, nil)
@@ -306,7 +322,7 @@ func testConnectionClose(t *testing.T, useApplicationClose bool, expectedErr err
 			tc.packer.EXPECT().PackConnectionClose(expectedErr, gomock.Any(), protocol.Version1).Return(&coalescedPacket{buffer: b}, nil)
 		}
 		tc.sendConn.EXPECT().Write([]byte("connection close"), gomock.Any(), gomock.Any())
-		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), 3*tc.conn.rttStats.PTO(true))
 
 		go func() { errChan <- tc.conn.run() }()
 		tc.conn.closeLocal(expectedErr)
@@ -362,7 +378,7 @@ func TestConnectionStatelessReset(t *testing.T) {
 		synctest.Wait()
 
 		require.Equal(t,
-			[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorLocal, Trigger: qlog.ConnectionCloseTriggerStatelessReset}},
+			[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorRemote, Trigger: qlog.ConnectionCloseTriggerStatelessReset}},
 			eventRecorder.Events(qlog.ConnectionClosed{}),
 		)
 	})
@@ -375,7 +391,7 @@ func getLongHeaderPacket(t *testing.T, remoteAddr net.Addr, extHdr *wire.Extende
 	return receivedPacket{
 		remoteAddr: remoteAddr,
 		data:       append(b, data...),
-		buffer:     getPacketBuffer(),
+		buffer:     udp.GetPacketBuffer(),
 		rcvTime:    monotime.Now(),
 	}
 }
@@ -387,7 +403,7 @@ func getShortHeaderPacket(t *testing.T, remoteAddr net.Addr, connID protocol.Con
 	return receivedPacket{
 		remoteAddr: remoteAddr,
 		data:       append(b, data...),
-		buffer:     getPacketBuffer(),
+		buffer:     udp.GetPacketBuffer(),
 		rcvTime:    monotime.Now(),
 	}
 }
@@ -402,26 +418,27 @@ func TestConnectionServerInvalidPackets(t *testing.T) {
 			tc.remoteAddr,
 			&wire.ExtendedHeader{Header: wire.Header{
 				Type:             protocol.PacketTypeRetry,
-				DestConnectionID: tc.conn.origDestConnID,
+				DestConnectionID: tc.destConnID,
 				SrcConnectionID:  tc.srcConnID,
 				Version:          tc.conn.version,
 				Token:            []byte("foobar"),
 			}},
 			make([]byte, 16), /* Retry integrity tag */
 		)
-		wasProcessed, err := tc.conn.handleOnePacket(p, 0)
+		wasProcessed, err := tc.conn.handleOnePacket(p, 0, activePathID)
 		require.NoError(t, err)
 		require.False(t, wasProcessed)
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
 					Header: qlog.PacketHeader{
+						PacketNumber:     protocol.InvalidPacketNumber,
 						PacketType:       qlog.PacketTypeRetry,
 						SrcConnectionID:  tc.srcConnID,
-						DestConnectionID: tc.conn.origDestConnID,
+						DestConnectionID: tc.destConnID,
 						Version:          tc.conn.version,
 					},
-					Raw:     qlog.RawInfo{Length: int(p.Size())},
+					Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 					Trigger: qlog.PacketDropUnexpectedPacket,
 				},
 			},
@@ -439,14 +456,14 @@ func TestConnectionServerInvalidPackets(t *testing.T) {
 			protocol.ArbitraryLenConnectionID(tc.conn.origDestConnID.Bytes()),
 			[]Version{Version1},
 		)
-		wasProcessed, err := tc.conn.handleOnePacket(receivedPacket{data: b, buffer: getPacketBuffer()}, 0)
+		wasProcessed, err := tc.conn.handleOnePacket(receivedPacket{data: b, buffer: udp.GetPacketBuffer()}, 0, activePathID)
 		require.NoError(t, err)
 		require.False(t, wasProcessed)
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
-					Header:  qlog.PacketHeader{PacketType: qlog.PacketTypeVersionNegotiation},
-					Raw:     qlog.RawInfo{Length: len(b)},
+					Header:  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, PacketType: qlog.PacketTypeVersionNegotiation},
+					Raw:     qlog.RawInfo{Length: len(b), PayloadLength: qlog.OmitLength},
 					Trigger: qlog.PacketDropUnexpectedPacket,
 				},
 			},
@@ -467,16 +484,16 @@ func TestConnectionServerInvalidPackets(t *testing.T) {
 			},
 			nil,
 		)
-		wasProcessed, err := tc.conn.handleOnePacket(p, 42)
+		wasProcessed, err := tc.conn.handleOnePacket(p, 42, activePathID)
 		require.NoError(t, err)
 		require.False(t, wasProcessed)
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
-					Header:     qlog.PacketHeader{Version: 1234},
-					Raw:        qlog.RawInfo{Length: int(p.Size())},
-					DatagramID: 42,
-					Trigger:    qlog.PacketDropUnsupportedVersion,
+					Header:                  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, Version: 1234},
+					Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+					DatagramPayloadChecksum: 42,
+					Trigger:                 qlog.PacketDropUnsupportedVersion,
 				},
 			},
 			eventRecorder.Events(qlog.PacketDropped{}),
@@ -497,16 +514,108 @@ func TestConnectionServerInvalidPackets(t *testing.T) {
 			nil,
 		)
 		p.data[0] ^= 0x40 // unset the QUIC bit
-		wasProcessed, err := tc.conn.handleOnePacket(p, 42)
+		wasProcessed, err := tc.conn.handleOnePacket(p, 42, activePathID)
 		require.NoError(t, err)
 		require.False(t, wasProcessed)
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
-					Header:     qlog.PacketHeader{},
-					Raw:        qlog.RawInfo{Length: int(p.Size())},
-					DatagramID: 42,
-					Trigger:    qlog.PacketDropHeaderParseError,
+					Header:                  qlog.PacketHeader{},
+					Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+					DatagramPayloadChecksum: 42,
+					Trigger:                 qlog.PacketDropHeaderParseError,
+				},
+			},
+			eventRecorder.Events(qlog.PacketDropped{}),
+		)
+	})
+
+	t.Run("Handshake packet sent to the client's Initial destination connection ID", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		var eventRecorder events.Recorder
+		tc := newServerTestConnection(t,
+			mockCtrl,
+			nil,
+			false,
+			connectionOptTracer(&eventRecorder),
+			connectionOptUnpacker(NewMockUnpacker(mockCtrl)), // the packet must not be unpacked
+		)
+
+		p := getLongHeaderPacket(t,
+			tc.remoteAddr,
+			&wire.ExtendedHeader{
+				Header: wire.Header{
+					Type:             protocol.PacketTypeHandshake,
+					DestConnectionID: tc.destConnID,
+					Version:          Version1,
+					Length:           1,
+				},
+				PacketNumberLen: protocol.PacketNumberLen1,
+			},
+			nil,
+		)
+		wasProcessed, err := tc.conn.handleOnePacket(p, 42, activePathID)
+		require.NoError(t, err)
+		require.False(t, wasProcessed)
+		require.Equal(t,
+			[]qlogwriter.Event{
+				qlog.PacketDropped{
+					Header: qlog.PacketHeader{
+						PacketType:       qlog.PacketTypeHandshake,
+						DestConnectionID: tc.destConnID,
+						SrcConnectionID:  protocol.ZeroLengthConnectionID,
+						PacketNumber:     protocol.InvalidPacketNumber,
+						Version:          Version1,
+					},
+					Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+					DatagramPayloadChecksum: 42,
+					Trigger:                 qlog.PacketDropUnknownConnectionID,
+				},
+			},
+			eventRecorder.Events(qlog.PacketDropped{}),
+		)
+	})
+
+	t.Run("Initial packet in a datagram smaller than 1200 bytes", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		var eventRecorder events.Recorder
+		tc := newServerTestConnection(t,
+			mockCtrl,
+			nil,
+			false,
+			connectionOptTracer(&eventRecorder),
+			connectionOptUnpacker(NewMockUnpacker(mockCtrl)), // the packet must not be unpacked
+		)
+
+		p := getLongHeaderPacket(t,
+			tc.remoteAddr,
+			&wire.ExtendedHeader{
+				Header: wire.Header{
+					Type:             protocol.PacketTypeInitial,
+					DestConnectionID: tc.srcConnID,
+					SrcConnectionID:  tc.destConnID,
+					Version:          Version1,
+					Length:           1,
+				},
+				PacketNumberLen: protocol.PacketNumberLen1,
+			},
+			nil,
+		)
+		wasProcessed, err := tc.conn.handleOnePacket(p, 42, activePathID)
+		require.NoError(t, err)
+		require.False(t, wasProcessed)
+		require.Equal(t,
+			[]qlogwriter.Event{
+				qlog.PacketDropped{
+					Header: qlog.PacketHeader{
+						PacketType:       qlog.PacketTypeInitial,
+						DestConnectionID: tc.srcConnID,
+						SrcConnectionID:  tc.destConnID,
+						PacketNumber:     protocol.InvalidPacketNumber,
+					},
+					Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+					DatagramPayloadChecksum: 42,
+					Trigger:                 qlog.PacketDropUnexpectedPacket,
 				},
 			},
 			eventRecorder.Events(qlog.PacketDropped{}),
@@ -514,7 +623,16 @@ func TestConnectionServerInvalidPackets(t *testing.T) {
 	})
 }
 
-func TestConnectionClientDrop0RTT(t *testing.T) {
+func TestConnectionClientInvalidPackets(t *testing.T) {
+	t.Run("0-RTT", func(t *testing.T) {
+		testConnectionClientInvalidPacket(t, wire.Header{Type: protocol.PacketType0RTT, Length: 2, Version: protocol.Version1}, qlog.PacketType0RTT)
+	})
+	t.Run("Initial with token", func(t *testing.T) {
+		testConnectionClientInvalidPacket(t, wire.Header{Type: protocol.PacketTypeInitial, Token: []byte("foobar"), Length: 2, Version: protocol.Version1}, qlog.PacketTypeInitial)
+	})
+}
+
+func testConnectionClientInvalidPacket(t *testing.T, hdr wire.Header, packetType qlog.PacketType) {
 	mockCtrl := gomock.NewController(t)
 	var eventRecorder events.Recorder
 	tc := newClientTestConnection(t, mockCtrl, nil, false, connectionOptTracer(&eventRecorder))
@@ -522,24 +640,24 @@ func TestConnectionClientDrop0RTT(t *testing.T) {
 	p := getLongHeaderPacket(t,
 		tc.remoteAddr,
 		&wire.ExtendedHeader{
-			Header:          wire.Header{Type: protocol.PacketType0RTT, Length: 2, Version: protocol.Version1},
+			Header:          hdr,
 			PacketNumberLen: protocol.PacketNumberLen2,
 		},
 		nil,
 	)
-	wasProcessed, err := tc.conn.handleOnePacket(p, 1234)
+	wasProcessed, err := tc.conn.handleOnePacket(p, 1234, activePathID)
 	require.NoError(t, err)
 	require.False(t, wasProcessed)
 	require.Equal(t,
 		[]qlogwriter.Event{
 			qlog.PacketDropped{
 				Header: qlog.PacketHeader{
-					PacketType:   qlog.PacketType0RTT,
+					PacketType:   packetType,
 					PacketNumber: protocol.InvalidPacketNumber,
 				},
-				Raw:        qlog.RawInfo{Length: int(p.Size())},
-				DatagramID: 1234,
-				Trigger:    qlog.PacketDropUnexpectedPacket,
+				Raw:                     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+				DatagramPayloadChecksum: 1234,
+				Trigger:                 qlog.PacketDropUnexpectedPacket,
 			},
 		},
 		eventRecorder.Events(qlog.PacketDropped{}),
@@ -563,15 +681,16 @@ func TestConnectionUnpacking(t *testing.T) {
 		Header: wire.Header{
 			Type:             protocol.PacketTypeInitial,
 			DestConnectionID: tc.srcConnID,
+			SrcConnectionID:  protocol.ZeroLengthConnectionID,
 			Version:          protocol.Version1,
-			Length:           1,
+			Length:           1200,
 		},
 		PacketNumber:    0x37,
 		PacketNumberLen: protocol.PacketNumberLen1,
 	}
 	unpackedHdr := *hdr
 	unpackedHdr.PacketNumber = 0x1337
-	packet := getLongHeaderPacket(t, tc.remoteAddr, hdr, nil)
+	packet := getLongHeaderPacket(t, tc.remoteAddr, hdr, make([]byte, 1199))
 	packet.ecn = protocol.ECNCE
 	rcvTime := monotime.Now().Add(-10 * time.Second)
 	packet.rcvTime = rcvTime
@@ -581,7 +700,7 @@ func TestConnectionUnpacking(t *testing.T) {
 		data:            []byte{0}, // one PADDING frame
 	}, nil)
 
-	wasProcessed, err := tc.conn.handleOnePacket(packet, 42)
+	wasProcessed, err := tc.conn.handleOnePacket(packet, 42, activePathID)
 	require.NoError(t, err)
 	require.True(t, wasProcessed)
 	require.Equal(t,
@@ -590,13 +709,14 @@ func TestConnectionUnpacking(t *testing.T) {
 				Header: qlog.PacketHeader{
 					PacketType:       qlog.PacketTypeInitial,
 					DestConnectionID: tc.srcConnID,
+					SrcConnectionID:  protocol.ZeroLengthConnectionID,
 					PacketNumber:     protocol.PacketNumber(0x1337),
 					Version:          protocol.Version1,
 				},
-				Frames:     []qlog.Frame{},
-				ECN:        qlog.ECNCE,
-				Raw:        qlog.RawInfo{Length: int(packet.Size()), PayloadLength: 1},
-				DatagramID: 42,
+				Frames:                  []qlog.Frame{},
+				ECN:                     qlog.ECNCE,
+				Raw:                     qlog.RawInfo{Length: int(packet.Size()), PayloadLength: int(hdr.Length)},
+				DatagramPayloadChecksum: 42,
 			},
 		},
 		eventRecorder.Events(qlog.PacketReceived{}, qlog.PacketDropped{}),
@@ -604,13 +724,13 @@ func TestConnectionUnpacking(t *testing.T) {
 	eventRecorder.Clear()
 
 	// receive a duplicate of this packet
-	packet = getLongHeaderPacket(t, tc.remoteAddr, hdr, nil)
+	packet = getLongHeaderPacket(t, tc.remoteAddr, hdr, make([]byte, 1199))
 	unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(&unpackedPacket{
 		encryptionLevel: protocol.EncryptionInitial,
 		hdr:             &unpackedHdr,
 		data:            []byte{0}, // one PADDING frame
 	}, nil)
-	wasProcessed, err = tc.conn.handleOnePacket(packet, 43)
+	wasProcessed, err = tc.conn.handleOnePacket(packet, 43, activePathID)
 	require.NoError(t, err)
 	require.False(t, wasProcessed)
 	require.Equal(t,
@@ -619,12 +739,13 @@ func TestConnectionUnpacking(t *testing.T) {
 				Header: qlog.PacketHeader{
 					PacketType:       qlog.PacketTypeInitial,
 					DestConnectionID: tc.srcConnID,
+					SrcConnectionID:  protocol.ZeroLengthConnectionID,
 					PacketNumber:     protocol.PacketNumber(0x1337),
 					Version:          protocol.Version1,
 				},
-				Raw:        qlog.RawInfo{Length: int(packet.Size()), PayloadLength: 1},
-				DatagramID: 43,
-				Trigger:    qlog.PacketDropDuplicate,
+				Raw:                     qlog.RawInfo{Length: int(packet.Size()), PayloadLength: int(hdr.Length)},
+				DatagramPayloadChecksum: 43,
+				Trigger:                 qlog.PacketDropDuplicate,
 			},
 		},
 		eventRecorder.Events(qlog.PacketReceived{}, qlog.PacketDropped{}),
@@ -638,7 +759,7 @@ func TestConnectionUnpacking(t *testing.T) {
 	unpacker.EXPECT().UnpackShortHeader(gomock.Any(), gomock.Any()).Return(
 		protocol.PacketNumber(0x1337), protocol.PacketNumberLen2, protocol.KeyPhaseZero, []byte{0} /* PADDING */, nil,
 	)
-	wasProcessed, err = tc.conn.handleOnePacket(packet, 0)
+	wasProcessed, err = tc.conn.handleOnePacket(packet, 0, activePathID)
 	require.NoError(t, err)
 	require.Equal(t,
 		[]qlogwriter.Event{
@@ -649,7 +770,7 @@ func TestConnectionUnpacking(t *testing.T) {
 					PacketNumber:     protocol.PacketNumber(0x1337),
 					KeyPhaseBit:      protocol.KeyPhaseZero,
 				},
-				Raw:    qlog.RawInfo{Length: int(packet.Size())},
+				Raw:    qlog.RawInfo{Length: int(packet.Size()), PayloadLength: 0},
 				Frames: []qlog.Frame{},
 				ECN:    qlog.ECT1,
 			},
@@ -685,7 +806,7 @@ func TestConnectionUnpackCoalescedPacket(t *testing.T) {
 			Type:             protocol.PacketTypeHandshake,
 			DestConnectionID: tc.srcConnID,
 			Version:          protocol.Version1,
-			Length:           1,
+			Length:           1200,
 		},
 		PacketNumber:    38,
 		PacketNumberLen: protocol.PacketNumberLen1,
@@ -709,7 +830,7 @@ func TestConnectionUnpackCoalescedPacket(t *testing.T) {
 
 	packet := getLongHeaderPacket(t, tc.remoteAddr, hdr1, nil)
 	firstPacketLen := packet.Size()
-	packet2 := getLongHeaderPacket(t, tc.remoteAddr, hdr2, nil)
+	packet2 := getLongHeaderPacket(t, tc.remoteAddr, hdr2, make([]byte, 1199)) // pads the datagram
 	packet3 := getLongHeaderPacket(t, tc.remoteAddr, hdr3, nil)
 	packet.data = append(packet.data, packet2.data...)
 	packet.data = append(packet.data, packet3.data...)
@@ -727,7 +848,7 @@ func TestConnectionUnpackCoalescedPacket(t *testing.T) {
 		hdr:             &unpackedHdr2,
 		data:            []byte{1}, // one PING frame
 	}, nil)
-	wasProcessed, err := tc.conn.handleOnePacket(packet, 42)
+	wasProcessed, err := tc.conn.handleOnePacket(packet, 42, activePathID)
 	require.NoError(t, err)
 	require.True(t, wasProcessed)
 
@@ -740,10 +861,10 @@ func TestConnectionUnpackCoalescedPacket(t *testing.T) {
 					PacketNumber:     protocol.PacketNumber(1337),
 					Version:          protocol.Version1,
 				},
-				Raw:        qlog.RawInfo{Length: int(firstPacketLen), PayloadLength: 1},
-				DatagramID: 42,
-				Frames:     []qlog.Frame{},
-				ECN:        qlog.ECT1,
+				Raw:                     qlog.RawInfo{Length: int(firstPacketLen), PayloadLength: 1},
+				DatagramPayloadChecksum: 42,
+				Frames:                  []qlog.Frame{},
+				ECN:                     qlog.ECT1,
 			},
 			qlog.PacketReceived{
 				Header: qlog.PacketHeader{
@@ -752,16 +873,16 @@ func TestConnectionUnpackCoalescedPacket(t *testing.T) {
 					PacketNumber:     protocol.PacketNumber(1338),
 					Version:          protocol.Version1,
 				},
-				Raw:        qlog.RawInfo{Length: int(packet2.Size()), PayloadLength: 1},
-				DatagramID: 42,
-				Frames:     []qlog.Frame{{Frame: &wire.PingFrame{}}},
-				ECN:        qlog.ECT1,
+				Raw:                     qlog.RawInfo{Length: int(packet2.Size()), PayloadLength: int(hdr2.Length)},
+				DatagramPayloadChecksum: 42,
+				Frames:                  []qlog.Frame{{Frame: &wire.PingFrame{}}},
+				ECN:                     qlog.ECT1,
 			},
 			qlog.PacketDropped{
-				Header:     qlog.PacketHeader{DestConnectionID: incorrectSrcConnID},
-				Raw:        qlog.RawInfo{Length: int(packet3.Size())},
-				DatagramID: 42,
-				Trigger:    qlog.PacketDropUnknownConnectionID,
+				Header:                  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, DestConnectionID: incorrectSrcConnID},
+				Raw:                     qlog.RawInfo{Length: int(packet3.Size()), PayloadLength: qlog.OmitLength},
+				DatagramPayloadChecksum: 42,
+				Trigger:                 qlog.PacketDropUnknownConnectionID,
 			},
 		},
 		eventRecorder.Events(qlog.PacketReceived{}, qlog.PacketDropped{}),
@@ -796,7 +917,7 @@ func testConnectionUnpackFailureFatal(t *testing.T, unpackErr error) error {
 
 	tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any())
 	unpacker.EXPECT().UnpackShortHeader(gomock.Any(), gomock.Any()).Return(protocol.PacketNumber(0), protocol.PacketNumberLen(0), protocol.KeyPhaseBit(0), nil, unpackErr)
-	tc.packer.EXPECT().PackConnectionClose(gomock.Any(), gomock.Any(), protocol.Version1).Return(&coalescedPacket{buffer: getPacketBuffer()}, nil)
+	tc.packer.EXPECT().PackConnectionClose(gomock.Any(), gomock.Any(), protocol.Version1).Return(&coalescedPacket{buffer: udp.GetPacketBuffer()}, nil)
 	errChan := make(chan error, 1)
 	go func() { errChan <- tc.conn.run() }()
 
@@ -815,7 +936,7 @@ func testConnectionUnpackFailureFatal(t *testing.T, unpackErr error) error {
 
 func TestConnectionUnpackFailureDropped(t *testing.T) {
 	t.Run("keys dropped", func(t *testing.T) {
-		testConnectionUnpackFailureDropped(t, handshake.ErrKeysDropped, qlog.PacketDropKeyUnavailable)
+		testConnectionUnpackFailureDropped(t, handshake.ErrKeysDropped, qlog.PacketDropKeysUnavailable)
 	})
 
 	t.Run("decryption failed", func(t *testing.T) {
@@ -856,7 +977,7 @@ func testConnectionUnpackFailureDropped(t *testing.T, unpackErr error, packetDro
 						DestConnectionID: tc.srcConnID,
 						PacketNumber:     protocol.InvalidPacketNumber,
 					},
-					Raw:     qlog.RawInfo{Length: int(packet.Size())},
+					Raw:     qlog.RawInfo{Length: int(packet.Size()), PayloadLength: qlog.OmitLength},
 					Trigger: packetDropReason,
 				},
 			},
@@ -894,7 +1015,7 @@ func TestConnectionMaxUnprocessedPackets(t *testing.T) {
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
-					Raw:     qlog.RawInfo{Length: 6},
+					Raw:     qlog.RawInfo{Length: 6, PayloadLength: qlog.OmitLength},
 					Trigger: qlog.PacketDropDOSPrevention,
 				},
 			},
@@ -914,7 +1035,9 @@ func TestConnectionRemoteClose(t *testing.T) {
 			false,
 			connectionOptTracer(&eventRecorder),
 			connectionOptUnpacker(unpacker),
+			connectionOptRTT(10*time.Millisecond),
 		)
+		tc.conn.rttStats.SetMaxAckDelay(25 * time.Millisecond)
 		ccf, err := (&wire.ConnectionCloseFrame{
 			ErrorCode:    uint64(qerr.StreamLimitError),
 			ReasonPhrase: "foobar",
@@ -922,7 +1045,7 @@ func TestConnectionRemoteClose(t *testing.T) {
 		require.NoError(t, err)
 		unpacker.EXPECT().UnpackShortHeader(gomock.Any(), gomock.Any()).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseBit(0), ccf, nil)
 
-		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any())
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), 3*tc.conn.rttStats.PTO(true))
 
 		errChan := make(chan error, 1)
 		go func() { errChan <- tc.conn.run() }()
@@ -1033,7 +1156,7 @@ func TestConnectionHandshakeIdleTimeout(t *testing.T) {
 func TestConnectionTransportParameters(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	var eventRecorder events.Recorder
-	connFC := flowcontrol.NewConnectionFlowController(0, 0, nil, utils.NewRTTStats(), utils.DefaultLogger)
+	connFC := newConnectionFlowController(0, 0, nil, utils.NewRTTStats(), utils.DefaultLogger)
 	require.Zero(t, connFC.SendWindowSize())
 	tc := newServerTestConnection(t,
 		mockCtrl,
@@ -1054,6 +1177,7 @@ func TestConnectionTransportParameters(t *testing.T) {
 		// marshaling always sets it to this value
 		MaxUDPPayloadSize:               protocol.MaxPacketBufferSize,
 		OriginalDestinationConnectionID: tc.destConnID,
+		InitialSourceConnectionID:       protocol.ZeroLengthConnectionID,
 		MaxBidiStreamNum:                1,
 		MaxUniStreamNum:                 1,
 	}
@@ -1067,6 +1191,7 @@ func TestConnectionTransportParameters(t *testing.T) {
 	require.Equal(t,
 		[]qlogwriter.Event{
 			qlog.ParametersSet{
+				SentBy:                        protocol.PerspectiveClient,
 				Initiator:                     qlog.InitiatorRemote,
 				MaxIdleTimeout:                90 * time.Second,
 				InitialMaxStreamDataBidiLocal: 0x5000,
@@ -1075,6 +1200,7 @@ func TestConnectionTransportParameters(t *testing.T) {
 				// marshaling always sets it to this value
 				MaxUDPPayloadSize:               protocol.MaxPacketBufferSize,
 				OriginalDestinationConnectionID: tc.destConnID,
+				InitialSourceConnectionID:       protocol.ZeroLengthConnectionID,
 				InitialMaxStreamsBidi:           1,
 				InitialMaxStreamsUni:            1,
 			},
@@ -1086,9 +1212,11 @@ func TestConnectionTransportParameters(t *testing.T) {
 func TestConnectionHandleMaxStreamsFrame(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mockCtrl := gomock.NewController(t)
-		connFC := flowcontrol.NewConnectionFlowController(0, 0, nil, utils.NewRTTStats(), utils.DefaultLogger)
+		connFC := newConnectionFlowController(0, 0, nil, utils.NewRTTStats(), utils.DefaultLogger)
 		tc := newServerTestConnection(t, mockCtrl, nil, false, connectionOptConnFlowController(connFC))
-		tc.conn.handleTransportParameters(&wire.TransportParameters{})
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID: protocol.ZeroLengthConnectionID,
+		}))
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -1154,6 +1282,23 @@ func TestConnectionHandleMaxStreamsFrame(t *testing.T) {
 	})
 }
 
+func TestConnectionTransportParametersDuring0RTT(t *testing.T) {
+	tc := newClientTestConnection(t, nil, nil, false)
+	tc.conn.restoreTransportParameters(&wire.TransportParameters{MaxBidiStreamNum: 1})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tc.conn.ConnectionState()
+		tc.conn.OpenStream()
+	}()
+	require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+		InitialSourceConnectionID:       tc.destConnID,
+		OriginalDestinationConnectionID: tc.destConnID,
+		MaxBidiStreamNum:                1,
+	}))
+	<-done
+}
+
 func TestConnectionTransportParameterValidationFailureServer(t *testing.T) {
 	tc := newServerTestConnection(t, nil, nil, false)
 	err := tc.conn.handleTransportParameters(&wire.TransportParameters{
@@ -1189,7 +1334,7 @@ func TestConnectionTransportParameterValidationFailureClient(t *testing.T) {
 		params := &wire.TransportParameters{
 			InitialSourceConnectionID:       tc.destConnID,
 			OriginalDestinationConnectionID: tc.destConnID,
-			RetrySourceConnectionID:         &rcid,
+			RetrySourceConnectionID:         rcid,
 		}
 		err := tc.conn.handleTransportParameters(params)
 		assert.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.TransportParameterError})
@@ -1223,11 +1368,23 @@ func TestConnectionTransportParameterValidationFailureClient(t *testing.T) {
 		params := &wire.TransportParameters{
 			InitialSourceConnectionID:       tc.destConnID,
 			OriginalDestinationConnectionID: tc.destConnID,
-			RetrySourceConnectionID:         &wrongCID,
+			RetrySourceConnectionID:         wrongCID,
 		}
 		err := tc.conn.handleTransportParameters(params)
 		assert.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.TransportParameterError})
 		assert.ErrorContains(t, err, "expected retry_source_connection_id to equal")
+	})
+
+	t.Run("preferred_address with zero-length connection ID", func(t *testing.T) {
+		tc := newClientTestConnection(t, nil, nil, false)
+		tc.conn.handshakeDestConnID = protocol.ZeroLengthConnectionID
+		err := tc.conn.handleTransportParameters(&wire.TransportParameters{
+			OriginalDestinationConnectionID: tc.destConnID,
+			InitialSourceConnectionID:       protocol.ZeroLengthConnectionID,
+			PreferredAddress:                &wire.PreferredAddress{ConnectionID: protocol.ParseConnectionID([]byte{1, 2, 3, 4})},
+		})
+		assert.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.TransportParameterError})
+		assert.ErrorContains(t, err, "received preferred_address, although the server uses a zero-length connection ID")
 	})
 }
 
@@ -1281,7 +1438,7 @@ func TestConnectionHandshakeServer(t *testing.T) {
 	}
 
 	var foundSessionTicket, foundHandshakeDone, foundNewToken bool
-	frames, _, _ := tc.conn.framer.Append(nil, nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	frames, _ := tc.conn.framer.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
 	for _, frame := range frames {
 		switch f := frame.Frame.(type) {
 		case *wire.CryptoFrame:
@@ -1310,6 +1467,31 @@ func TestConnectionHandshakeServer(t *testing.T) {
 	}
 }
 
+func TestConnectionFinishesCryptoStreamWhenReadKeysBecomeAvailable(t *testing.T) {
+	for _, test := range []struct {
+		event    handshake.EventKind
+		previous protocol.EncryptionLevel
+	}{
+		{handshake.EventReceivedHandshakeReadKeys, protocol.EncryptionInitial},
+		{handshake.EventReceived1RTTReadKeys, protocol.EncryptionHandshake},
+	} {
+		t.Run(test.event.String(), func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			cs := mocks.NewMockCryptoSetup(mockCtrl)
+			tc := newServerTestConnection(t, mockCtrl, nil, false, connectionOptCryptoSetup(cs))
+			require.NoError(t, tc.conn.cryptoStreamManager.HandleCryptoFrame(
+				&wire.CryptoFrame{Offset: 1, Data: []byte("foo")},
+				test.previous,
+			))
+
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: test.event})
+			err := tc.conn.handleHandshakeEvents(monotime.Now())
+			require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.ProtocolViolation})
+			require.ErrorContains(t, err, "encryption level changed, but crypto stream has more data to read")
+		})
+	}
+}
+
 func TestConnectionHandshakeClient(t *testing.T) {
 	t.Run("without preferred address", func(t *testing.T) {
 		testConnectionHandshakeClient(t, false)
@@ -1327,8 +1509,9 @@ func testConnectionHandshakeClient(t *testing.T, usePreferredAddress bool) {
 	tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 
 	// the state transition is driven by processing of a CRYPTO frame
+	serverConnID := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
 	hdr := &wire.ExtendedHeader{
-		Header:          wire.Header{Type: protocol.PacketTypeHandshake, Version: protocol.Version1},
+		Header:          wire.Header{Type: protocol.PacketTypeHandshake, SrcConnectionID: serverConnID, Version: protocol.Version1},
 		PacketNumberLen: protocol.PacketNumberLen2,
 	}
 	data, err := (&wire.CryptoFrame{Data: []byte("foobar")}).Append(nil, protocol.Version1)
@@ -1336,6 +1519,7 @@ func testConnectionHandshakeClient(t *testing.T, usePreferredAddress bool) {
 
 	tp := &wire.TransportParameters{
 		OriginalDestinationConnectionID: tc.destConnID,
+		InitialSourceConnectionID:       serverConnID,
 		MaxIdleTimeout:                  time.Hour,
 	}
 	preferredAddressConnID := protocol.ParseConnectionID([]byte{10, 8, 6, 4})
@@ -1356,7 +1540,7 @@ func testConnectionHandshakeClient(t *testing.T, usePreferredAddress bool) {
 		tc.packer.EXPECT().PackCoalescedPacket(false, gomock.Any(), gomock.Any(), protocol.Version1).DoAndReturn(
 			func(b bool, bc protocol.ByteCount, t monotime.Time, v protocol.Version) (*coalescedPacket, error) {
 				close(packedFirstPacket)
-				return &coalescedPacket{buffer: getPacketBuffer(), longHdrPackets: []*longHeaderPacket{{header: hdr}}}, nil
+				return &coalescedPacket{buffer: udp.GetPacketBuffer(), longHdrPackets: []*longHeaderPacket{{header: hdr}}}, nil
 			},
 		),
 		// initial keys are dropped when the first handshake packet is sent
@@ -1406,7 +1590,7 @@ func testConnectionHandshakeClient(t *testing.T, usePreferredAddress bool) {
 		cs.EXPECT().DiscardInitialKeys(),
 		cs.EXPECT().SetHandshakeConfirmed(),
 		tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(buf *packetBuffer, _ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, error) {
+			func(buf *udp.PacketBuffer, _ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, error) {
 				close(done)
 				return shortHeaderPacket{}, errNothingToPack
 			},
@@ -1440,82 +1624,6 @@ func testConnectionHandshakeClient(t *testing.T, usePreferredAddress bool) {
 	select {
 	case err := <-errChan:
 		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("timeout")
-	}
-}
-
-func TestConnection0RTTTransportParameters(t *testing.T) {
-	mockCtrl := gomock.NewController(t)
-	cs := mocks.NewMockCryptoSetup(mockCtrl)
-	unpacker := NewMockUnpacker(mockCtrl)
-	tc := newClientTestConnection(t, mockCtrl, nil, false, connectionOptCryptoSetup(cs), connectionOptUnpacker(unpacker))
-	tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
-
-	// the state transition is driven by processing of a CRYPTO frame
-	hdr := &wire.ExtendedHeader{
-		Header:          wire.Header{Type: protocol.PacketTypeHandshake, Version: protocol.Version1},
-		PacketNumberLen: protocol.PacketNumberLen2,
-	}
-	data, err := (&wire.CryptoFrame{Data: []byte("foobar")}).Append(nil, protocol.Version1)
-	require.NoError(t, err)
-
-	restored := &wire.TransportParameters{
-		ActiveConnectionIDLimit:        3,
-		InitialMaxData:                 0x5000,
-		InitialMaxStreamDataBidiLocal:  0x5000,
-		InitialMaxStreamDataBidiRemote: 1000,
-		InitialMaxStreamDataUni:        1000,
-		MaxBidiStreamNum:               500,
-		MaxUniStreamNum:                500,
-	}
-	new := *restored
-	new.MaxBidiStreamNum-- // the server is not allowed to reduce the limit
-	new.OriginalDestinationConnectionID = tc.destConnID
-
-	packedFirstPacket := make(chan struct{})
-	gomock.InOrder(
-		cs.EXPECT().StartHandshake(gomock.Any()),
-		cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventRestoredTransportParameters, TransportParameters: restored}),
-		cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent}),
-		tc.packer.EXPECT().PackCoalescedPacket(false, gomock.Any(), gomock.Any(), protocol.Version1).DoAndReturn(
-			func(b bool, bc protocol.ByteCount, t monotime.Time, v protocol.Version) (*coalescedPacket, error) {
-				close(packedFirstPacket)
-				return &coalescedPacket{buffer: getPacketBuffer(), longHdrPackets: []*longHeaderPacket{{header: hdr}}}, nil
-			},
-		),
-		// initial keys are dropped when the first handshake packet is sent
-		cs.EXPECT().DiscardInitialKeys(),
-		// no more data to send
-		unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(
-			&unpackedPacket{hdr: hdr, encryptionLevel: protocol.EncryptionHandshake, data: data}, nil,
-		),
-		cs.EXPECT().HandleMessage([]byte("foobar"), protocol.EncryptionHandshake),
-		cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventReceivedTransportParameters, TransportParameters: &new}),
-		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{Used0RTT: true}),
-		// cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent}),
-		cs.EXPECT().Close(),
-	)
-	tc.packer.EXPECT().PackCoalescedPacket(false, gomock.Any(), gomock.Any(), protocol.Version1).Return(nil, nil).AnyTimes()
-	tc.packer.EXPECT().PackConnectionClose(gomock.Any(), gomock.Any(), protocol.Version1).Return(&coalescedPacket{buffer: getPacketBuffer()}, nil)
-	tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any())
-
-	errChan := make(chan error, 1)
-	go func() { errChan <- tc.conn.run() }()
-
-	select {
-	case <-packedFirstPacket:
-	case <-time.After(time.Second):
-		t.Fatal("timeout")
-	}
-
-	p := getLongHeaderPacket(t, tc.remoteAddr, hdr, nil)
-	tc.conn.handlePacket(receivedPacket{data: p.data, buffer: p.buffer, rcvTime: monotime.Now()})
-
-	select {
-	case err := <-errChan:
-		require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.ProtocolViolation})
-		require.ErrorContains(t, err, "server sent reduced limits after accepting 0-RTT data")
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
@@ -1566,7 +1674,7 @@ func testConnectionReceivePrioritization(t *testing.T, handshakeComplete bool, n
 		).AnyTimes()
 	case true:
 		tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(b *packetBuffer, bc protocol.ByteCount, t monotime.Time, v protocol.Version) (shortHeaderPacket, error) {
+			func(b *udp.PacketBuffer, bc protocol.ByteCount, t monotime.Time, v protocol.Version) (shortHeaderPacket, error) {
 				events = append(events, "pack")
 				if testDone {
 					close(done)
@@ -1642,11 +1750,11 @@ func TestConnectionPacketBuffering(t *testing.T) {
 		hdrs := make(map[string]*wire.ExtendedHeader)
 
 		packet1 := getLongHeaderPacket(t, tc.remoteAddr, &hdr1, []byte("packet1"))
-		datagramID1 := qlog.CalculateDatagramID(packet1.data)
+		datagramPayloadChecksum1 := qlog.CalculateDatagramPayloadChecksum(packet1.data)
 		hdrs["packet1"] = &hdr1
 		tc.conn.handlePacket(packet1)
 		packet2 := getLongHeaderPacket(t, tc.remoteAddr, &hdr2, []byte("packet2"))
-		datagramID2 := qlog.CalculateDatagramID(packet2.data)
+		datagramPayloadChecksum2 := qlog.CalculateDatagramPayloadChecksum(packet2.data)
 		hdrs["packet2"] = &hdr2
 		tc.conn.handlePacket(packet2)
 		synctest.Wait()
@@ -1658,16 +1766,16 @@ func TestConnectionPacketBuffering(t *testing.T) {
 						PacketType:   qlog.PacketTypeHandshake,
 						PacketNumber: protocol.InvalidPacketNumber,
 					},
-					Raw:        qlog.RawInfo{Length: int(packet1.Size())},
-					DatagramID: datagramID1,
+					Raw:                     qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: qlog.OmitLength},
+					DatagramPayloadChecksum: datagramPayloadChecksum1,
 				},
 				qlog.PacketBuffered{
 					Header: qlog.PacketHeader{
 						PacketType:   qlog.PacketTypeHandshake,
 						PacketNumber: protocol.InvalidPacketNumber,
 					},
-					Raw:        qlog.RawInfo{Length: int(packet2.Size())},
-					DatagramID: datagramID2,
+					Raw:                     qlog.RawInfo{Length: int(packet2.Size()), PayloadLength: qlog.OmitLength},
+					DatagramPayloadChecksum: datagramPayloadChecksum2,
 				},
 			},
 			eventRecorder.Events(qlog.PacketBuffered{}),
@@ -1683,7 +1791,7 @@ func TestConnectionPacketBuffering(t *testing.T) {
 		hdr3.PacketNumber = 3
 		hdrs["packet3"] = &hdr3
 		tc.packer.EXPECT().PackCoalescedPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
-		cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventReceivedReadKeys})
+		cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventReceived1RTTReadKeys})
 		cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent})
 
 		gomock.InOrder(
@@ -1716,7 +1824,7 @@ func TestConnectionPacketBuffering(t *testing.T) {
 		)
 
 		packet3 := getLongHeaderPacket(t, tc.remoteAddr, &hdr3, []byte("packet3"))
-		datagramID3 := qlog.CalculateDatagramID(packet3.data)
+		datagramPayloadChecksum3 := qlog.CalculateDatagramPayloadChecksum(packet3.data)
 		tc.conn.handlePacket(packet3)
 
 		synctest.Wait()
@@ -1735,9 +1843,9 @@ func TestConnectionPacketBuffering(t *testing.T) {
 						PacketNumber:     3,
 						Version:          protocol.Version1,
 					},
-					Raw:        qlog.RawInfo{Length: int(packet3.Size()), PayloadLength: 8},
-					DatagramID: datagramID3,
-					Frames:     []qlog.Frame{{Frame: &qlog.CryptoFrame{Length: 6}}},
+					Raw:                     qlog.RawInfo{Length: int(packet3.Size()), PayloadLength: 8},
+					DatagramPayloadChecksum: datagramPayloadChecksum3,
+					Frames:                  []qlog.Frame{{Frame: &qlog.CryptoFrame{Length: 6}}},
 				},
 				qlog.PacketReceived{
 					Header: qlog.PacketHeader{
@@ -1747,9 +1855,9 @@ func TestConnectionPacketBuffering(t *testing.T) {
 						PacketNumber:     1,
 						Version:          protocol.Version1,
 					},
-					Raw:        qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: 8},
-					DatagramID: datagramID1,
-					Frames:     []qlog.Frame{},
+					Raw:                     qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: 8},
+					DatagramPayloadChecksum: datagramPayloadChecksum1,
+					Frames:                  []qlog.Frame{},
 				},
 				qlog.PacketReceived{
 					Header: qlog.PacketHeader{
@@ -1759,9 +1867,9 @@ func TestConnectionPacketBuffering(t *testing.T) {
 						PacketNumber:     2,
 						Version:          protocol.Version1,
 					},
-					Raw:        qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: 8},
-					DatagramID: datagramID2,
-					Frames:     []qlog.Frame{},
+					Raw:                     qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: 8},
+					DatagramPayloadChecksum: datagramPayloadChecksum2,
+					Frames:                  []qlog.Frame{},
 				},
 			},
 			eventRecorder.Events(qlog.PacketReceived{}, qlog.PacketBuffered{}),
@@ -1781,6 +1889,51 @@ func TestConnectionPacketBuffering(t *testing.T) {
 			t.Fatal("timeout")
 		}
 	})
+}
+
+func TestConnectionInitialPacketSizeFallback(t *testing.T) {
+	if !udp.IsSendMsgSizeErr(syscall.EMSGSIZE) {
+		t.Skip("message too long errors aren't recognized on this platform")
+	}
+	for _, initialSize := range []uint16{0, protocol.MinInitialPacketSize} {
+		t.Run(strconv.Itoa(int(initialSize)), func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			sender := NewMockSender(mockCtrl)
+			tc := newClientTestConnection(t, mockCtrl, &Config{InitialPacketSize: initialSize}, false, connectionOptSender(sender))
+
+			buf := udp.GetPacketBuffer()
+			buf.Data = buf.Data[:tc.conn.config.initialPacketSize()]
+			require.Nil(t, tc.conn.mtuDiscoverer)
+			packet := &coalescedPacket{buffer: buf, longHdrPackets: []*longHeaderPacket{{
+				header: &wire.ExtendedHeader{Header: wire.Header{Type: protocol.PacketTypeInitial}},
+				length: buf.Len(),
+			}}}
+			tc.sendConn.EXPECT().Write(buf.Data, uint16(0), protocol.ECT0).Return(fmt.Errorf("sendmsg: %w", syscall.EMSGSIZE))
+			err := tc.conn.sendPackedCoalescedPacket(packet, protocol.ECT0, monotime.Now())
+			if initialSize != 0 {
+				require.ErrorIs(t, err, syscall.EMSGSIZE)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, protocol.ByteCount(protocol.MinInitialPacketSize), tc.conn.maxPacketSize())
+			require.Equal(t, uint32(estimateMaxPayloadSize(protocol.MinInitialPacketSize)), tc.conn.maxPayloadSizeEstimate.Load())
+			require.Zero(t, tc.conn.config.InitialPacketSize)
+
+			tc.conn.peerParams.Store(&wire.TransportParameters{MaxUDPPayloadSize: 1300, ActiveConnectionIDLimit: 2})
+			tc.conn.applyTransportParameters()
+			require.Equal(t, protocol.ByteCount(protocol.MinInitialPacketSize), tc.conn.maxPacketSize())
+
+			// The next packet goes through the send queue before handshake confirmation.
+			buf = udp.GetPacketBuffer()
+			buf.Data = buf.Data[:protocol.MinInitialPacketSize]
+			defer buf.Release()
+			packet.buffer = buf
+			packet.longHdrPackets[0].header.PacketNumber++
+			packet.longHdrPackets[0].length = buf.Len()
+			sender.EXPECT().Send(buf, uint16(0), protocol.ECT0)
+			require.NoError(t, tc.conn.sendPackedCoalescedPacket(packet, protocol.ECT0, monotime.Now()))
+		})
+	}
 }
 
 func TestConnectionPacketPacing(t *testing.T) {
@@ -1827,15 +1980,15 @@ func TestConnectionPacketPacing(t *testing.T) {
 		sph.EXPECT().ECNMode(gomock.Any()).AnyTimes()
 		for i := range 3 {
 			tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), Version1).DoAndReturn(
-				func(buf *packetBuffer, _ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, error) {
+				func(buf *udp.PacketBuffer, _ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, error) {
 					buf.Data = append(buf.Data, []byte("packet"+strconv.Itoa(i+1))...)
 					return shortHeaderPacket{PacketNumber: protocol.PacketNumber(i + 1)}, nil
 				},
 			)
 		}
 		tc.packer.EXPECT().PackAckOnlyPacket(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(_ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, *packetBuffer, error) {
-				buf := getPacketBuffer()
+			func(_ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error) {
+				buf := udp.GetPacketBuffer()
 				buf.Data = []byte("ack")
 				return shortHeaderPacket{PacketNumber: 1}, buf, nil
 			},
@@ -1847,7 +2000,7 @@ func TestConnectionPacketPacing(t *testing.T) {
 			data []byte
 		}
 		sendChan := make(chan sentPacket, 10)
-		sender.EXPECT().Send(gomock.Any(), gomock.Any(), gomock.Any()).Do(func(b *packetBuffer, _ uint16, _ protocol.ECN) {
+		sender.EXPECT().Send(gomock.Any(), gomock.Any(), gomock.Any()).Do(func(b *udp.PacketBuffer, _ uint16, _ protocol.ECN) {
 			sendChan <- sentPacket{time: monotime.Now(), data: b.Data}
 		}).Times(4)
 
@@ -1972,7 +2125,8 @@ func TestConnectionIdleTimeout(t *testing.T) {
 		// the idle timeout is set when the transport parameters are received
 		const idleTimeout = 500 * time.Millisecond
 		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
-			MaxIdleTimeout: idleTimeout,
+			MaxIdleTimeout:            idleTimeout,
+			InitialSourceConnectionID: protocol.ZeroLengthConnectionID,
 		}))
 
 		sph.EXPECT().GetLossDetectionTimeout().AnyTimes()
@@ -1981,7 +2135,7 @@ func TestConnectionIdleTimeout(t *testing.T) {
 		sph.EXPECT().ECNMode(gomock.Any()).AnyTimes()
 		var lastSendTime monotime.Time
 		tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(buf *packetBuffer, _ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, error) {
+			func(buf *udp.PacketBuffer, _ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, error) {
 				buf.Data = append(buf.Data, []byte("foobar")...)
 				lastSendTime = monotime.Now()
 				return shortHeaderPacket{Frames: []ackhandler.Frame{{Frame: &wire.PingFrame{}}}, Length: 6}, nil
@@ -2038,11 +2192,12 @@ func testConnectionKeepAlive(t *testing.T, enable, expectKeepAlive bool) {
 		// the idle timeout is set when the transport parameters are received
 		const idleTimeout = 50 * time.Millisecond
 		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
-			MaxIdleTimeout: idleTimeout,
+			MaxIdleTimeout:            idleTimeout,
+			InitialSourceConnectionID: protocol.ZeroLengthConnectionID,
 		}))
 
 		// Receive a packet. This starts the keep-alive timer.
-		buf := getPacketBuffer()
+		buf := udp.GetPacketBuffer()
 		var err error
 		buf.Data, err = wire.AppendShortHeader(buf.Data, tc.srcConnID, 1, protocol.PacketNumberLen1, protocol.KeyPhaseZero)
 		require.NoError(t, err)
@@ -2065,7 +2220,7 @@ func testConnectionKeepAlive(t *testing.T, enable, expectKeepAlive bool) {
 		case true:
 			// record the time of the keep-alive is sent
 			tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(buffer *packetBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
+				func(buffer *udp.PacketBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
 					packTime = monotime.Now()
 					close(done)
 					return shortHeaderPacket{}, errNothingToPack
@@ -2133,7 +2288,7 @@ func TestConnectionACKTimer(t *testing.T) {
 
 		for range 2 {
 			calls = append(calls, tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(buf *packetBuffer, _ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, error) {
+				func(buf *udp.PacketBuffer, _ protocol.ByteCount, _ monotime.Time, _ protocol.Version) (shortHeaderPacket, error) {
 					buf.Data = append(buf.Data, []byte("foobar")...)
 					times = append(times, monotime.Now())
 					rph := tc.receivedPacketHandler()
@@ -2141,7 +2296,7 @@ func TestConnectionACKTimer(t *testing.T) {
 						// After first packet is sent, set alarm timeout for the next iteration
 						// Get the ACK frame to reset state, then receive a new packet to set alarm
 						_ = rph.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), false)
-						alarmRcvTime := monotime.Now().Add(alarmTimeout - protocol.MaxAckDelay)
+						alarmRcvTime := monotime.Now().Add(alarmTimeout - ackhandler.MaxAckDelay)
 						_ = rph.ReceivedPacket(2, protocol.ECNNon, protocol.Encryption1RTT, alarmRcvTime, true)
 					} else {
 						// After second packet is sent, set alarm timeout far in the future
@@ -2152,7 +2307,7 @@ func TestConnectionACKTimer(t *testing.T) {
 				},
 			))
 			calls = append(calls, tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(*packetBuffer, protocol.ByteCount, monotime.Time, protocol.Version) (shortHeaderPacket, error) {
+				func(*udp.PacketBuffer, protocol.ByteCount, monotime.Time, protocol.Version) (shortHeaderPacket, error) {
 					done <- struct{}{}
 					return shortHeaderPacket{}, errNothingToPack
 				},
@@ -2217,7 +2372,7 @@ func TestConnectionGSOBatch(t *testing.T) {
 			expectedData = append(expectedData, data...)
 
 			tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(buffer *packetBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
+				func(buffer *udp.PacketBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
 					buffer.Data = append(buffer.Data, data...)
 					return shortHeaderPacket{PacketNumber: protocol.PacketNumber(i)}, nil
 				},
@@ -2289,7 +2444,7 @@ func TestConnectionGSOBatchPacketSize(t *testing.T) {
 			expectedData = append(expectedData, data...)
 
 			calls = append(calls, tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(buffer *packetBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
+				func(buffer *udp.PacketBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
 					buffer.Data = append(buffer.Data, data...)
 					return shortHeaderPacket{PacketNumber: protocol.PacketNumber(10 + i)}, nil
 				},
@@ -2299,7 +2454,7 @@ func TestConnectionGSOBatchPacketSize(t *testing.T) {
 		// We therefore send a "foobar", so we can check that we're actually generating two GSO batches.
 		calls = append(calls,
 			tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(buffer *packetBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
+				func(buffer *udp.PacketBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
 					buffer.Data = append(buffer.Data, []byte("foobar")...)
 					return shortHeaderPacket{PacketNumber: protocol.PacketNumber(14)}, nil
 				},
@@ -2373,7 +2528,7 @@ func TestConnectionGSOBatchECN(t *testing.T) {
 			expectedData = append(expectedData, data...)
 
 			calls = append(calls, tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(buffer *packetBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
+				func(buffer *udp.PacketBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
 					buffer.Data = append(buffer.Data, data...)
 					if i == 2 {
 						ecnMode = protocol.ECNCE
@@ -2386,7 +2541,7 @@ func TestConnectionGSOBatchECN(t *testing.T) {
 		// We therefore send a "foobar", so we can check that we're actually generating two GSO batches.
 		calls = append(calls,
 			tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(buffer *packetBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
+				func(buffer *udp.PacketBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
 					buffer.Data = append(buffer.Data, []byte("foobar")...)
 					return shortHeaderPacket{PacketNumber: protocol.PacketNumber(24)}, nil
 				},
@@ -2468,13 +2623,13 @@ func testConnectionPTOProbePackets(t *testing.T, encLevel protocol.EncryptionLev
 		sph.EXPECT().SendMode(gomock.Any()).Return(sendMode)
 		sph.EXPECT().SendMode(gomock.Any()).Return(ackhandler.SendNone)
 		sph.EXPECT().ECNMode(gomock.Any())
-		sph.EXPECT().QueueProbePacket(encLevel).Return(false)
+		sph.EXPECT().QueueProbePacket(encLevel.PacketNumberSpace()).Return(false)
 		sph.EXPECT().SentPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
 
 		tc.packer.EXPECT().PackPTOProbePacket(encLevel, gomock.Any(), true, gomock.Any(), protocol.Version1).DoAndReturn(
 			func(protocol.EncryptionLevel, protocol.ByteCount, bool, monotime.Time, protocol.Version) (*coalescedPacket, error) {
 				return &coalescedPacket{
-					buffer:         getPacketBuffer(),
+					buffer:         udp.GetPacketBuffer(),
 					shortHdrPacket: &shortHeaderPacket{PacketNumber: 1},
 				}, nil
 			},
@@ -2530,7 +2685,7 @@ func TestConnectionCongestionControl(t *testing.T) {
 		// Since we're already sending out packets, we don't expect any calls to PackAckOnlyPacket
 		for i := range 2 {
 			tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(buffer *packetBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
+				func(buffer *udp.PacketBuffer, count protocol.ByteCount, t monotime.Time, version protocol.Version) (shortHeaderPacket, error) {
 					buffer.Data = append(buffer.Data, []byte("foobar")...)
 					return shortHeaderPacket{PacketNumber: protocol.PacketNumber(i)}, nil
 				},
@@ -2559,7 +2714,7 @@ func TestConnectionCongestionControl(t *testing.T) {
 		done2 := make(chan struct{})
 		sph.EXPECT().SendMode(gomock.Any()).Return(ackhandler.SendAck)
 		tc.packer.EXPECT().PackAckOnlyPacket(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(protocol.ByteCount, monotime.Time, protocol.Version) (shortHeaderPacket, *packetBuffer, error) {
+			func(protocol.ByteCount, monotime.Time, protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error) {
 				close(done2)
 				return shortHeaderPacket{}, nil, errNothingToPack
 			},
@@ -2655,7 +2810,7 @@ func testConnectionSendQueue(t *testing.T, enableGSO bool) {
 		sender.EXPECT().WouldBlock().AnyTimes()
 		unblocked := make(chan struct{})
 		tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(*packetBuffer, protocol.ByteCount, monotime.Time, protocol.Version) (shortHeaderPacket, error) {
+			func(*udp.PacketBuffer, protocol.ByteCount, monotime.Time, protocol.Version) (shortHeaderPacket, error) {
 				close(unblocked)
 				return shortHeaderPacket{}, errNothingToPack
 			},
@@ -2686,16 +2841,82 @@ func testConnectionSendQueue(t *testing.T, enableGSO bool) {
 	})
 }
 
+// When the send queue frees up after the send loop stopped, but before the run loop checks it,
+// the run loop needs to keep sending.
+// See https://github.com/quic-go/quic-go/issues/6189 for more details.
+func TestConnectionSendQueueFreedBeforeCheck(t *testing.T) {
+	t.Run("with GSO", func(t *testing.T) {
+		testConnectionSendQueueFreedBeforeCheck(t, true)
+	})
+	t.Run("without GSO", func(t *testing.T) {
+		testConnectionSendQueueFreedBeforeCheck(t, false)
+	})
+}
+
+func testConnectionSendQueueFreedBeforeCheck(t *testing.T, enableGSO bool) {
+	synctest.Test(t, func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		sph := mockackhandler.NewMockSentPacketHandler(mockCtrl)
+		sender := NewMockSender(mockCtrl)
+		tc := newServerTestConnection(t,
+			mockCtrl,
+			nil,
+			enableGSO,
+			connectionOptSender(sender),
+			connectionOptHandshakeConfirmed(),
+			connectionOptSentPacketHandler(sph),
+		)
+
+		sender.EXPECT().Run().MaxTimes(1)
+		sender.EXPECT().WouldBlock()              // the run loop checks before sending
+		sender.EXPECT().WouldBlock().Return(true) // the send loop stops
+		sender.EXPECT().WouldBlock().AnyTimes()   // the queue has freed up
+		sph.EXPECT().GetLossDetectionTimeout().AnyTimes()
+		sph.EXPECT().SentPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
+		sph.EXPECT().SendMode(gomock.Any()).Return(ackhandler.SendAny).AnyTimes()
+		sph.EXPECT().ECNMode(gomock.Any()).AnyTimes()
+		sender.EXPECT().Send(gomock.Any(), gomock.Any(), gomock.Any())
+		tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
+			shortHeaderPacket{PacketNumber: protocol.PacketNumber(1)}, nil,
+		)
+		// sending continues without another call to scheduleSending
+		tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
+			shortHeaderPacket{}, errNothingToPack,
+		)
+
+		errChan := make(chan error, 1)
+		go func() { errChan <- tc.conn.run() }()
+		tc.conn.scheduleSending()
+
+		synctest.Wait()
+		require.True(t, mockCtrl.Satisfied())
+
+		// test teardown
+		sender.EXPECT().Close()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		tc.conn.destroy(nil)
+
+		synctest.Wait()
+
+		select {
+		case err := <-errChan:
+			require.NoError(t, err)
+		default:
+			t.Fatal("timeout")
+		}
+	})
+}
+
 func getVersionNegotiationPacket(src, dest protocol.ConnectionID, versions []protocol.Version) receivedPacket {
 	b := wire.ComposeVersionNegotiation(
-		protocol.ArbitraryLenConnectionID(src.Bytes()),
 		protocol.ArbitraryLenConnectionID(dest.Bytes()),
+		protocol.ArbitraryLenConnectionID(src.Bytes()),
 		versions,
 	)
 	return receivedPacket{
 		rcvTime: monotime.Now(),
 		data:    b,
-		buffer:  getPacketBuffer(),
+		buffer:  udp.GetPacketBuffer(),
 	}
 }
 
@@ -2704,6 +2925,8 @@ func TestConnectionVersionNegotiation(t *testing.T) {
 		mockCtrl := gomock.NewController(t)
 		var eventRecorder events.Recorder
 		tc := newClientTestConnection(t, mockCtrl, nil, false, connectionOptTracer(&eventRecorder))
+		// no CONNECTION_CLOSE is sent, even after sending the first Initial
+		tc.conn.sentFirstPacket = true
 
 		tc.packer.EXPECT().PackCoalescedPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 		tc.connRunner.EXPECT().Remove(gomock.Any())
@@ -2724,9 +2947,9 @@ func TestConnectionVersionNegotiation(t *testing.T) {
 
 		select {
 		case err := <-errChan:
-			var rerr *errCloseForRecreating
-			require.ErrorAs(t, err, &rerr)
-			require.Equal(t, rerr.nextVersion, protocol.Version2)
+			var serr *errSwitchVersion
+			require.ErrorAs(t, err, &serr)
+			require.Equal(t, serr.nextVersion, protocol.Version2)
 		default:
 			t.Fatal("should have received a Version Negotiation packet")
 		}
@@ -2744,9 +2967,14 @@ func TestConnectionVersionNegotiation(t *testing.T) {
 					ClientVersions: []qlog.Version{protocol.Version1, protocol.Version2},
 					ChosenVersion:  protocol.Version2,
 				},
+				qlog.ConnectionClosed{
+					Initiator: qlog.InitiatorLocal,
+					Trigger:   qlog.ConnectionCloseTriggerVersionMismatch,
+				},
 			},
-			eventRecorder.Events(qlog.VersionNegotiationReceived{}, qlog.VersionInformation{}),
+			eventRecorder.Events(qlog.VersionNegotiationReceived{}, qlog.VersionInformation{}, qlog.ConnectionClosed{}),
 		)
+		require.True(t, eventRecorder.Closed())
 	})
 }
 
@@ -2806,51 +3034,50 @@ func TestConnectionVersionNegotiationNoMatch(t *testing.T) {
 }
 
 func TestConnectionVersionNegotiationInvalidPackets(t *testing.T) {
-	mockCtrl := gomock.NewController(t)
 	var eventRecorder events.Recorder
-	tc := newClientTestConnection(t,
-		mockCtrl,
-		nil,
-		false,
-		connectionOptTracer(&eventRecorder),
-	)
+	tc := newClientTestConnection(t, nil, nil, false, connectionOptTracer(&eventRecorder))
+
+	requireDropped := func(vnp receivedPacket, trigger qlog.PacketDropReason) {
+		t.Helper()
+		wasProcessed, err := tc.conn.handleOnePacket(vnp, 0, activePathID)
+		require.NoError(t, err)
+		require.False(t, wasProcessed)
+		require.Equal(t,
+			[]qlogwriter.Event{
+				qlog.PacketDropped{
+					Header:  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, PacketType: qlog.PacketTypeVersionNegotiation},
+					Raw:     qlog.RawInfo{Length: int(vnp.Size()), PayloadLength: qlog.OmitLength},
+					Trigger: trigger,
+				},
+			},
+			eventRecorder.Events(qlog.PacketDropped{}),
+		)
+		eventRecorder.Clear()
+	}
 
 	// offers the current version
-	vnp := getVersionNegotiationPacket(
-		tc.destConnID,
-		tc.srcConnID,
-		[]protocol.Version{1234, protocol.Version1},
-	)
-	wasProcessed, err := tc.conn.handleOnePacket(vnp, 0)
-	require.NoError(t, err)
-	require.False(t, wasProcessed)
-	require.Equal(t,
-		[]qlogwriter.Event{
-			qlog.PacketDropped{
-				Header:  qlog.PacketHeader{PacketType: qlog.PacketTypeVersionNegotiation},
-				Raw:     qlog.RawInfo{Length: int(vnp.Size())},
-				Trigger: qlog.PacketDropUnexpectedVersion,
-			},
-		},
-		eventRecorder.Events(qlog.PacketDropped{}),
-	)
-	require.True(t, mockCtrl.Satisfied())
-	eventRecorder.Clear()
+	vnp := getVersionNegotiationPacket(tc.destConnID, tc.srcConnID, []protocol.Version{1234, protocol.Version1})
+	requireDropped(vnp, qlog.PacketDropUnexpectedVersion)
 
 	// unparseable, since it's missing 2 bytes
 	vnp.data = vnp.data[:len(vnp.data)-2]
-	wasProcessed, err = tc.conn.handleOnePacket(vnp, 0)
+	requireDropped(vnp, qlog.PacketDropHeaderParseError)
+
+	// doesn't echo the Destination Connection ID of the Initial
+	requireDropped(
+		getVersionNegotiationPacket(protocol.ParseConnectionID([]byte{1, 2, 3, 4}), tc.srcConnID, []protocol.Version{1234}),
+		qlog.PacketDropUnexpectedSourceConnectionID,
+	)
+
+	// received after a Retry
+	tc.packer.EXPECT().SetToken([]byte("foobar"))
+	retry := getRetryPacket(t, protocol.ParseConnectionID([]byte{1, 2, 3, 4}), tc.srcConnID, tc.destConnID, []byte("foobar"))
+	wasProcessed, err := tc.conn.handleOnePacket(retry, 0, activePathID)
 	require.NoError(t, err)
-	require.False(t, wasProcessed)
-	require.Equal(t,
-		[]qlogwriter.Event{
-			qlog.PacketDropped{
-				Header:  qlog.PacketHeader{PacketType: qlog.PacketTypeVersionNegotiation},
-				Raw:     qlog.RawInfo{Length: int(vnp.Size())},
-				Trigger: qlog.PacketDropHeaderParseError,
-			},
-		},
-		eventRecorder.Events(qlog.PacketDropped{}),
+	require.True(t, wasProcessed)
+	requireDropped(
+		getVersionNegotiationPacket(tc.destConnID, tc.srcConnID, []protocol.Version{1234}),
+		qlog.PacketDropUnexpectedPacket,
 	)
 }
 
@@ -2869,7 +3096,7 @@ func getRetryPacket(t *testing.T, src, dest, origDest protocol.ConnectionID, tok
 	return receivedPacket{
 		rcvTime: monotime.Now(),
 		data:    b,
-		buffer:  getPacketBuffer(),
+		buffer:  udp.GetPacketBuffer(),
 	}
 }
 
@@ -2890,19 +3117,20 @@ func TestConnectionRetryDrops(t *testing.T) {
 	// invalid integrity tag
 	retry := getRetryPacket(t, newConnID, tc.srcConnID, tc.destConnID, []byte("foobar"))
 	retry.data[len(retry.data)-1]++
-	wasProcessed, err := tc.conn.handleOnePacket(retry, 0)
+	wasProcessed, err := tc.conn.handleOnePacket(retry, 0, activePathID)
 	require.NoError(t, err)
 	require.False(t, wasProcessed)
 	require.Equal(t,
 		[]qlogwriter.Event{
 			qlog.PacketDropped{
 				Header: qlog.PacketHeader{
+					PacketNumber:     protocol.InvalidPacketNumber,
 					PacketType:       qlog.PacketTypeRetry,
 					SrcConnectionID:  newConnID,
 					DestConnectionID: tc.srcConnID,
 					Version:          protocol.Version1,
 				},
-				Raw:     qlog.RawInfo{Length: int(retry.Size())},
+				Raw:     qlog.RawInfo{Length: int(retry.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropPayloadDecryptError,
 			},
 		},
@@ -2912,19 +3140,20 @@ func TestConnectionRetryDrops(t *testing.T) {
 
 	// receive a retry that doesn't change the connection ID
 	retry = getRetryPacket(t, tc.destConnID, tc.srcConnID, tc.destConnID, []byte("foobar"))
-	wasProcessed, err = tc.conn.handleOnePacket(retry, 0)
+	wasProcessed, err = tc.conn.handleOnePacket(retry, 0, activePathID)
 	require.NoError(t, err)
 	require.False(t, wasProcessed)
 	require.Equal(t,
 		[]qlogwriter.Event{
 			qlog.PacketDropped{
 				Header: qlog.PacketHeader{
+					PacketNumber:     protocol.InvalidPacketNumber,
 					PacketType:       qlog.PacketTypeRetry,
 					SrcConnectionID:  tc.destConnID,
 					DestConnectionID: tc.srcConnID,
 					Version:          protocol.Version1,
 				},
-				Raw:     qlog.RawInfo{Length: int(retry.Size())},
+				Raw:     qlog.RawInfo{Length: int(retry.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropUnexpectedPacket,
 			},
 		},
@@ -2954,10 +3183,10 @@ func TestConnectionRetryAfterReceivedPacket(t *testing.T) {
 	)
 	wasProcessed, err := tc.conn.handleOnePacket(receivedPacket{
 		data:       regular,
-		buffer:     getPacketBuffer(),
+		buffer:     udp.GetPacketBuffer(),
 		rcvTime:    monotime.Now(),
 		remoteAddr: tc.remoteAddr,
-	}, 0)
+	}, 0, activePathID)
 	require.NoError(t, err)
 	require.True(t, wasProcessed)
 
@@ -2975,7 +3204,7 @@ func TestConnectionRetryAfterReceivedPacket(t *testing.T) {
 
 	// receive a retry
 	retry := getRetryPacket(t, tc.destConnID, tc.srcConnID, tc.destConnID, []byte("foobar"))
-	wasProcessed, err = tc.conn.handleOnePacket(retry, 0)
+	wasProcessed, err = tc.conn.handleOnePacket(retry, 0, activePathID)
 	require.NoError(t, err)
 	require.False(t, wasProcessed)
 
@@ -2983,12 +3212,13 @@ func TestConnectionRetryAfterReceivedPacket(t *testing.T) {
 		[]qlogwriter.Event{
 			qlog.PacketDropped{
 				Header: qlog.PacketHeader{
+					PacketNumber:     protocol.InvalidPacketNumber,
 					PacketType:       qlog.PacketTypeRetry,
 					SrcConnectionID:  tc.conn.origDestConnID,
 					DestConnectionID: tc.srcConnID,
 					Version:          tc.conn.version,
 				},
-				Raw:     qlog.RawInfo{Length: int(retry.Size())},
+				Raw:     qlog.RawInfo{Length: int(retry.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropUnexpectedPacket,
 			},
 		},
@@ -3060,7 +3290,7 @@ func testConnectionConnectionIDChanges(t *testing.T, sendRetry bool) {
 							Version:          protocol.Version1,
 							Token:            &qlog.Token{Raw: []byte("foobar")},
 						},
-						Raw: qlog.RawInfo{Length: int(retry.Size())},
+						Raw: qlog.RawInfo{Length: int(retry.Size()), PayloadLength: qlog.OmitLength},
 					},
 				},
 				eventRecorder.Events(qlog.PacketReceived{}, qlog.PacketDropped{}),
@@ -3102,18 +3332,22 @@ func testConnectionConnectionIDChanges(t *testing.T, sendRetry bool) {
 						PacketNumber:     1,
 						Version:          protocol.Version1,
 					},
-					Raw:        qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: int(hdr1.Length)},
-					DatagramID: qlog.CalculateDatagramID(packet1.data),
-					Frames:     []qlog.Frame{},
+					Raw:                     qlog.RawInfo{Length: int(packet1.Size()), PayloadLength: int(hdr1.Length)},
+					DatagramPayloadChecksum: qlog.CalculateDatagramPayloadChecksum(packet1.data),
+					Frames:                  []qlog.Frame{},
 				},
 			},
 			eventRecorder.Events(qlog.PacketReceived{}, qlog.PacketDropped{}),
 		)
 		eventRecorder.Clear()
 
-		// Send the second packet. We refuse to accept it, because the connection ID is changed again.
-		packet2 := receivedPacket{data: makeInitialPacket(t, &hdr2), buffer: getPacketBuffer(), rcvTime: monotime.Now(), remoteAddr: tc.remoteAddr}
+		// Send an Initial and a Handshake packet. We refuse to accept them, because the connection ID is changed again.
+		packet2 := receivedPacket{data: makeInitialPacket(t, &hdr2), buffer: udp.GetPacketBuffer(), rcvTime: monotime.Now(), remoteAddr: tc.remoteAddr}
 		tc.conn.handlePacket(packet2)
+		hdr3 := hdr2
+		hdr3.Type = protocol.PacketTypeHandshake
+		packet3 := getLongHeaderPacket(t, tc.remoteAddr, &hdr3, make([]byte, 198))
+		tc.conn.handlePacket(packet3)
 
 		synctest.Wait()
 
@@ -3121,12 +3355,25 @@ func testConnectionConnectionIDChanges(t *testing.T, sendRetry bool) {
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
 					Header: qlog.PacketHeader{
-						PacketType:   qlog.PacketTypeInitial,
-						PacketNumber: protocol.InvalidPacketNumber,
+						PacketType:       qlog.PacketTypeInitial,
+						DestConnectionID: tc.srcConnID,
+						SrcConnectionID:  newConnID2,
+						PacketNumber:     protocol.InvalidPacketNumber,
 					},
-					Raw:        qlog.RawInfo{Length: int(packet2.Size())},
-					DatagramID: qlog.CalculateDatagramID(packet2.data),
-					Trigger:    qlog.PacketDropUnknownConnectionID,
+					Raw:                     qlog.RawInfo{Length: int(packet2.Size()), PayloadLength: qlog.OmitLength},
+					DatagramPayloadChecksum: qlog.CalculateDatagramPayloadChecksum(packet2.data),
+					Trigger:                 qlog.PacketDropUnexpectedSourceConnectionID,
+				},
+				qlog.PacketDropped{
+					Header: qlog.PacketHeader{
+						PacketType:       qlog.PacketTypeHandshake,
+						DestConnectionID: tc.srcConnID,
+						SrcConnectionID:  newConnID2,
+						PacketNumber:     protocol.InvalidPacketNumber,
+					},
+					Raw:                     qlog.RawInfo{Length: int(packet3.Size()), PayloadLength: qlog.OmitLength},
+					DatagramPayloadChecksum: qlog.CalculateDatagramPayloadChecksum(packet3.data),
+					Trigger:                 qlog.PacketDropUnexpectedSourceConnectionID,
 				},
 			},
 			eventRecorder.Events(qlog.PacketDropped{}, qlog.PacketReceived{}),
@@ -3182,7 +3429,6 @@ func TestConnectionEarlyClose(t *testing.T) {
 
 		select {
 		case err := <-errChan:
-			require.Error(t, err)
 			require.ErrorContains(t, err, "early error")
 			code := qerr.InternalError
 			require.Equal(t,
@@ -3202,29 +3448,48 @@ func TestConnectionEarlyClose(t *testing.T) {
 }
 
 func TestConnectionPathValidation(t *testing.T) {
-	t.Run("NAT rebinding", func(t *testing.T) {
-		testConnectionPathValidation(t, true)
-	})
-
-	t.Run("intentional migration", func(t *testing.T) {
-		testConnectionPathValidation(t, false)
-	})
+	for _, test := range []struct {
+		name       string
+		disableMTU bool
+		df         bool
+	}{
+		{name: "MTU discovery disabled", disableMTU: true, df: true},
+		{name: "DF unsupported"},
+		{name: "MTU discovery enabled", df: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Run("NAT rebinding", func(t *testing.T) {
+				testConnectionPathValidation(t, true, test.disableMTU, test.df)
+			})
+			t.Run("intentional migration", func(t *testing.T) {
+				testConnectionPathValidation(t, false, test.disableMTU, test.df)
+			})
+		})
+	}
 }
 
-func testConnectionPathValidation(t *testing.T, isNATRebinding bool) {
+func testConnectionPathValidation(t *testing.T, isNATRebinding, disableMTU, df bool) {
 	synctest.Test(t, func(t *testing.T) {
-		mockCtrl := gomock.NewController(t)
+		mockCtrl := gomock.NewController(t, gomock.WithOverridableExpectations())
 		unpacker := NewMockUnpacker(mockCtrl)
 		tc := newServerTestConnection(
 			t,
 			mockCtrl,
-			nil,
+			&Config{DisablePathMTUDiscovery: disableMTU, InitialPacketSize: 1234, EnableDatagrams: true},
 			false,
 			connectionOptUnpacker(unpacker),
 			connectionOptHandshakeConfirmed(),
 			connectionOptRTT(time.Second),
 		)
-		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{MaxUDPPayloadSize: 1456}))
+		tc.sendConn.EXPECT().capabilities().Return(udp.Capabilities{DF: df}).AnyTimes()
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+			MaxUDPPayloadSize:         1456,
+			MaxDatagramFrameSize:      1456,
+			InitialSourceConnectionID: protocol.ZeroLengthConnectionID,
+		}))
+		ping, _ := tc.conn.mtuDiscoverer.GetPing(monotime.Now())
+		ping.Handler.OnAcked(ping.Frame)
+		tc.conn.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(tc.conn.mtuDiscoverer.CurrentSize())))
 
 		newRemoteAddr := &net.UDPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 1234}
 		require.NotEqual(t, tc.remoteAddr, newRemoteAddr)
@@ -3243,13 +3508,13 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding bool) {
 				protocol.PacketNumber(10), protocol.PacketNumberLen2, protocol.KeyPhaseZero, payload, nil,
 			),
 			tc.packer.EXPECT().PackPathProbePacket(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(_ protocol.ConnectionID, frames []ackhandler.Frame, _ protocol.Version) (shortHeaderPacket, *packetBuffer, error) {
+				func(_ protocol.ConnectionID, frames []ackhandler.Frame, _ protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error) {
 					pathChallenge = frames[0].Frame.(*wire.PathChallengeFrame)
-					return shortHeaderPacket{IsPathProbePacket: true}, getPacketBuffer(), nil
+					return shortHeaderPacket{IsPathProbePacket: true}, udp.GetPacketBuffer(), nil
 				},
 			),
-			tc.sendConn.EXPECT().WriteTo(gomock.Any(), newRemoteAddr).DoAndReturn(
-				func([]byte, net.Addr) error { close(probeSent); return nil },
+			tc.sendConn.EXPECT().WriteTo(gomock.Any(), newRemoteAddr, udp.PacketInfo{}).DoAndReturn(
+				func([]byte, net.Addr, udp.PacketInfo) error { close(probeSent); return nil },
 			),
 			tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
 				shortHeaderPacket{}, errNothingToPack,
@@ -3258,7 +3523,7 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding bool) {
 
 		tc.conn.handlePacket(receivedPacket{
 			data:       make([]byte, 10),
-			buffer:     getPacketBuffer(),
+			buffer:     udp.GetPacketBuffer(),
 			remoteAddr: newRemoteAddr,
 			rcvTime:    monotime.Now(),
 		})
@@ -3285,14 +3550,14 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding bool) {
 		if isNATRebinding {
 			calls = append(calls,
 				tc.sendConn.EXPECT().ChangeRemoteAddr(newRemoteAddr, gomock.Any()).Do(
-					func(net.Addr, packetInfo) { close(migrated) },
+					func(net.Addr, udp.PacketInfo) { close(migrated) },
 				),
 			)
 		}
 		calls = append(calls,
 			tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
 				shortHeaderPacket{}, errNothingToPack,
-			).MaxTimes(1),
+			).AnyTimes(),
 		)
 		gomock.InOrder(calls...)
 		require.Equal(t, tc.remoteAddr, tc.conn.RemoteAddr())
@@ -3303,7 +3568,7 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding bool) {
 		}
 		tc.conn.handlePacket(receivedPacket{
 			data:       make([]byte, 100),
-			buffer:     getPacketBuffer(),
+			buffer:     udp.GetPacketBuffer(),
 			remoteAddr: addr,
 			rcvTime:    monotime.Now(),
 		})
@@ -3327,15 +3592,15 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding bool) {
 					protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero, payload, nil,
 				),
 				tc.sendConn.EXPECT().ChangeRemoteAddr(newRemoteAddr, gomock.Any()).Do(
-					func(net.Addr, packetInfo) { close(migrated) },
+					func(net.Addr, udp.PacketInfo) { close(migrated) },
 				),
 				tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
 					shortHeaderPacket{}, errNothingToPack,
-				).MaxTimes(1),
+				).AnyTimes(),
 			)
 			tc.conn.handlePacket(receivedPacket{
 				data:       make([]byte, 100),
-				buffer:     getPacketBuffer(),
+				buffer:     udp.GetPacketBuffer(),
 				remoteAddr: newRemoteAddr,
 				rcvTime:    monotime.Now(),
 			})
@@ -3348,6 +3613,13 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding bool) {
 		default:
 			t.Fatal("should have migrated")
 		}
+		frames, _ := tc.conn.framer.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+		require.True(t, slices.ContainsFunc(frames, func(f ackhandler.Frame) bool { _, ok := f.Frame.(*wire.NewTokenFrame); return ok }))
+		assert.Equal(t, protocol.ByteCount(1234), tc.conn.mtuDiscoverer.CurrentSize())
+		maxPayloadSize := estimateMaxPayloadSize(1234)
+		require.Equal(t, &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxPayloadSize)}, tc.conn.SendDatagram(make([]byte, 1234)))
+		assert.False(t, tc.conn.mtuDiscoverer.ShouldSendProbe(monotime.Now()))
+		assert.Equal(t, !disableMTU && df, tc.conn.mtuDiscoverer.ShouldSendProbe(monotime.Now().Add(time.Hour)))
 
 		// test teardown
 		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
@@ -3367,8 +3639,82 @@ func testConnectionPathValidation(t *testing.T, isNATRebinding bool) {
 func TestConnectionMigrationServer(t *testing.T) {
 	tc := newServerTestConnection(t, nil, nil, false)
 	_, err := tc.conn.AddPath(&Transport{})
-	require.Error(t, err)
 	require.ErrorContains(t, err, "server cannot initiate connection migration")
+}
+
+func TestConnectionMigrationBeforeHandshakeComplete(t *testing.T) {
+	tc := newClientTestConnection(t, nil, nil, false)
+	tc.conn.restoreTransportParameters(&wire.TransportParameters{}) // remembered for 0-RTT
+	_, err := tc.conn.AddPath(&Transport{})
+	require.ErrorContains(t, err, "cannot add path before handshake completion")
+}
+
+func TestConnectionMigrationMTUDiscovery(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		disableMTU bool
+		df         bool
+	}{
+		{name: "MTU discovery disabled", disableMTU: true, df: true},
+		{name: "DF unsupported"},
+		{name: "MTU discovery enabled", df: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			sender := NewMockSender(mockCtrl)
+			tc := newClientTestConnection(t, mockCtrl,
+				&Config{DisablePathMTUDiscovery: test.disableMTU, EnableDatagrams: true},
+				false, connectionOptSender(sender), connectionOptHandshakeConfirmed(),
+			)
+			require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       tc.destConnID,
+				OriginalDestinationConnectionID: tc.destConnID,
+				MaxUDPPayloadSize:               1456,
+				MaxDatagramFrameSize:            1456,
+			}))
+			tc.conn.applyTransportParameters()
+			now := monotime.Now()
+			ping, _ := tc.conn.mtuDiscoverer.GetPing(now)
+			ping.Handler.OnAcked(ping.Frame)
+
+			conn := NewMockRawConn(mockCtrl)
+			conn.EXPECT().LocalAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321})
+			conn.EXPECT().Capabilities().Return(udp.Capabilities{DF: test.df}).AnyTimes()
+			sender.EXPECT().Close()
+			tc.conn.switchToNewPath(&Transport{conn: conn}, now)
+			defer tc.conn.sendQueue.Close()
+
+			require.Equal(t, protocol.ByteCount(protocol.MinInitialPacketSize), tc.conn.mtuDiscoverer.CurrentSize())
+			maxPayloadSize := estimateMaxPayloadSize(protocol.MinInitialPacketSize)
+			require.Equal(t, &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxPayloadSize)}, tc.conn.SendDatagram(make([]byte, protocol.MinInitialPacketSize)))
+			require.False(t, tc.conn.mtuDiscoverer.ShouldSendProbe(now))
+			require.Equal(t, !test.disableMTU && test.df, tc.conn.mtuDiscoverer.ShouldSendProbe(now.Add(time.Hour)))
+		})
+	}
+}
+
+func TestConnectionPathChallengeTrackingLimit(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	sph := mockackhandler.NewMockSentPacketHandler(mockCtrl)
+	tc := newClientTestConnection(t, mockCtrl, nil, false,
+		connectionOptHandshakeConfirmed(),
+		connectionOptSentPacketHandler(sph),
+	)
+	require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+		InitialSourceConnectionID:       tc.destConnID,
+		OriginalDestinationConnectionID: tc.destConnID,
+	}))
+	tr := &Transport{Conn: newUDPConnLocalhost(t), StatelessResetKey: &StatelessResetKey{}}
+	defer tr.Close()
+	path, err := tc.conn.AddPath(tr)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, path.Probe(ctx), context.Canceled)
+
+	// no PATH_RESPONSE is packed if the maximum number of packets is already tracked
+	sph.EXPECT().SendMode(gomock.Any()).Return(ackhandler.SendNone)
+	require.NoError(t, tc.conn.handlePathChallengeFrame(&wire.PathChallengeFrame{Data: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}}, path.id, monotime.Now()))
 }
 
 func TestConnectionMigration(t *testing.T) {
@@ -3396,7 +3742,6 @@ func testConnectionMigration(t *testing.T, enabled bool) {
 	defer tr.Close()
 	path, err := tc.conn.AddPath(tr)
 	if !enabled {
-		require.Error(t, err)
 		require.ErrorContains(t, err, "server disabled connection migration")
 		return
 	}
@@ -3408,9 +3753,9 @@ func testConnectionMigration(t *testing.T, enabled bool) {
 	).AnyTimes()
 	packedProbe := make(chan struct{})
 	tc.packer.EXPECT().PackPathProbePacket(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(protocol.ConnectionID, []ackhandler.Frame, protocol.Version) (shortHeaderPacket, *packetBuffer, error) {
+		func(protocol.ConnectionID, []ackhandler.Frame, protocol.Version) (shortHeaderPacket, *udp.PacketBuffer, error) {
 			defer close(packedProbe)
-			return shortHeaderPacket{IsPathProbePacket: true}, getPacketBuffer(), nil
+			return shortHeaderPacket{IsPathProbePacket: true}, udp.GetPacketBuffer(), nil
 		},
 	).AnyTimes()
 	tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any())
@@ -3459,6 +3804,25 @@ func TestConnectionDatagrams(t *testing.T) {
 	})
 }
 
+func TestConnectionDatagramDroppedStillAcknowledged(t *testing.T) {
+	tc := newServerTestConnection(t, nil, &Config{EnableDatagrams: true}, false)
+	for range maxDatagramRcvQueueLen {
+		require.NoError(t, tc.conn.handleDatagramFrame(&wire.DatagramFrame{Data: []byte("queued")}))
+	}
+
+	f := &wire.DatagramFrame{Data: []byte("dropped"), DataLenPresent: true}
+	data, err := f.Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	now := monotime.Now()
+	_, _, err = tc.conn.handleUnpackedShortHeaderPacket(protocol.ConnectionID{}, 42, data, protocol.ECNNon, now, nil)
+	require.NoError(t, err)
+
+	// Dropping the DATAGRAM payload doesn't prevent acknowledging its packet.
+	ack := tc.receivedPacketHandler().GetAckFrame(protocol.Encryption1RTT, now, false)
+	require.NotNil(t, ack)
+	require.Equal(t, []wire.AckRange{{Smallest: 42, Largest: 42}}, ack.AckRanges)
+}
+
 func testConnectionDatagrams(t *testing.T, enabled bool) {
 	tc := newServerTestConnection(t, nil, &Config{EnableDatagrams: enabled}, false)
 
@@ -3482,4 +3846,14 @@ func testConnectionDatagrams(t *testing.T, enabled bool) {
 	d, err = tc.conn.ReceiveDatagram(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []byte("bar"), d)
+}
+
+func TestConnectionSendEmptyDatagram(t *testing.T) {
+	tc := newServerTestConnection(t, nil, &Config{EnableDatagrams: true}, false)
+	require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+		InitialSourceConnectionID: protocol.ZeroLengthConnectionID,
+		MaxDatagramFrameSize:      1,
+	}))
+	// an empty DATAGRAM frame with a length field is 2 bytes
+	require.Equal(t, &DatagramTooLargeError{}, tc.conn.SendDatagram(nil))
 }

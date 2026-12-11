@@ -3,11 +3,15 @@ package quic
 import (
 	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/synctest"
 	"github.com/quic-go/quic-go/internal/utils"
 	"github.com/quic-go/quic-go/internal/wire"
+	"github.com/quic-go/quic-go/qlog"
+	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/quic-go/quic-go/testutils/events"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,7 +19,7 @@ import (
 
 func TestDatagramQueuePeekAndPop(t *testing.T) {
 	var queued []struct{}
-	queue := newDatagramQueue(func() { queued = append(queued, struct{}{}) }, utils.DefaultLogger)
+	queue := newDatagramQueue(func() { queued = append(queued, struct{}{}) }, utils.DefaultLogger, nil)
 	require.Nil(t, queue.Peek())
 	require.Empty(t, queued)
 	require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte("foo")}))
@@ -29,7 +33,7 @@ func TestDatagramQueuePeekAndPop(t *testing.T) {
 
 func TestDatagramQueueSendQueueLength(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+		queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
 
 		for range maxDatagramSendQueueLen {
 			require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte{0}}))
@@ -74,7 +78,7 @@ func TestDatagramQueueSendQueueLength(t *testing.T) {
 }
 
 func TestDatagramQueueReceive(t *testing.T) {
-	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
 
 	// receive frames that were received earlier
 	queue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte("foo")})
@@ -87,9 +91,55 @@ func TestDatagramQueueReceive(t *testing.T) {
 	require.Equal(t, []byte("bar"), data)
 }
 
+func TestDatagramQueueReceiveCanceledContext(t *testing.T) {
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
+	queue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte("foo")})
+
+	// a canceled context takes precedence over queued datagrams
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := queue.Receive(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+
+	// the datagram is still queued
+	data, err := queue.Receive(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []byte("foo"), data)
+}
+
+func TestDatagramQueueReceiveOverflow(t *testing.T) {
+	qlogger := &events.Recorder{}
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger, qlogger)
+	for range maxDatagramRcvQueueLen {
+		queue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte("queued")})
+	}
+	require.Empty(t, qlogger.Events())
+
+	f := &wire.DatagramFrame{Data: []byte("dropped"), DataLenPresent: true}
+	queue.HandleDatagramFrame(f)
+	require.Equal(t, []qlogwriter.Event{qlog.DatagramDropped{
+		Direction: qlog.DirectionReceiving,
+		Raw:       qlog.RawInfo{Length: len(f.Data), PayloadLength: qlog.OmitLength},
+		Trigger:   "buffer_full",
+	}}, qlogger.Events())
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for range maxDatagramRcvQueueLen {
+		data, err := queue.Receive(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []byte("queued"), data)
+	}
+	queue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte("next")})
+	data, err := queue.Receive(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []byte("next"), data)
+	require.Len(t, qlogger.Events(), 1)
+}
+
 func TestReceivedDatagramOwnsPayload(t *testing.T) {
 	parser := wire.NewFrameParser(true, false, false)
-	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
 	packet := []byte("one")
 	for _, payload := range []string{"one", "two"} {
 		copy(packet, payload)
@@ -107,7 +157,7 @@ func TestReceivedDatagramOwnsPayload(t *testing.T) {
 
 func TestDatagramQueueReceiveBlocking(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+		queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
 
 		// block until a new frame is received
 		type result struct {
@@ -166,7 +216,7 @@ func TestDatagramQueueReceiveBlocking(t *testing.T) {
 
 func TestDatagramQueueClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+		queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
 
 		for range maxDatagramSendQueueLen {
 			require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte{0}}))
@@ -198,13 +248,20 @@ func TestDatagramQueueClose(t *testing.T) {
 	})
 }
 
+func TestDatagramQueueAddAfterClose(t *testing.T) {
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
+	queue.CloseWithError(assert.AnError)
+	require.ErrorIs(t, queue.Add(&wire.DatagramFrame{Data: []byte("foo")}), assert.AnError)
+	require.Nil(t, queue.Peek())
+}
+
 func TestSendDatagramParts(t *testing.T) {
 	c := &Conn{
-		peerParams:    &wire.TransportParameters{MaxDatagramFrameSize: 64},
-		datagramQueue: newDatagramQueue(func() {}, utils.DefaultLogger),
+		datagramQueue: newDatagramQueue(func() {}, utils.DefaultLogger, nil),
 		version:       protocol.Version1,
 	}
-	c.currentMTUEstimate.Store(8)
+	c.peerParams.Store(&wire.TransportParameters{MaxDatagramFrameSize: 64})
+	c.maxPayloadSizeEstimate.Store(8)
 	quarterStreamID, contextID, payload := []byte{0x40, 0x40}, []byte{0}, []byte("hello")
 	require.NoError(t, c.SendDatagramParts(quarterStreamID, contextID, payload))
 	clear(quarterStreamID)
@@ -221,8 +278,8 @@ func TestSendDatagramParts(t *testing.T) {
 	require.EqualValues(t, 8, tooLarge.MaxDatagramPayloadSize)
 	require.Nil(t, c.datagramQueue.Peek())
 
-	c.currentMTUEstimate.Store(64)
-	c.peerParams.MaxDatagramFrameSize = 9
+	c.maxPayloadSizeEstimate.Store(64)
+	c.peerParams.Store(&wire.TransportParameters{MaxDatagramFrameSize: 9})
 	require.ErrorAs(t, c.SendDatagramParts(quarterStreamID, contextID, payload), &tooLarge)
 	require.EqualValues(t, 7, tooLarge.MaxDatagramPayloadSize)
 	require.Nil(t, c.datagramQueue.Peek())
@@ -232,11 +289,11 @@ func BenchmarkSendDatagramParts(b *testing.B) {
 	quarterStreamID, contextID, payload := []byte{0x40, 0x40}, []byte{0}, make([]byte, 1280)
 	run := func(b *testing.B, send func(*Conn) error) {
 		c := &Conn{
-			peerParams:    &wire.TransportParameters{MaxDatagramFrameSize: wire.MaxDatagramSize},
-			datagramQueue: newDatagramQueue(func() {}, utils.DefaultLogger),
+			datagramQueue: newDatagramQueue(func() {}, utils.DefaultLogger, nil),
 			version:       protocol.Version1,
 		}
-		c.currentMTUEstimate.Store(1400)
+		c.peerParams.Store(&wire.TransportParameters{MaxDatagramFrameSize: wire.MaxDatagramSize})
+		c.maxPayloadSizeEstimate.Store(1400)
 		b.SetBytes(int64(len(payload)))
 		b.ReportAllocs()
 		for b.Loop() {
@@ -265,7 +322,7 @@ func BenchmarkSendDatagramParts(b *testing.B) {
 func BenchmarkParseEnqueueReceiveDatagram(b *testing.B) {
 	packet := make([]byte, 1200)
 	parser := wire.NewFrameParser(true, false, false)
-	queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
 	ctx := b.Context()
 	b.SetBytes(int64(len(packet)))
 	b.ReportAllocs()

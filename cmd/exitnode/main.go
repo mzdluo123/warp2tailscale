@@ -37,6 +37,8 @@ type config struct {
 		Enabled     bool
 		Listen      string
 		MaxMbps     float64       `yaml:"max_brutal_mbps"`
+		PeerMbps    float64       `yaml:"max_brutal_mbps_per_peer"`
+		PeerGroups  int           `yaml:"max_brutal_groups_per_peer"`
 		IdleTimeout time.Duration `yaml:"idle_timeout"`
 	}
 	Egress struct {
@@ -146,6 +148,12 @@ func (cfg config) validate() error {
 	}
 	if m := cfg.Proxy.MaxMbps; m != 0 && !(m >= 0.5 && m <= 1e6) {
 		return errors.New("proxy.max_brutal_mbps must be 0 or 0.5..1000000")
+	}
+	if m := cfg.Proxy.PeerMbps; m != 0 && !(m >= 0.5 && m <= 1e6) {
+		return errors.New("proxy.max_brutal_mbps_per_peer must be 0 or 0.5..1000000")
+	}
+	if g := cfg.Proxy.PeerGroups; g < 0 || g > 64 {
+		return errors.New("proxy.max_brutal_groups_per_peer must be 0..64")
 	}
 	if cfg.Proxy.IdleTimeout < 0 {
 		return errors.New("proxy.idle_timeout must be nonnegative")
@@ -287,7 +295,7 @@ func run(ctx context.Context, cfg config) error {
 		if err != nil {
 			return err
 		}
-		server := proxy.Server{
+		server := &proxy.Server{
 			DialTCP:      backend.dialTCP,
 			DialUDP:      backend.dialUDP,
 			Ready:        backend.ready,

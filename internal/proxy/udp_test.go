@@ -111,7 +111,7 @@ func TestUDPAssociate(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			closed := make(chan struct{}, 8)
-			f := serveTest(t, Server{DialTCP: dnsDial(t), DNSOnly: dnsOnly, BlockQUIC: true, DialUDP: func(_ context.Context, _ netip.AddrPort) (net.Conn, error) {
+			f := serveTest(t, &Server{DialTCP: dnsDial(t), DNSOnly: dnsOnly, BlockQUIC: true, DialUDP: func(_ context.Context, _ netip.AddrPort) (net.Conn, error) {
 				c, u := net.Pipe()
 				go func() { io.Copy(u, u); u.Close(); closed <- struct{}{} }()
 				return c, nil
@@ -176,7 +176,7 @@ func TestUDPAssociate(t *testing.T) {
 	}
 }
 func TestUDPIdle(t *testing.T) {
-	f := serveTest(t, Server{IdleTimeout: 50 * time.Millisecond})
+	f := serveTest(t, &Server{IdleTimeout: 50 * time.Millisecond})
 	control := f.connect(t)
 	relay := associateTest(t, control)
 	if _, err := control.Read(make([]byte, 1)); err != io.EOF {

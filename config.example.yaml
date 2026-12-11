@@ -14,7 +14,9 @@ egress:
 proxy:
   enabled: false
   listen: ":1080"
-  max_brutal_mbps: 1000  # 0 uses the global ceiling of 1,000,000 Mbps
+  max_brutal_mbps: 1000  # per requested rate; 0 uses the global ceiling of 1,000,000 Mbps
+  max_brutal_mbps_per_peer: 0  # sum of one device's distinct active rates; 0 uses max_brutal_mbps
+  max_brutal_groups_per_peer: 0  # distinct rates one device may hold open; 0 uses 4
   idle_timeout: 5m  # SOCKS5 UDP association; 0 uses 5m
 warp:
   config_path: ./state/warp/config.json

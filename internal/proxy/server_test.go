@@ -75,7 +75,7 @@ func (c recordingConn) SetBrutalRepairCopies(k string, r int64, g int) error {
 }
 
 func TestHTTPConnectWithRepairCopies(t *testing.T) {
-	f := serveTest(t, Server{DialTCP: echoDial, MaxMbps: 50})
+	f := serveTest(t, &Server{DialTCP: echoDial, MaxMbps: 50})
 	c := f.connect(t)
 	token := base64.StdEncoding.EncodeToString([]byte("speed-repair:40@2"))
 	fmt.Fprintf(c, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\nProxy-Authorization: Basic %s\r\n\r\n", token)
@@ -84,7 +84,7 @@ func TestHTTPConnectWithRepairCopies(t *testing.T) {
 }
 
 func TestHTTPConnectWithDataCopies(t *testing.T) {
-	f := serveTest(t, Server{DialTCP: echoDial, MaxMbps: 50})
+	f := serveTest(t, &Server{DialTCP: echoDial, MaxMbps: 50})
 	c := f.connect(t)
 	token := base64.StdEncoding.EncodeToString([]byte("speed-redundant:40@2"))
 	fmt.Fprintf(c, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\nProxy-Authorization: Basic %s\r\n\r\n", token)
@@ -106,7 +106,7 @@ type fixture struct {
 	changes chan setting
 }
 
-func serveTest(t *testing.T, s Server) fixture {
+func serveTest(t *testing.T, s *Server) fixture {
 	t.Helper()
 	ln, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
@@ -169,7 +169,7 @@ func echoDial(context.Context, netip.AddrPort) (net.Conn, error) {
 }
 
 func TestCONNECT(t *testing.T) {
-	f := serveTest(t, Server{DialTCP: echoDial})
+	f := serveTest(t, &Server{DialTCP: echoDial})
 	c := f.connect(t)
 	io.WriteString(c, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\nearly data")
 	expect(t, c, []byte("HTTP/1.1 200 Connection Established\r\n\r\nearly data"))
@@ -183,7 +183,7 @@ func TestCONNECT(t *testing.T) {
 func TestHTTPForward(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
-	f := serveTest(t, Server{DialTCP: func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+	f := serveTest(t, &Server{DialTCP: func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 		if dst.String() != "1.1.1.1:80" {
 			return nil, fmt.Errorf("wrong target %s", dst)
 		}
@@ -226,7 +226,7 @@ func TestHTTPForward(t *testing.T) {
 	}
 }
 func TestHTTPReject(t *testing.T) {
-	f := serveTest(t, Server{MaxMbps: 100, DialTCP: func(context.Context, netip.AddrPort) (net.Conn, error) {
+	f := serveTest(t, &Server{MaxMbps: 100, DialTCP: func(context.Context, netip.AddrPort) (net.Conn, error) {
 		t.Error("dialed rejected target")
 		return nil, errors.New("unexpected dial")
 	}})
@@ -251,7 +251,7 @@ func TestHTTPReject(t *testing.T) {
 	}
 }
 func TestSOCKS(t *testing.T) {
-	f := serveTest(t, Server{DialTCP: echoDial, PeerID: func(context.Context, netip.AddrPort) string { return "device" }, MaxMbps: 500})
+	f := serveTest(t, &Server{DialTCP: echoDial, PeerID: func(context.Context, netip.AddrPort) string { return "device" }, MaxMbps: 500})
 	for _, auth := range []string{"", "other:bad", "speed:BbR", "speed:500", "speed:501"} {
 		c := f.connect(t)
 		if auth == "" {

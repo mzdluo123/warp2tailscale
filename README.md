@@ -84,6 +84,7 @@ proxy:
   enabled: true
   listen: ":1080"
   max_brutal_mbps: 1000
+  max_brutal_mbps_per_peer: 0
   idle_timeout: 5m
 ```
 
@@ -103,7 +104,7 @@ curl --proxy socks5h://warp-bbr-exit-mvp:1080 --proxy-user 'speed:12.5' https://
 
 发送端按字节区间记录已成功提交过副本的序号。DSACK 落在这些区间内时仍计入统计，RACK 只用其余 DSACK 推断是否需要放宽乱序等待。记录范围覆盖累计 ACK 后方最多 1 GiB 的序号空间，最多保存 512 个区间。普通 `speed` 和默认 BBR 继续沿用各自的发送与恢复设置。
 
-同一设备请求相同速率的 TCP 连接共享发送预算，设备身份查询失败时按客户端 IP 分组。使用 SOCKS5 时客户端可同时提供两种认证方法，节点优先选择用户名密码以读取调速参数。可设置 `logging.quiet_flows: false` 查看流日志及 TCP 指标。
+同一设备请求相同速率的 TCP 连接共享发送预算，设备身份查询失败时按客户端 IP 分组。不同速率各自成组，但同一设备所有活跃速率之和不能超过 `proxy.max_brutal_mbps_per_peer`（0 表示沿用 `max_brutal_mbps`），同时存在的不同速率数不超过 `proxy.max_brutal_groups_per_peer`（0 表示 4）。超出时 HTTP 返回 429，SOCKS5 子协商失败；加入已有速率组的连接不额外占用额度，连接关闭后额度释放。使用 SOCKS5 时客户端可同时提供两种认证方法，节点优先选择用户名密码以读取调速参数。可设置 `logging.quiet_flows: false` 查看流日志及 TCP 指标。
 
 ## TCP 调优
 

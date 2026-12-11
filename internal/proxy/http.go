@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -86,7 +87,11 @@ func (f *session) proxyAuthorization(ctx context.Context, header string) error {
 func (f *session) request(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := f.proxyAuthorization(ctx, r.Header.Get("Proxy-Authorization")); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		code := http.StatusBadRequest
+		if errors.Is(err, errBrutalBudget) {
+			code = http.StatusTooManyRequests
+		}
+		http.Error(w, err.Error(), code)
 		return
 	}
 	connect := r.Method == http.MethodConnect

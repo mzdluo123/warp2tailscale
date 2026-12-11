@@ -1,9 +1,9 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-// The deptest package contains a shared implementation of negative
-// dependency tests for other packages, making sure we don't start
-// depending on certain packages.
+// Package deptest contains a shared implementation of negative dependency
+// tests for other packages, making sure we don't start depending on certain
+// packages.
 package deptest
 
 import (
@@ -109,6 +109,10 @@ func (c DepChecker) Check(t *testing.T) {
 // ImportAliasCheck checks that all packages are imported according to Tailscale
 // conventions.
 func ImportAliasCheck(t testing.TB, relDir string) {
+	// The git grep below reads files that Go's test cache can't see,
+	// so read GITHUB_SHA to make CI's cached result per-commit.
+	os.Getenv("GITHUB_SHA")
+
 	dir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)

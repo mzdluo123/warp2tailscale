@@ -16,7 +16,7 @@ package tmpfs
 
 import (
 	"archive/tar"
-	"bytes"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"os"
@@ -27,20 +27,31 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
-	"gvisor.dev/gvisor/pkg/usermem"
 )
 
-// UntarUpperLayer creates the corresponding dentry and its children from the
-// given snapshot tar file.
-func (fs *filesystem) UntarUpperLayer(ctx context.Context, inFile *os.File) error {
-	tr := tar.NewReader(inFile)
+// tarRead creates the corresponding dentry and its children from the given
+// snapshot tar file.
+//
+// On success, tarRead also reads the rest of src, so that a pipe writer
+// doesn't get EPIPE when src is closed.
+func (fs *filesystem) tarRead(ctx context.Context, src io.Reader, cb tarReaderCallbacks) error {
+	tr := tar.NewReader(src)
 
 	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	err := fs.readFromTar(ctx, tr, cb)
+	fs.mu.Unlock()
+	if err != nil {
+		return err
+	}
 
-	return fs.readFromTar(ctx, tr)
+	// Discard record padding or other data after the end-of-archive marker.
+	if _, err := io.Copy(io.Discard, src); err != nil {
+		return fmt.Errorf("failed to read past the end of the tar archive: %w", err)
+	}
+	return nil
 }
 
 // readFromTar creates the corresponding dentry and its children from the given
@@ -48,13 +59,23 @@ func (fs *filesystem) UntarUpperLayer(ctx context.Context, inFile *os.File) erro
 //
 // Preconditions:
 //   - filesystem.mu must be locked.
-func (fs *filesystem) readFromTar(ctx context.Context, tr *tar.Reader) error {
+func (fs *filesystem) readFromTar(ctx context.Context, tr *tar.Reader, cb tarReaderCallbacks) error {
 	pathToInode := map[string]*inode{}
 	directoryToHeader := map[string]*tar.Header{}
 	fileToHeader := map[string]*tar.Header{}
 	symlinkToHeader := map[string]*tar.Header{}
 	linkToHeader := map[string]*tar.Header{}
-	fileToContent := map[string]*bytes.Buffer{}
+	// Regular file contents are streamed from tr into a detached inode as each
+	// entry is read, since tr is sequential. The inode is attached to its parent
+	// directory below, once all directories exist.
+	headerToRegularFile := map[*tar.Header]*inode{}
+	defer func() {
+		// Release regular files that were never attached, due to an
+		// error or a later entry with the same name.
+		for _, ino := range headerToRegularFile {
+			ino.decRef(ctx)
+		}
+	}()
 	for {
 		header, err := tr.Next()
 		if err != nil {
@@ -68,16 +89,13 @@ func (fs *filesystem) readFromTar(ctx context.Context, tr *tar.Reader) error {
 		case tar.TypeDir:
 			directoryToHeader[header.Name] = header
 		case tar.TypeReg:
-			var buffer bytes.Buffer
-			n, err := io.Copy(&buffer, tr)
+			ino, err := fs.newRegularFile(auth.KUID(header.Uid), auth.KGID(header.Gid), linux.FileMode(header.Mode), nil /* parentDir */)
 			if err != nil {
-				return fmt.Errorf("failed to read file content: %w", err)
+				return err
 			}
-			if n != header.Size {
-				return fmt.Errorf("failed to read all file content, got %d bytes, want %d", n, header.Size)
-			}
-			if header.Size > 0 {
-				fileToContent[header.Name] = &buffer
+			headerToRegularFile[header] = ino
+			if err := cb.regularFileRead(ctx, header, tr, ino.impl.(*regularFile)); err != nil {
+				return fmt.Errorf("failed to read file %v: %w", header.Name, err)
 			}
 			fileToHeader[header.Name] = header
 		case tar.TypeFifo, tar.TypeBlock, tar.TypeChar:
@@ -98,9 +116,10 @@ func (fs *filesystem) readFromTar(ctx context.Context, tr *tar.Reader) error {
 	}
 	// Re-create all regular files, FIFOs, block devices, and character devices.
 	for path, hdr := range fileToHeader {
-		if err := fs.mknodFromTar(ctx, hdr, pathToInode, fileToContent); err != nil {
+		if err := fs.mknodFromTar(hdr, pathToInode, headerToRegularFile); err != nil {
 			return fmt.Errorf("failed to make file %v: %w", path, err)
 		}
+		delete(headerToRegularFile, hdr)
 	}
 	// Re-create all symlinks.
 	for path, hdr := range symlinkToHeader {
@@ -119,6 +138,26 @@ func (fs *filesystem) readFromTar(ctx context.Context, tr *tar.Reader) error {
 	return nil
 }
 
+// Tar archives store xattrs with the "SCHILY.xattr." prefix in PAXRecords.
+const paxXattrPrefix = "SCHILY.xattr."
+
+// setXattrsFromPAXRecords extracts xattrs from hdr.PAXRecords and sets them
+// on the inode.
+func (i *inode) setXattrsFromPAXRecords(hdr *tar.Header) {
+	var xattrs map[string]string
+	for k, v := range hdr.PAXRecords {
+		if strings.HasPrefix(k, paxXattrPrefix) {
+			if xattrs == nil {
+				xattrs = make(map[string]string)
+			}
+			xattrs[strings.TrimPrefix(k, paxXattrPrefix)] = v
+		}
+	}
+	if len(xattrs) > 0 {
+		i.xattrs.SetRawXattrs(xattrs)
+	}
+}
+
 // mkdirFromTar recursively creates a directory and its parent directories
 // using the provided headers.
 func (fs *filesystem) mkdirFromTar(hdr *tar.Header, pathToInode map[string]*inode, pathToHeader map[string]*tar.Header) (*inode, error) {
@@ -130,8 +169,15 @@ func (fs *filesystem) mkdirFromTar(hdr *tar.Header, pathToInode map[string]*inod
 		ino := fs.root.inode
 		ino.uid.Store(uint32(hdr.Uid))
 		ino.gid.Store(uint32(hdr.Gid))
+		acl, defaultACL, err := getACLsFromHeader(hdr)
+		if err != nil {
+			return nil, err
+		}
+		ino.accessACL.Store(acl)
+		ino.defaultACL.Store(defaultACL)
 		ino.mode.Store(uint32(hdr.Mode) | linux.S_IFDIR)
 		ino.mtime.Store(hdr.ModTime.UnixNano())
+		ino.setXattrsFromPAXRecords(hdr)
 		pathToInode[hdr.Name] = ino
 		return ino, nil
 	}
@@ -155,18 +201,29 @@ func (fs *filesystem) mkdirFromTar(hdr *tar.Header, pathToInode map[string]*inod
 	if !ok {
 		return nil, fmt.Errorf("parent inode at %v is not a directory", dir)
 	}
-	parentDir.inode.incLinksLocked()
-	childDir := fs.newDirectory(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), parentDir)
+	childDir, err := fs.newDirectory(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), nil /* parentDir */)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create new directory inode: %v", err)
+	}
+	acl, defaultACL, err := getACLsFromHeader(hdr)
+	if err != nil {
+		return nil, err
+	}
+	childDir.inode.accessACL.Store(acl)
+	childDir.inode.defaultACL.Store(defaultACL)
+	parentDir.inode.incLinksLocked() // from child's ".."
+	parentDir.inode.incRef()         // child directory holds a reference to parent
 	childDir.inode.mtime.Store(hdr.ModTime.UnixNano())
+	childDir.inode.setXattrsFromPAXRecords(hdr)
 	parentDir.insertChildLocked(&childDir.dentry, name)
 	pathToInode[path] = childDir.dentry.inode
 	return childDir.dentry.inode, nil
 }
 
-// mknodFromTar creates a regular file,FIFO, block device, or character device file using
-// the provided header. It also writes the file content to the corresponding regular file if it
-// exists.
-func (fs *filesystem) mknodFromTar(ctx context.Context, hdr *tar.Header, pathToInode map[string]*inode, pathToContent map[string]*bytes.Buffer) error {
+// mknodFromTar creates a FIFO, block device, or character device file using
+// the provided header, or attaches the regular file already created for it in
+// headerToRegularFile.
+func (fs *filesystem) mknodFromTar(hdr *tar.Header, pathToInode map[string]*inode, headerToRegularFile map[*tar.Header]*inode) error {
 	dir, name := filepath.Split(hdr.Name)
 	parentInode, ok := pathToInode[dir]
 	if !ok {
@@ -177,30 +234,33 @@ func (fs *filesystem) mknodFromTar(ctx context.Context, hdr *tar.Header, pathToI
 		return fmt.Errorf("%v is not a directory", dir)
 	}
 	var childInode *inode
+	var err error
 	switch hdr.Typeflag {
 	case tar.TypeReg:
-		childInode = fs.newRegularFile(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), parentDir)
+		childInode = headerToRegularFile[hdr]
 	case tar.TypeFifo:
-		childInode = fs.newNamedPipe(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), parentDir)
+		childInode, err = fs.newNamedPipe(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode), nil /* parentDir */)
 	case tar.TypeBlock:
-		childInode = fs.newDeviceFileLocked(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode|linux.S_IFBLK), uint32(hdr.Devmajor), uint32(hdr.Devminor), parentDir)
+		childInode, err = fs.newDeviceFileLocked(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode|linux.S_IFBLK), uint32(hdr.Devmajor), uint32(hdr.Devminor), nil /* parentDir */)
 	case tar.TypeChar:
-		childInode = fs.newDeviceFileLocked(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode|linux.S_IFCHR), uint32(hdr.Devmajor), uint32(hdr.Devminor), parentDir)
+		childInode, err = fs.newDeviceFileLocked(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), linux.FileMode(hdr.Mode|linux.S_IFCHR), uint32(hdr.Devmajor), uint32(hdr.Devminor), nil /* parentDir */)
 	default:
 		return fmt.Errorf("mknod unsupported file type %v for %v", hdr.Typeflag, hdr.Name)
 	}
+	if err != nil {
+		return err
+	}
+	acl, defaultACL, err := getACLsFromHeader(hdr)
+	if err != nil {
+		return err
+	}
+	childInode.accessACL.Store(acl)
+	childInode.defaultACL.Store(defaultACL)
 	childInode.mtime.Store(hdr.ModTime.UnixNano())
+	childInode.setXattrsFromPAXRecords(hdr)
 	child := fs.newDentry(childInode)
 	parentDir.insertChildLocked(child, name)
 	pathToInode[hdr.Name] = childInode
-
-	// Write file contents to the corresponding regular files if they exist.
-	if buf, ok := pathToContent[hdr.Name]; ok {
-		if err := fs.writeTo(ctx, hdr.Name, pathToInode, int64(len(buf.Bytes())), buf); err != nil {
-			return fmt.Errorf("failed to write file content for %v: %w", hdr.Name, err)
-		}
-	}
-
 	return nil
 }
 
@@ -236,49 +296,71 @@ func (fs *filesystem) symlinkFromTar(hdr *tar.Header, pathToInode map[string]*in
 	if !ok {
 		return fmt.Errorf("parent directory %v does not exist", dir)
 	}
-	if len(hdr.Linkname) >= shortSymlinkLen {
-		return fmt.Errorf("symlink %v is too long", hdr.Linkname)
-	}
 	parentDir, ok := parentInode.impl.(*directory)
 	if !ok {
 		return fmt.Errorf("%v is not a directory", dir)
 	}
-	child := fs.newDentry(fs.newSymlink(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), 0777, hdr.Linkname, parentDir))
+	// Linux allocates a page to store symlink targets that have length larger
+	// than shortSymlinkLen. Mirror SymlinkAt's accounting so creation and
+	// teardown stay balanced; otherwise (*inode).decRef's matching
+	// unaccountPages(1) underflows fs.pagesUsed and panics on teardown.
+	// See mm/shmem.c:shmem_symlink().
+	if len(hdr.Linkname) >= shortSymlinkLen {
+		if !fs.accountPages(1) {
+			return fmt.Errorf("tmpfs: insufficient space to account for symlink target %q", hdr.Name)
+		}
+	}
+	childInode, err := fs.newSymlink(auth.KUID(hdr.Uid), auth.KGID(hdr.Gid), 0777, hdr.Linkname, nil /* parentDir */)
+	if err != nil {
+		return fmt.Errorf("failed to create inode from tar: %v", err)
+	}
+	child := fs.newDentry(childInode)
+	acl, defaultACL, err := getACLsFromHeader(hdr)
+	if err != nil {
+		return err
+	}
+	child.inode.accessACL.Store(acl)
+	child.inode.defaultACL.Store(defaultACL)
 	child.inode.mtime.Store(hdr.ModTime.UnixNano())
+	child.inode.setXattrsFromPAXRecords(hdr)
 	parentDir.insertChildLocked(child, name)
 	pathToInode[hdr.Name] = child.inode
 	return nil
 }
 
-func (fs *filesystem) writeTo(ctx context.Context, path string, pathToInode map[string]*inode, size int64, buf *bytes.Buffer) error {
-	i, ok := pathToInode[path]
-	if !ok {
-		return fmt.Errorf("failed to find inode for %v", path)
-	}
-	rf := i.impl.(*regularFile)
+type tarReaderCallbacks interface {
+	// regularFileRead reads the regular file with header hdr from tr, and sets
+	// the contents and size of rf accordingly.
+	regularFileRead(ctx context.Context, hdr *tar.Header, tr *tar.Reader, rf *regularFile) error
+}
+
+// tarDefaultReaderCallbacks implements tarReaderCallbacks by reading regular
+// file contents from the tar archive.
+type tarDefaultReaderCallbacks struct{}
+
+func (tarDefaultReaderCallbacks) regularFileRead(ctx context.Context, hdr *tar.Header, tr *tar.Reader, rf *regularFile) error {
 	rf.inode.mu.Lock()
 	defer rf.inode.mu.Unlock()
-	src := usermem.BytesIOSequence(buf.Bytes())
 	rw := getRegularFileReadWriter(rf, 0, 0)
-	n, err := src.CopyInTo(ctx, rw)
-	if err != nil {
+	defer putRegularFileReadWriter(rw)
+	if _, err := io.Copy(safemem.ToIOWriter{Writer: rw}, tr); err != nil {
 		return fmt.Errorf("failed to write file content: %w", err)
 	}
-	if n != size {
-		return fmt.Errorf("failed to write all file content to %v, got %d bytes, want %d", path, n, size)
-	}
-	putRegularFileReadWriter(rw)
 	return nil
 }
 
 // TarUpperLayer implements vfs.TarSerializer.TarUpperLayer.
 func (fs *filesystem) TarUpperLayer(ctx context.Context, outFD *os.File) error {
-	tw := tar.NewWriter(outFD)
+	return fs.tarWrite(ctx, outFD, tarDefaultWriterCallbacks{})
+}
+
+func (fs *filesystem) tarWrite(ctx context.Context, dst io.Writer, cb tarWriterCallbacks) error {
+	tw := tar.NewWriter(dst)
 
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
-	err := fs.root.writeToTar(ctx, tw, ".", make(map[uint64]string))
+	err := fs.root.writeToTar(ctx, tw, ".", make(map[uint64]string), cb)
 	if err != nil {
 		return fmt.Errorf("failed to write dentry to tar: %w", err)
 	}
@@ -291,12 +373,22 @@ func (fs *filesystem) TarUpperLayer(ctx context.Context, outFD *os.File) error {
 }
 
 // writeToTar recursively writes a dentry and its children to the tar archive.
-func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, baseDir string, inoToPath map[uint64]string) error {
+func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, baseDir string, inoToPath map[uint64]string, cb tarWriterCallbacks) error {
 	path := baseDir
 	if d.name != "" {
 		path = path + "/" + d.name
 	}
-	header, err := d.createTarHeader(path, inoToPath)
+	// A regular file's header records its size before its contents are
+	// copied. Hold inode.mu across both so that concurrent writes and
+	// truncates cannot change the size in between. A hard link entry has no
+	// size and no contents, so it does not need inode.mu.
+	if rf, ok := d.inode.impl.(*regularFile); ok {
+		if _, isLink := inoToPath[d.inode.ino]; !isLink {
+			rf.inode.mu.Lock()
+			defer rf.inode.mu.Unlock()
+		}
+	}
+	header, err := d.createTarHeader(path, inoToPath, cb)
 	if err != nil {
 		return fmt.Errorf("failed to create tar header for %q: %w", path, err)
 	}
@@ -316,12 +408,12 @@ func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, baseDir string,
 	switch impl := d.inode.impl.(type) {
 	case *directory:
 		for _, child := range impl.childMap {
-			if err := child.writeToTar(ctx, tw, path, inoToPath); err != nil {
+			if err := child.writeToTar(ctx, tw, path, inoToPath, cb); err != nil {
 				return err
 			}
 		}
 	case *regularFile:
-		if err := impl.writeToTar(ctx, tw); err != nil {
+		if err := cb.regularFileWrite(ctx, impl, tw); err != nil {
 			return fmt.Errorf("failed to write file content for %q: %w", path, err)
 		}
 	}
@@ -329,8 +421,14 @@ func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, baseDir string,
 	return nil
 }
 
+// tarOctalFieldLimit bounds the mode and device numbers that a PAX header can
+// hold. Tar stores them in seven octal digits, and PAX has no extended records
+// for them. Headers with larger values (e.g. from imported GNU archives) use
+// automatic format selection, which rounds timestamps to seconds.
+const tarOctalFieldLimit = 1 << 21
+
 // createTarHeader creates a tar header for the given dentry.
-func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string) (*tar.Header, error) {
+func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string, cb tarWriterCallbacks) (*tar.Header, error) {
 	if d.isSelfFilestoreWhiteout() {
 		// Skip the self filestore whiteout.
 		return nil, nil
@@ -342,6 +440,9 @@ func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string) (*tar
 		Uid:     int(d.inode.uid.Load()),
 		Gid:     int(d.inode.gid.Load()),
 		ModTime: time.Unix(0, d.inode.mtime.Load()),
+	}
+	if d.inode.fs.tarNanosecondTimestamps && header.Mode < tarOctalFieldLimit {
+		header.Format = tar.FormatPAX
 	}
 	// Hard link: Check if the inode has already been written to the tar archive.
 	if existingPath, ok := inoToPath[d.inode.ino]; ok {
@@ -356,7 +457,7 @@ func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string) (*tar
 		header.Name += "/"
 	case *regularFile:
 		header.Typeflag = tar.TypeReg
-		header.Size = int64(impl.size.Load())
+		header.Size = cb.regularFileSize(impl)
 	case *symlink:
 		header.Typeflag = tar.TypeSymlink
 		header.Linkname = impl.target
@@ -370,6 +471,9 @@ func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string) (*tar
 		}
 		header.Devmajor = int64(impl.major)
 		header.Devminor = int64(impl.minor)
+		if header.Devmajor >= tarOctalFieldLimit || header.Devminor >= tarOctalFieldLimit {
+			header.Format = tar.FormatUnknown
+		}
 	case *socketFile:
 		// This is consistent with the behavior of tar(1).
 		log.Warningf("Skipping socket file %q while generating tar archive", path)
@@ -377,29 +481,114 @@ func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string) (*tar
 	default:
 		return nil, fmt.Errorf("unsupported file type for %q", path)
 	}
+
+	// Serialize xattrs to PAXRecords.
+	if xattrs := d.inode.xattrs.RawXattrs(); len(xattrs) > 0 {
+		header.PAXRecords = make(map[string]string, len(xattrs))
+		for k, v := range xattrs {
+			// archive/tar preserves arbitrary bytes, including empty values, in
+			// SCHILY.xattr PAX records, so only the name has to be
+			// representable.
+			if k == "" || strings.ContainsAny(k, "=\x00") {
+				log.Warningf("Skipping xattr (k=%q) for file %q while generating tar archive because the name cannot be represented in a PAX record", k, path)
+				continue
+			}
+			header.PAXRecords[paxXattrPrefix+k] = v
+		}
+	}
+
+	// Serialize POSIX ACLs to PAXRecords.
+	if acl := d.inode.accessACL.Load(); acl != nil {
+		if header.PAXRecords == nil {
+			header.PAXRecords = make(map[string]string)
+		}
+		header.PAXRecords[paxXattrPrefix+linux.XATTR_NAME_POSIX_ACL_ACCESS] = aclToPAXRecord(acl)
+	}
+	if acl := d.inode.defaultACL.Load(); acl != nil {
+		if header.PAXRecords == nil {
+			header.PAXRecords = make(map[string]string)
+		}
+		header.PAXRecords[paxXattrPrefix+linux.XATTR_NAME_POSIX_ACL_DEFAULT] = aclToPAXRecord(acl)
+	}
+
 	inoToPath[d.inode.ino] = path
 	return header, nil
 }
 
-// writeToTar writes the content of a regular file to the tar archive.
-func (rf *regularFile) writeToTar(ctx context.Context, tw *tar.Writer) error {
-	// Note that regularFileReadWriter.ReadToBlocks() does not lock inode.mu. So
-	// it is safe to lock here to ensure no concurrent writes occur.
-	rf.inode.mu.Lock()
-	defer rf.inode.mu.Unlock()
-	data := make([]byte, rf.size.RacyLoad())
-	dst := usermem.BytesIOSequence(data)
+// tarWriterCallbacks customizes how regular files are written to the tar
+// archive. Callers hold rf.inode.mu across both calls for a given file.
+type tarWriterCallbacks interface {
+	// regularFileSize returns the size of the given regular file as written to
+	// the tar archive.
+	regularFileSize(rf *regularFile) int64
+
+	// regularFileWrite writes the contents of the given regular file to tw.
+	regularFileWrite(ctx context.Context, rf *regularFile, tw *tar.Writer) error
+}
+
+// tarDefaultWriterCallbacks implements tarWriterCallbacks by writing regular
+// file contents to the tar archive.
+type tarDefaultWriterCallbacks struct{}
+
+// +checklocks:rf.inode.mu
+func (tarDefaultWriterCallbacks) regularFileSize(rf *regularFile) int64 {
+	return int64(rf.size.Load())
+}
+
+// +checklocks:rf.inode.mu
+func (tarDefaultWriterCallbacks) regularFileWrite(ctx context.Context, rf *regularFile, tw *tar.Writer) error {
+	// regularFileReadWriter.ReadToBlocks() does not lock inode.mu, so it can
+	// run while inode.mu is held.
 	rw := getRegularFileReadWriter(rf, 0, 0)
-	n, err := dst.CopyOutFrom(ctx, rw)
-	putRegularFileReadWriter(rw)
-	if err != nil && err != io.EOF {
-		return fmt.Errorf("failed to read file content: %w", err)
-	}
-	if n != int64(len(data)) {
-		return fmt.Errorf("failed to read all file content, got %d bytes, want %d", n, len(data))
-	}
-	if _, err := tw.Write(data); err != nil {
+	defer putRegularFileReadWriter(rw)
+	if _, err := io.Copy(tw, safemem.ToIOReader{Reader: rw}); err != nil {
 		return fmt.Errorf("failed to write file content to tar: %w", err)
 	}
 	return nil
+}
+
+func aclToPAXRecord(acl *vfs.PosixACL) string {
+	// We can use a "fake" root userns for this serialization
+	// since the values are KUIDs anyway.
+	data := acl.Serialize(auth.NewRootUserNamespace())
+
+	// Base64 encode the ACLs since PaxRecords must be UTF-8 strings.
+	// Omit padding characters (RawStdEncoding) to avoid '=' chars
+	// as well (which tar PAXRecords disallows).
+	dataEncoded := base64.RawStdEncoding.EncodeToString(data)
+
+	return dataEncoded
+}
+
+func aclFromHeader(hdr *tar.Header, aclName string) (*vfs.PosixACL, error) {
+	record, ok := hdr.PAXRecords[paxXattrPrefix+aclName]
+	if !ok {
+		return nil, nil
+	}
+
+	dataDecoded, err := base64.RawStdEncoding.DecodeString(record)
+	if err != nil {
+		return &vfs.PosixACL{}, err
+	}
+
+	acl, err := vfs.ParsePosixACL(dataDecoded, auth.NewRootUserNamespace())
+	if err != nil {
+		return &vfs.PosixACL{}, err
+	}
+
+	return acl, nil
+}
+
+func getACLsFromHeader(hdr *tar.Header) (*vfs.PosixACL, *vfs.PosixACL, error) {
+	acl, err := aclFromHeader(hdr, linux.XATTR_NAME_POSIX_ACL_ACCESS)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	defaultACL, err := aclFromHeader(hdr, linux.XATTR_NAME_POSIX_ACL_DEFAULT)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return acl, defaultACL, nil
 }

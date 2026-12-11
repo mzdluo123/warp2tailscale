@@ -19,19 +19,17 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // metaLoad is an operation that loads specific meta data into a register.
 // Note: meta operations are not supported for the verdict register.
 // TODO(b/345684870): Support retrieving more meta fields for Meta Load.
 type metaLoad struct {
-	key  metaKey // Meta key specifying what data to retrieve.
-	dreg uint8   // Number of the destination register.
+	key     metaKey // Meta key specifying what data to retrieve.
+	dregIdx int     // Index of the destination register in registerSet.data.
 
 	// Note: Similar to route, meta fields are stored AS IS. If the meta data is
 	// a field stored by the kernel (i.e. length), it is stored in host endian. On
@@ -51,18 +49,35 @@ func newMetaLoad(key metaKey, dreg uint8) (*metaLoad, *syserr.AnnotatedError) {
 	if err := validateMetaKey(key); err != nil {
 		return nil, err
 	}
-	if metaDataLengths[key] > 4 && !is16ByteRegister(dreg) {
+	blen := metaDataLengths[key]
+	if blen > 4 && !is16ByteRegister(dreg) {
 		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("meta load operation cannot use 4-byte register as destination for key %v", key))
 	}
-
-	return &metaLoad{key: key, dreg: dreg}, nil
+	dregIdx, err := regNumToIdx(dreg, blen)
+	if err != nil {
+		return nil, err
+	}
+	return &metaLoad{key: key, dregIdx: dregIdx}, nil
 }
 
-// evaluate for MetaLoad loads specific meta data into the destination register.
-func (op metaLoad) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *Rule) {
-	var target []byte
-	switch op.key {
+func (op *metaLoad) deepCopy() operation {
+	opCopy := *op
+	return &opCopy
+}
 
+// updateReferences implements operation.updateReferences.
+func (op *metaLoad) updateReferences(table *Table, sourceTable *Table, sourceOp operation) {}
+
+// destroy implements operation.destroy.
+func (op *metaLoad) destroy() {}
+
+// evaluate for MetaLoad loads specific meta data into the destination register.
+func (op metaLoad) evaluate(regs *registerSet, evalCtx opEvalCtx) {
+	var target []byte
+	pkt := evalCtx.pkt
+	rule := evalCtx.rule
+
+	switch op.key {
 	// Packet Length, in bytes (32-bit, host order).
 	case linux.NFT_META_LEN:
 		target = binary.NativeEndian.AppendUint32(nil, uint32(pkt.Size()))
@@ -77,8 +92,15 @@ func (op metaLoad) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *Ru
 
 	// Netfilter (Family) Protocol (8-bit, single byte).
 	case linux.NFT_META_NFPROTO:
-		family := rule.chain.GetAddressFamily()
-		target = []byte{AfProtocol(family)}
+		switch pkt.NetworkProtocolNumber {
+		// Cannot rely on chain's address family as it can be inet, and inet can mean either IPv4 or IPv6.
+		case header.IPv4ProtocolNumber:
+			target = []byte{linux.NFPROTO_IPV4}
+		case header.IPv6ProtocolNumber:
+			target = []byte{linux.NFPROTO_IPV6}
+		default:
+			target = []byte{AfProtocol(rule.chain.GetAddressFamily())}
+		}
 
 	// L4 Transport Layer Protocol (8-bit, single byte).
 	case linux.NFT_META_L4PROTO:
@@ -103,6 +125,10 @@ func (op metaLoad) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *Ru
 			break
 		}
 		target = binary.NativeEndian.AppendUint32(nil, pkt.Owner.KGID())
+
+	// Packet Mark (32-bit, host order).
+	case linux.NFT_META_MARK:
+		target = binary.NativeEndian.AppendUint32(nil, pkt.Mark)
 
 	// Route Traffic Class ID, same as Route equivalent (32-bit, host order).
 	// Currently only implemented for IPv6, but should be for IPv4 as well.
@@ -140,16 +166,39 @@ func (op metaLoad) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *Ru
 		now := clock.Now()
 		secs := now.Hour()*3600 + now.Minute()*60 + now.Second()
 		target = binary.NativeEndian.AppendUint32(nil, uint32(secs))
+
+	// Output Interface Index (32-bit, host order), 0 without one.
+	case linux.NFT_META_OIF:
+		target = binary.NativeEndian.AppendUint32(nil, uint32(evalCtx.outNICID))
+
+	// Output Interface Name (string, host order).
+	case linux.NFT_META_OIFNAME:
+		dst := regs.data[op.dregIdx:]
+		clear(dst[:linux.IFNAMSIZ])
+		if evalCtx.outNICID != 0 {
+			name := evalCtx.nftState.stack.FindNICNameFromID(evalCtx.outNICID)
+			copy(dst, name)
+		}
+		return
+
+	// Input Interface Name (string, host order).
+	case linux.NFT_META_IIFNAME:
+		nic := pkt.InputNICID
+		name := evalCtx.nftState.stack.FindNICNameFromID(nic)
+		dst := regs.data[op.dregIdx:]
+		clear(dst[:linux.IFNAMSIZ])
+		copy(dst, name)
+		return
 	}
 
 	// Breaks if could not retrieve meta data.
 	if target == nil {
-		regs.verdict = stack.NFVerdict{Code: VC(linux.NFT_BREAK)}
+		regs.verdict = Verdict{Code: VC(linux.NFT_BREAK)}
 		return
 	}
 
 	// Gets the destination register.
-	dst := getRegisterBuffer(regs, op.dreg)
+	dst := regs.data[op.dregIdx:]
 	// Zeroes out excess bytes of the destination register.
 	// This is done since comparison can be done in multiples of 4 bytes.
 	blen := metaDataLengths[op.key]
@@ -161,12 +210,19 @@ func (op metaLoad) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *Ru
 }
 
 func (op metaLoad) GetExprName() string {
-	return "meta"
+	return OpTypeMeta.String()
 }
 
 func (op metaLoad) Dump() ([]byte, *syserr.AnnotatedError) {
-	log.Warningf("Nftables: Dumping meta load operation is not implemented")
-	return nil, nil
+	m := &nlmsg.Message{}
+	m.PutAttr(linux.NFTA_META_KEY, nlmsg.PutU32(uint32(op.key)))
+	m.PutAttr(linux.NFTA_META_DREG, formatRegIdxForDump(op.dregIdx))
+	return m.Buffer(), nil
+}
+
+// checkCompatibility implements operation.checkCompatibility.
+func (op metaLoad) checkCompatibility(cCtx *opCompatCtx) *syserr.AnnotatedError {
+	return nil
 }
 
 func initMetaLoad(attrs map[uint16]nlmsg.BytesView) (*metaLoad, *syserr.AnnotatedError) {
@@ -178,9 +234,5 @@ func initMetaLoad(attrs map[uint16]nlmsg.BytesView) (*metaLoad, *syserr.Annotate
 	if !ok {
 		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Failed to parse NFTA_META_DREG attribute")
 	}
-	dreg, err := nftMatchReg(reg)
-	if err != nil {
-		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("Nftables: Invalid source register: %d", reg))
-	}
-	return newMetaLoad(metaKey(key), uint8(dreg))
+	return newMetaLoad(metaKey(key), uint8(reg))
 }

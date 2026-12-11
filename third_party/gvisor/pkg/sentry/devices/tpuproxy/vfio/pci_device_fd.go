@@ -23,11 +23,11 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/hostarch"
-	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/util"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/eventfd"
+	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -44,17 +44,22 @@ type pciDeviceFD struct {
 	vfs.FileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
+	memmap.MappableNoHugepages
 
-	// If hostFD is -1, this file descriptor has been restored from a save state,
-	// and should be treated as invalid. Any operations on this file descriptor
-	// will effectively be a no-op.
-	hostFD int32
-	queue  waiter.Queue
+	hostFD        int32
+	deviceAddress string
+	containerName string
+	queue         waiter.Queue
 
+	// TODO: pciDeviceFD.InvalidateUnsavable uses this state, but AFAIU
+	// pciDeviceFD.Translate will return the same File and offset after
+	// save/restore, so this is unnecessary, and we can use
+	// memmap.MappableNoTrackMappings instead.
 	mapsMu sync.Mutex `state:"nosave"`
 	// +checklocks:mapsMu
 	mappings   memmap.MappingSet
-	memmapFile pciDeviceFdMemmapFile
+	memmapFile fsutil.MmapPreciseFile
+	tpuproxy   *tpuproxy
 }
 
 func (fd *pciDeviceFD) isRestored() bool {
@@ -63,14 +68,13 @@ func (fd *pciDeviceFD) isRestored() bool {
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *pciDeviceFD) Release(context.Context) {
+	defer fd.tpuproxy.untrackFD(fd)
 	if fd.isRestored() {
 		return
 	}
 	fdnotifier.RemoveFD(fd.hostFD)
 	fd.queue.Notify(waiter.EventHUp)
-	if err := unix.Close(int(fd.hostFD)); err != nil {
-		log.Warningf("close(%d) pciDeviceFD failed: %v", fd.hostFD, err)
-	}
+	fd.memmapFile.MappableRelease() // eventually closes fd.hostFD
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -122,7 +126,6 @@ func (fd *pciDeviceFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr,
 		panic("Ioctl should be called from a task context")
 	}
 	switch cmd {
-	// TODO(b/299303493): consider making VFIO's GET_INFO commands more generic.
 	case linux.VFIO_DEVICE_GET_INFO:
 		return fd.vfioDeviceInfo(ctx, t, args[2].Pointer())
 	case linux.VFIO_DEVICE_GET_REGION_INFO:
@@ -145,14 +148,34 @@ func (fd *pciDeviceFD) vfioRegionInfo(ctx context.Context, t *kernel.Task, arg h
 	if _, err := regionInfo.CopyIn(t, arg); err != nil {
 		return 0, err
 	}
-	if regionInfo.Argsz == 0 {
+	// drivers/vfio/vfio_main.c:vfio_get_region_info() copies capabilities into
+	// the bytes following the vfio_region_info.
+	appArgsz := int(regionInfo.Argsz)
+	if appArgsz < regionInfo.SizeBytes() {
 		return 0, linuxerr.EINVAL
 	}
-	ret, err := util.IOCTLInvokePtrArg[uint32](fd.hostFD, linux.VFIO_DEVICE_GET_REGION_INFO, &regionInfo)
+	// Start with a small argsz to limit memory usage.
+	buf := make([]byte, min(appArgsz, 1024))
+retry:
+	regionInfo.Argsz = uint32(len(buf))
+	regionInfo.MarshalUnsafe(buf)
+	ret, err := util.IOCTLInvokePtrArg[uint32](fd.hostFD, linux.VFIO_DEVICE_GET_REGION_INFO, &buf[0])
 	if err != nil {
 		return 0, err
 	}
-	if _, err := regionInfo.CopyOut(t, arg); err != nil {
+	if len(buf) < appArgsz {
+		// Check if truncating buf prevented us from obtaining capabilities.
+		regionInfo.UnmarshalUnsafe(buf)
+		if regionInfo.Flags&linux.VFIO_REGION_INFO_FLAG_CAPS != 0 && regionInfo.CapOffset == 0 {
+			// vfio_get_region_info() set regionInfo.Argsz to the minimum value
+			// required to obtain capabilities.
+			if int(regionInfo.Argsz) <= appArgsz {
+				buf = make([]byte, regionInfo.Argsz)
+				goto retry
+			}
+		}
+	}
+	if _, err := t.CopyOutBytes(arg, buf); err != nil {
 		return 0, err
 	}
 	return ret, nil
@@ -161,24 +184,45 @@ func (fd *pciDeviceFD) vfioRegionInfo(ctx context.Context, t *kernel.Task, arg h
 // Retrieve the host TPU device's information.
 func (fd *pciDeviceFD) vfioDeviceInfo(ctx context.Context, t *kernel.Task, arg hostarch.Addr) (uintptr, error) {
 	var deviceInfo linux.VFIODeviceInfo
-	if _, err := deviceInfo.CopyIn(t, arg); err != nil {
+	if _, err := deviceInfo.VFIODeviceInfoMin.CopyIn(t, arg); err != nil {
 		return 0, err
 	}
-	// Callers must set VFIODeviceInfo.Argsz.
-	if deviceInfo.Argsz == 0 {
+	appArgsz := int(deviceInfo.Argsz)
+	if appArgsz < deviceInfo.VFIODeviceInfoMin.SizeBytes() {
 		return 0, linuxerr.EINVAL
 	}
 	if deviceInfo.Flags&^vfioDeviceInfoFlags != 0 {
 		return 0, linuxerr.EINVAL
 	}
-	ret, err := util.IOCTLInvokePtrArg[uint32](fd.hostFD, linux.VFIO_DEVICE_GET_INFO, &deviceInfo)
+	// drivers/vfio/pci/vfio_pci_core.c:vfio_pci_ioctl_get_info() copies
+	// capabilities into the bytes following the vfio_device_info. Start with a
+	// small argsz to limit memory usage, but ensure that it's large enough to
+	// accommodate the current vfio_device_info so that we can observe
+	// deviceInfo.CapOffset.
+	buf := make([]byte, max(min(appArgsz, 1024), deviceInfo.SizeBytes()))
+retry:
+	deviceInfo.Argsz = uint32(len(buf))
+	deviceInfo.MarshalUnsafe(buf)
+	ret, err := util.IOCTLInvokePtrArg[uint32](fd.hostFD, linux.VFIO_DEVICE_GET_INFO, &buf[0])
 	if err != nil {
 		return 0, err
+	}
+	if len(buf) < appArgsz {
+		// Check if truncating buf prevented us from obtaining capabilities.
+		deviceInfo.UnmarshalUnsafe(buf)
+		if deviceInfo.Flags&linux.VFIO_DEVICE_FLAGS_CAPS != 0 && deviceInfo.CapOffset == 0 {
+			// vfio_pci_ioctl_get_info() set deviceInfo.Argsz to the minimum
+			// value required to obtain capabilities.
+			if int(deviceInfo.Argsz) <= appArgsz {
+				buf = make([]byte, deviceInfo.Argsz)
+				goto retry
+			}
+		}
 	}
 	// gVisor is not supposed to change any device information that is
 	// returned from the host since gVisor doesn't own the device.
 	// Passing the device info back to the caller will be just fine.
-	if _, err := deviceInfo.CopyOut(t, arg); err != nil {
+	if _, err := t.CopyOutBytes(arg, buf[:min(len(buf), appArgsz)]); err != nil {
 		return 0, err
 	}
 	return ret, nil
@@ -209,8 +253,9 @@ func (fd *pciDeviceFD) vfioSetIrqs(ctx context.Context, t *kernel.Task, arg host
 	if _, err := irqSet.CopyIn(t, arg); err != nil {
 		return 0, err
 	}
-	// Callers must set the payload's size.
-	if irqSet.Argsz == 0 {
+	// Callers must set the payload's size, which must be at least the header size.
+	headerSize := uint32(irqSet.SizeBytes())
+	if irqSet.Argsz < headerSize {
 		return 0, linuxerr.EINVAL
 	}
 	// Invalidate unknown flags.
@@ -239,20 +284,45 @@ func (fd *pciDeviceFD) vfioSetIrqs(ctx context.Context, t *kernel.Task, arg host
 	// VFIO_IRQ_SET_DATA_BOOL indicates that the data field is an array of uint8.
 	// The action will be performed if the corresponding boolean is true.
 	case linux.VFIO_IRQ_SET_DATA_BOOL:
-		payloadSize := uint32(irqSet.Size()) + irqSet.Count
+		if uint64(irqSet.Argsz)-uint64(headerSize) < uint64(irqSet.Count) {
+			return 0, linuxerr.EINVAL
+		}
+		payloadSize := headerSize + irqSet.Count
 		payload := make([]uint8, payloadSize)
-		if _, err := primitive.CopyUint8SliceIn(t, arg, payload); err != nil {
-			return 0, err
+		irqSet.MarshalUnsafe(payload[:headerSize])
+		if irqSet.Count > 0 {
+			dataAddr, ok := arg.AddLength(uint64(headerSize))
+			if !ok {
+				return 0, linuxerr.EFAULT
+			}
+			if _, err := primitive.CopyUint8SliceIn(t, dataAddr, payload[headerSize:]); err != nil {
+				return 0, err
+			}
 		}
 		return util.IOCTLInvokePtrArg[uint32](fd.hostFD, linux.VFIO_DEVICE_SET_IRQS, &payload[0])
 	// VFIO_IRQ_SET_DATA_EVENTFD indicates that the data field is an array
 	// of int32 (or event file descriptors). These descriptors will be
 	// signalled when an action in the flags happens.
 	case linux.VFIO_IRQ_SET_DATA_EVENTFD:
-		payloadSize := uint32(irqSet.Size())/4 + irqSet.Count
+		if uint64(irqSet.Argsz)-uint64(headerSize) < uint64(irqSet.Count)*4 {
+			return 0, linuxerr.EINVAL
+		}
+		headerWords := headerSize / 4
+		payloadSize := headerWords + irqSet.Count
 		payload := make([]int32, payloadSize)
-		if _, err := primitive.CopyInt32SliceIn(t, arg, payload); err != nil {
-			return 0, err
+		payload[0] = int32(irqSet.Argsz)
+		payload[1] = int32(irqSet.Flags)
+		payload[2] = int32(irqSet.Index)
+		payload[3] = int32(irqSet.Start)
+		payload[4] = int32(irqSet.Count)
+		if irqSet.Count > 0 {
+			dataAddr, ok := arg.AddLength(uint64(headerSize))
+			if !ok {
+				return 0, linuxerr.EFAULT
+			}
+			if _, err := primitive.CopyInt32SliceIn(t, dataAddr, payload[headerWords:]); err != nil {
+				return 0, err
+			}
 		}
 		// Transform the input FDs to host FDs.
 		for i := 0; i < int(irqSet.Count); i++ {

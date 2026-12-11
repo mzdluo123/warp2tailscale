@@ -22,9 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
-	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -59,37 +57,30 @@ type regularFileFD struct {
 	data fsutil.FileRangeSet
 }
 
-// Seek implements vfs.FileDescriptionImpl.Allocate.
+// Allocate implements vfs.FileDescriptionImpl.Allocate.
 func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint64) error {
-	if mode & ^uint64(linux.FALLOC_FL_KEEP_SIZE|linux.FALLOC_FL_PUNCH_HOLE|linux.FALLOC_FL_ZERO_RANGE) != 0 {
+	if mode&^uint64(linux.FALLOC_FL_KEEP_SIZE|linux.FALLOC_FL_PUNCH_HOLE|linux.FALLOC_FL_ZERO_RANGE) != 0 {
 		return linuxerr.EOPNOTSUPP
 	}
 	in := linux.FUSEFallocateIn{
 		Fh:     fd.Fh,
-		Offset: uint64(offset),
-		Length: uint64(length),
+		Offset: offset,
+		Length: length,
 		Mode:   uint32(mode),
 	}
 	i := fd.inode()
-	req := i.fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), i.nodeID, linux.FUSE_FALLOCATE, &in)
-	res, err := i.fs.conn.Call(ctx, req)
-	if err != nil {
-		return err
-	}
-	if err := res.Error(); err != nil {
+	if err := i.call(ctx, linux.FUSE_FALLOCATE, &in, nil); err != nil {
 		return err
 	}
 	i.attrMu.Lock()
 	defer i.attrMu.Unlock()
-	if uint64(offset+length) > i.size.Load() {
-		if err := i.reviseAttr(ctx, linux.FUSE_GETATTR_FH, fd.Fh); err != nil {
-			return err
-		}
-		// If the offset after update is still too large, return error.
-		if uint64(offset) >= i.size.Load() {
-			return io.EOF
+	if mode&linux.FALLOC_FL_KEEP_SIZE == 0 {
+		if newSize := offset + length; newSize > i.size.Load() {
+			i.size.Store(newSize)
+			i.fs.conn.attributeVersion.Add(1)
 		}
 	}
+	i.touchCMtime()
 	return nil
 }
 
@@ -134,7 +125,8 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 	if size == 0 {
 		// Early return if count is 0.
 		return 0, nil
-	} else if size > math.MaxUint32 {
+	}
+	if size > math.MaxUint32 {
 		// FUSE only supports uint32 for size.
 		// Overflow.
 		return 0, linuxerr.EINVAL
@@ -290,29 +282,5 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
 func (fd *regularFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
-	return linuxerr.ENOSYS
-}
-
-// AddMapping implements memmap.Mappable.AddMapping.
-func (fd *regularFileFD) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
-	return linuxerr.ENOSYS
-}
-
-// RemoveMapping implements memmap.Mappable.RemoveMapping.
-func (fd *regularFileFD) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
-}
-
-// CopyMapping implements memmap.Mappable.CopyMapping.
-func (fd *regularFileFD) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR, dstAR hostarch.AddrRange, offset uint64, writable bool) error {
-	return linuxerr.ENOSYS
-}
-
-// Translate implements memmap.Mappable.Translate.
-func (fd *regularFileFD) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
-	return nil, linuxerr.ENOSYS
-}
-
-// InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
-func (fd *regularFileFD) InvalidateUnsavable(ctx context.Context) error {
 	return linuxerr.ENOSYS
 }

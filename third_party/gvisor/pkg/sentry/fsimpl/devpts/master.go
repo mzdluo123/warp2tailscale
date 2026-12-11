@@ -15,9 +15,12 @@
 package devpts
 
 import (
+	"strconv"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
@@ -62,7 +65,11 @@ func (mi *masterInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernf
 		t:     t,
 	}
 	fd.LockFD.Init(&mi.locks)
-	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{}); err != nil {
+	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
+		DenyPRead:   true,
+		DenyPWrite:  true,
+		SpecialFile: true,
+	}); err != nil {
 		return nil, err
 	}
 	return &fd.vfsfd, nil
@@ -152,18 +159,37 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		// N.B. TCGETS on the master actually returns the configuration
 		// of the replica end.
 		return mfd.t.ld.getTermios(t, args)
-	case linux.TCSETS:
+	case linux.TCGETS2:
+		return mfd.t.ld.getTermios2(t, args)
+	case linux.TCSETS,
+		linux.TCSETSW:
 		// N.B. TCSETS on the master actually affects the configuration
 		// of the replica end.
-		return mfd.t.ld.setTermios(t, args)
-	case linux.TCSETSW:
-		// Note that this should drain the output queue first, but we
-		// don't implement that yet.
-		return mfd.t.ld.setTermios(t, args)
+		//
+		// Draining output is a no-op for PTYs.
+		return mfd.t.ld.setTermios(t, args, false /* flushInput */)
 	case linux.TCSETSF:
-		// This should drain the output queue and clear the input queue
-		// first, but we don't implement that yet.
-		return mfd.t.ld.setTermios(t, args)
+		// N.B. TCSETSF on the master actually affects the configuration
+		// of the replica end and flushes the replica input queue.
+		return mfd.t.ld.setTermios(t, args, true /* flushInput */)
+	case linux.TCSETS2,
+		linux.TCSETSW2:
+		// N.B. TCSETS2 on the master actually affects the configuration
+		// of the replica end.
+		//
+		// Draining output is a no-op for PTYs.
+		return mfd.t.ld.setTermios2(t, args, false /* flushInput */)
+	case linux.TCSETSF2:
+		// N.B. TCSETSF2 on the master actually affects the configuration
+		// of the replica end and flushes the replica input queue.
+		return mfd.t.ld.setTermios2(t, args, true /* flushInput */)
+	case linux.TCSBRK:
+		// TCSBRK with arg != 0 is tcdrain, which waits for output to
+		// drain. For a pty with no real hardware, this is a no-op.
+		// TCSBRK with arg == 0 sends a break, also a no-op for ptys.
+		return 0, nil
+	case linux.TCFLSH:
+		return 0, mfd.t.ld.tcFlush(masterEndpoint, args[2].Uint())
 	case linux.TIOCGPTN:
 		nP := primitive.Uint32(mfd.t.n)
 		_, err := nP.CopyOut(t, args[2].Pointer())
@@ -182,7 +208,7 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		return 0, t.ThreadGroup().SetControllingTTY(ctx, mfd.t.masterKTTY, steal, mfd.vfsfd.IsReadable())
 	case linux.TIOCNOTTY:
 		// Release this process's controlling terminal.
-		return 0, t.ThreadGroup().ReleaseControllingTTY(mfd.t.masterKTTY)
+		return 0, t.ThreadGroup().ReleaseControllingTTY(ctx, mfd.t.masterKTTY)
 	case linux.TIOCGPGRP:
 		// Get the foreground process group id.
 		pgid, err := t.ThreadGroup().ForegroundProcessGroupID(mfd.t.masterKTTY)
@@ -199,6 +225,17 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 			return 0, err
 		}
 		return 0, t.ThreadGroup().SetForegroundProcessGroupID(ctx, mfd.t.masterKTTY, kernel.ProcessGroupID(pgid))
+	case linux.TIOCGSID:
+		// Get the session id. N.B. TIOCGSID on the master returns the
+		// session of the replica end, and does not require the caller
+		// to be part of that session.
+		sid, err := t.ThreadGroup().SessionID(mfd.t.replicaKTTY, false /* requireCtty */)
+		if err != nil {
+			return 0, err
+		}
+		ret := primitive.Int32(sid)
+		_, err = ret.CopyOut(t, args[2].Pointer())
+		return 0, err
 	case linux.TIOCPKT:
 		// Enable or disable packet mode.
 		var mode primitive.Int32
@@ -213,6 +250,45 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		ret := primitive.Int32(mode)
 		_, err := ret.CopyOut(t, args[2].Pointer())
 		return 0, err
+	case linux.TIOCGPTPEER:
+		flags := args[2].Uint()
+		n := mfd.t.n
+		masterMnt := mfd.vfsfd.Mount()
+
+		// devpts files should always be in kernfs mounts on gVisor, but better safe than sorry.
+		if _, ok := masterMnt.Root().Impl().(*kernfs.Dentry); !ok {
+			return 0, linuxerr.EINVAL
+		}
+
+		// Lookup the replica's dentry.
+		// Since devpts can't be written to, userspace shouldn't be able to replace the file underneath us.
+		rootVD := vfs.MakeVirtualDentry(masterMnt, masterMnt.Root())
+		pop := vfs.PathOperation{
+			Root:  rootVD,
+			Start: rootVD,
+			Path:  fspath.Parse(strconv.FormatUint(uint64(n), 10)),
+		}
+		// We use a combination of GetDentryAt() and OpenTTY(), rather than OpenAt(), to avoid
+		// DAC permission checks, which TIOCGPTPEER exists in part to skip.
+		replicaD, err := t.Kernel().VFS().GetDentryAt(t, t.Credentials(), &pop, &vfs.GetDentryOptions{})
+		if err != nil {
+			return 0, err
+		}
+		defer replicaD.DecRef(t)
+		replica, err := mfd.t.OpenTTY(t, masterMnt, replicaD.Dentry(), vfs.OpenOptions{
+			Flags: flags & ^uint32(linux.O_CLOEXEC),
+		})
+		if err != nil {
+			return 0, err
+		}
+		defer replica.DecRef(t)
+		fd, err := t.NewFDFrom(0, replica, kernel.FDFlags{
+			CloseOnExec: flags&linux.O_CLOEXEC != 0,
+		})
+		if err != nil {
+			return 0, err
+		}
+		return uintptr(fd), nil
 
 	default:
 		maybeEmitUnimplementedEvent(ctx, sysno, cmd)
@@ -236,16 +312,9 @@ func (mfd *masterFileDescription) Stat(ctx context.Context, opts vfs.StatOptions
 // maybeEmitUnimplementedEvent emits unimplemented event if cmd is valid.
 func maybeEmitUnimplementedEvent(ctx context.Context, sysno uintptr, cmd uint32) {
 	switch cmd {
-	case linux.TCGETS,
-		linux.TCSETS,
-		linux.TCSETSW,
-		linux.TCSETSF,
-		linux.TIOCGWINSZ,
-		linux.TIOCSWINSZ,
-		linux.TIOCSETD,
+	case linux.TIOCSETD,
 		linux.TIOCSBRK,
 		linux.TIOCCBRK,
-		linux.TCSBRK,
 		linux.TCSBRKP,
 		linux.TIOCSTI,
 		linux.TIOCCONS,
@@ -253,7 +322,6 @@ func maybeEmitUnimplementedEvent(ctx context.Context, sysno uintptr, cmd uint32)
 		linux.TIOCEXCL,
 		linux.TIOCNXCL,
 		linux.TIOCGEXCL,
-		linux.TIOCGSID,
 		linux.TIOCGETD,
 		linux.TIOCVHANGUP,
 		linux.TIOCGDEV,
@@ -262,9 +330,7 @@ func maybeEmitUnimplementedEvent(ctx context.Context, sysno uintptr, cmd uint32)
 		linux.TIOCMBIC,
 		linux.TIOCMBIS,
 		linux.TIOCGICOUNT,
-		linux.TCFLSH,
-		linux.TIOCSSERIAL,
-		linux.TIOCGPTPEER:
+		linux.TIOCSSERIAL:
 
 		unimpl.EmitUnimplementedEvent(ctx, sysno)
 	}

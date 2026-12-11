@@ -74,10 +74,8 @@
 //   - TS_ENABLE_METRICS: if true, a metrics endpoint will be served at /metrics on
 //     the address specified by TS_LOCAL_ADDR_PORT. See https://tailscale.com/kb/1482/client-metrics
 //     for more information on the metrics exposed.
-//   - TS_ENABLE_HEALTH_CHECK: if true, a health check endpoint will be served at /healthz on
-//     the address specified by TS_LOCAL_ADDR_PORT. The health endpoint will return 200
-//     OK if this node has at least one tailnet IP address, otherwise returns 503.
-//     NB: the health criteria might change in the future.
+//   - TS_ENABLE_HEALTH_CHECK: if true, the health check endpoints described below are
+//     served on the address specified by TS_LOCAL_ADDR_PORT.
 //   - TS_EXPERIMENTAL_VERSIONED_CONFIG_DIR: if specified, a path to a
 //     directory that containers tailscaled config in file. The config file needs to be
 //     named cap-<current-tailscaled-cap>.hujson. If this is set, TS_HOSTNAME,
@@ -105,6 +103,18 @@
 //     containerboot instance is not running in Kubernetes, autoadvertise any services
 //     defined in the devices serve config, and unadvertise on shutdown. Defaults
 //     to `true`, but can be disabled to allow user specific advertisement configuration.
+//   - TS_BOOT_TIMEOUT: if set, overrides the default 60s timeout for the
+//     initial map response wait during boot. Accepts any time.Duration
+//     string (e.g. "90s", "3m").
+//
+// The health check endpoints return 200 OK while all of their checks pass,
+// otherwise 503. NB: the health criteria might change in the future.
+//
+//   - /healthz: this node has at least one tailnet IP address.
+//   - /livez: for Kubernetes liveness probes. tailscaled answers LocalAPI requests.
+//   - /readyz: for Kubernetes readiness probes. This node has tailnet IPs and, with
+//     TS_SERVE_CONFIG, the serve config is applied and there is a TLS cert for each
+//     advertised HTTPS Service.
 //
 // When running on Kubernetes, containerboot defaults to storing state in the
 // "tailscale" kube secret. To store state on local disk instead, set
@@ -139,11 +149,13 @@ import (
 	"github.com/benbjohnson/immutable"
 	"golang.org/x/sys/unix"
 
+	"tailscale.com/client/local"
 	"tailscale.com/health"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	kubeutils "tailscale.com/k8s-operator"
 	"tailscale.com/kube/authkey"
+	"tailscale.com/kube/certs"
 	healthz "tailscale.com/kube/health"
 	"tailscale.com/kube/kubetypes"
 	klc "tailscale.com/kube/localclient"
@@ -152,25 +164,31 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/views"
+	"tailscale.com/util/backoff"
 	"tailscale.com/util/deephash"
+	"tailscale.com/util/def"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/linuxfw"
 )
 
 func newNetfilterRunner(logf logger.Logf) (linuxfw.NetfilterRunner, error) {
-	if defaultBool("TS_TEST_FAKE_NETFILTER", false) {
+	if def.Bool(os.Getenv("TS_TEST_FAKE_NETFILTER"), false) {
 		return linuxfw.NewFakeIPTablesRunner(), nil
 	}
 	return linuxfw.New(logf, "")
 }
 
 func getAutoAdvertiseBool() bool {
-	return defaultBool("TS_EXPERIMENTAL_SERVICE_AUTO_ADVERTISEMENT", true)
+	return def.Bool(os.Getenv("TS_EXPERIMENTAL_SERVICE_AUTO_ADVERTISEMENT"), true)
 }
 
-const containerbootWatchMask = ipn.NotifyInitialStatus |
-	ipn.NotifyPeerChanges |
-	ipn.NotifyNoNetMap
+func containerbootWatchMask(cfg *settings) ipn.NotifyWatchOpt {
+	mask := ipn.NotifyInitialStatus | ipn.NotifyNoNetMap
+	if cfg.TailnetTargetFQDN != "" || cfg.EgressProxiesCfgPath != "" {
+		mask |= ipn.NotifyPeerChanges
+	}
+	return mask
+}
 
 func notifyState(n ipn.Notify) (_ ipn.State, ok bool) {
 	if n.State != nil {
@@ -212,20 +230,121 @@ func (s netmapState) updateFromNotify(n ipn.Notify) netmapState {
 	return s
 }
 
-func (s netmapState) updateFromStatus(st *ipnstate.Status) netmapState {
-	s.certDomains = views.SliceOf(st.CertDomains)
-	s.dnsExtraRecords = views.SliceOf(st.ExtraRecords)
-	if st.Self != nil {
-		s.self = nodeFromPeerStatus(st.Self).View()
-	}
-	if len(st.Peer) != 0 {
-		s.peersByID = nil
-		s.peersByName = nil
-		for _, ps := range st.Peer {
-			s = s.upsertPeer(nodeFromPeerStatus(ps).View())
+// processNotify updates the netmap state from an IPN bus Notify. On
+// SelfChange it also refetches DNS via the LocalAPI dns-config
+// endpoint; the bus carries no DNS delta.
+func (s netmapState) processNotify(ctx context.Context, client *local.Client, n ipn.Notify) netmapState {
+	s = s.updateFromNotify(n)
+	if n.SelfChange != nil {
+		dns, err := client.DNSConfig(ctx)
+		if err != nil {
+			log.Printf("error refreshing DNS config from tailscaled: %v", err)
+		} else if dns != nil {
+			s.dnsExtraRecords = views.SliceOf(dns.ExtraRecords)
+			s.certDomains = views.SliceOf(dns.CertDomains)
 		}
 	}
 	return s
+}
+
+func (s netmapState) updateFromStatus(st *ipnstate.Status) netmapState {
+	s = netmapState{
+		certDomains:     views.SliceOf(st.CertDomains),
+		dnsExtraRecords: views.SliceOf(st.ExtraRecords),
+	}
+	if st.Self != nil {
+		s.self = nodeFromPeerStatus(st.Self).View()
+	}
+	for _, ps := range st.Peer {
+		s = s.upsertPeer(nodeFromPeerStatus(ps).View())
+	}
+	return s
+}
+
+type watchIPNBusFunc func(context.Context, ipn.NotifyWatchOpt) (klc.IPNBusWatcher, error)
+
+// maxIPNBusDialFailure is how long reconnectingIPNBusWatcher keeps failing to
+// open a new watch before giving up. A closed stream is always retried, but a
+// watch that cannot be opened at all usually means tailscaled is gone.
+const maxIPNBusDialFailure = time.Minute
+
+type reconnectingIPNBusWatcher struct {
+	ctx            context.Context
+	watch          watchIPNBusFunc
+	mask           ipn.NotifyWatchOpt
+	bo             *backoff.Backoff
+	watcher        klc.IPNBusWatcher
+	startedAt      time.Time
+	maxDialFailure time.Duration
+	dialFailSince  time.Time
+}
+
+func newReconnectingIPNBusWatcher(ctx context.Context, name string, watch watchIPNBusFunc, mask ipn.NotifyWatchOpt, maxBackoff time.Duration) *reconnectingIPNBusWatcher {
+	return &reconnectingIPNBusWatcher{
+		ctx:            ctx,
+		watch:          watch,
+		mask:           mask,
+		bo:             backoff.NewBackoff(name, log.Printf, maxBackoff),
+		maxDialFailure: maxIPNBusDialFailure,
+	}
+}
+
+// Next returns the next notification, reconnecting after the watch stream
+// closes. Each new watch starts with an authoritative InitialStatus snapshot.
+func (w *reconnectingIPNBusWatcher) Next() (ipn.Notify, error) {
+	for {
+		if err := w.ctx.Err(); err != nil {
+			return ipn.Notify{}, err
+		}
+		if w.watcher == nil {
+			watcher, err := w.watch(w.ctx, w.mask)
+			if err != nil {
+				if w.dialFailSince.IsZero() {
+					w.dialFailSince = time.Now()
+				} else if time.Since(w.dialFailSince) >= w.maxDialFailure {
+					return ipn.Notify{}, err
+				}
+				w.bo.BackOff(w.ctx, err)
+				continue
+			}
+			w.watcher = watcher
+			w.startedAt = time.Now()
+			w.dialFailSince = time.Time{}
+		}
+
+		n, err := w.watcher.Next()
+		if err == nil {
+			if n.ErrMessage != nil {
+				log.Printf("tailscaled IPN bus error: %s", *n.ErrMessage)
+			}
+			return n, nil
+		}
+		w.watcher.Close()
+		w.watcher = nil
+		if ctxErr := w.ctx.Err(); ctxErr != nil {
+			return ipn.Notify{}, ctxErr
+		}
+		log.Printf("IPN bus watch ended; reconnecting: %v", err)
+		if time.Since(w.startedAt) >= 30*time.Second {
+			w.bo.Reset()
+		}
+		w.bo.BackOff(w.ctx, err)
+	}
+}
+
+func (w *reconnectingIPNBusWatcher) SetMask(mask ipn.NotifyWatchOpt) {
+	w.Close()
+	w.mask = mask
+	w.bo.Reset()
+}
+
+func (w *reconnectingIPNBusWatcher) Close() error {
+	if w.watcher == nil {
+		return nil
+	}
+	err := w.watcher.Close()
+	w.watcher = nil
+	return err
 }
 
 func (s netmapState) upsertPeer(n tailcfg.NodeView) netmapState {
@@ -338,7 +457,7 @@ func run() error {
 	// bootCtx is used for all setup stuff until we're in steady
 	// state, so that if something is hanging we eventually time out
 	// and crashloop the container.
-	bootCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	bootCtx, cancel := context.WithTimeout(ctx, cfg.BootCtxTimeout)
 	defer cancel()
 
 	var tailscaledConfigAuthkey string
@@ -400,12 +519,13 @@ func run() error {
 	defer killTailscaled()
 
 	var healthCheck *healthz.Healthz
+	var readiness readinessConditions
 	ep := &egressProxy{}
 	if cfg.HealthCheckAddrPort != "" {
 		mux := http.NewServeMux()
 
 		log.Printf("Running healthcheck endpoint at %s/healthz", cfg.HealthCheckAddrPort)
-		healthCheck = healthz.RegisterHealthHandlers(mux, cfg.PodIPv4, log.Printf)
+		healthCheck = healthz.RegisterHealthHandlers(mux, cfg.PodIPv4, cfg.PodIPv6, log.Printf)
 
 		close := runHTTPServer(mux, cfg.HealthCheckAddrPort)
 		defer close()
@@ -421,7 +541,9 @@ func run() error {
 
 		if cfg.localHealthEnabled() {
 			log.Printf("Running healthcheck endpoint at %s/healthz", cfg.LocalAddrPort)
-			healthCheck = healthz.RegisterHealthHandlers(mux, cfg.PodIPv4, log.Printf)
+			healthCheck = healthz.RegisterHealthHandlers(mux, cfg.PodIPv4, cfg.PodIPv6, log.Printf)
+
+			readiness = registerHealthChecks(mux, cfg, client, certs.NewCertManager(klc.New(client), log.Printf))
 		}
 
 		if cfg.egressSvcsTerminateEPEnabled() {
@@ -439,10 +561,10 @@ func run() error {
 		}
 	}
 
-	w, err := client.WatchIPNBus(bootCtx, containerbootWatchMask|ipn.NotifyInitialPrefs|ipn.NotifyInitialHealthState)
-	if err != nil {
-		return fmt.Errorf("failed to watch tailscaled for updates: %w", err)
-	}
+	watchMask := containerbootWatchMask(cfg)
+	authWatchMask := watchMask | ipn.NotifyInitialPrefs | ipn.NotifyInitialHealthState
+	localClient := klc.New(client)
+	w := newReconnectingIPNBusWatcher(bootCtx, "containerboot-auth-ipn-watch", localClient.WatchIPNBus, authWatchMask, 5*time.Second)
 
 	// Now that we've started tailscaled, we can symlink the socket to the
 	// default location if needed.
@@ -479,10 +601,8 @@ func run() error {
 		if err := tailscaleUp(bootCtx, cfg); err != nil {
 			return fmt.Errorf("failed to auth tailscale: %w", err)
 		}
-		w, err = client.WatchIPNBus(bootCtx, containerbootWatchMask)
-		if err != nil {
-			return fmt.Errorf("rewatching tailscaled for updates after auth: %w", err)
-		}
+		authWatchMask = watchMask
+		w.SetMask(authWatchMask)
 		return nil
 	}
 
@@ -496,7 +616,7 @@ authLoop:
 	for {
 		n, err := w.Next()
 		if err != nil {
-			return fmt.Errorf("failed to read from tailscaled: %w", err)
+			return fmt.Errorf("reading tailscaled IPN bus: %w", err)
 		}
 
 		if state, ok := notifyState(n); ok {
@@ -591,11 +711,6 @@ authLoop:
 		}
 	}
 
-	w, err = client.WatchIPNBus(ctx, containerbootWatchMask)
-	if err != nil {
-		return fmt.Errorf("rewatching tailscaled for updates after auth: %w", err)
-	}
-
 	// If tailscaled config was read from a mounted file, watch the file for updates and reload.
 	cfgWatchErrChan := make(chan error)
 	cfgWatchCtx, cfgWatchCancel := context.WithCancel(ctx)
@@ -672,15 +787,21 @@ authLoop:
 
 	var egressSvcsNotify chan netmapState
 	notifyChan := make(chan ipn.Notify)
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
+	steadyWatch := newReconnectingIPNBusWatcher(ctx, "containerboot-ipn-watch", localClient.WatchIPNBus, watchMask, 30*time.Second)
 	go func() {
 		for {
-			n, err := w.Next()
+			n, err := steadyWatch.Next()
 			if err != nil {
-				errChan <- err
-				break
-			} else {
-				notifyChan <- n
+				if ctx.Err() == nil {
+					errChan <- err
+				}
+				return
+			}
+			select {
+			case notifyChan <- n:
+			case <-ctx.Done():
+				return
 			}
 		}
 	}()
@@ -699,11 +820,11 @@ runLoop:
 			killTailscaled()
 			break runLoop
 		case err := <-errChan:
-			return fmt.Errorf("failed to read from tailscaled: %w", err)
+			return fmt.Errorf("reading tailscaled IPN bus: %w", err)
 		case err := <-cfgWatchErrChan:
 			return fmt.Errorf("failed to watch tailscaled config: %w", err)
 		case n := <-notifyChan:
-			nmState = nmState.updateFromNotify(n)
+			nmState = nmState.processNotify(ctx, client, n)
 			if state, ok := notifyState(n); ok && state != ipn.Running {
 				// Something's gone wrong and we've left the authenticated state.
 				// Our container image never recovered gracefully from this, and the
@@ -769,7 +890,7 @@ runLoop:
 				egressAddrs, err := resolveTailnetFQDN(nmState, cfg.TailnetTargetFQDN)
 				if err != nil {
 					log.Print(err.Error())
-					break
+					continue
 				}
 
 				newCurentEgressIPs := deephash.Hash(&egressAddrs)
@@ -878,6 +999,7 @@ runLoop:
 			if healthCheck != nil {
 				healthCheck.Update(len(addrs) != 0)
 			}
+			readiness.netmap.Set(len(addrs) != 0)
 
 			var prevServeConfig *ipn.ServeConfig
 			if getAutoAdvertiseBool() {
@@ -886,7 +1008,7 @@ runLoop:
 					return fmt.Errorf("autoadvertisement: failed to get serve config: %w", err)
 				}
 
-				err = refreshAdvertiseServices(ctx, prevServeConfig, klc.New(client))
+				err = refreshAdvertiseServices(ctx, prevServeConfig, localClient)
 				if err != nil {
 					return fmt.Errorf("autoadvertisement: failed to refresh advertise services: %w", err)
 				}
@@ -894,7 +1016,7 @@ runLoop:
 
 			if cfg.ServeConfigPath != "" {
 				triggerWatchServeConfigChanges.Do(func() {
-					go watchServeConfigChanges(ctx, certDomainChanged, certDomain, client, kc, cfg, prevServeConfig)
+					go watchServeConfigChanges(ctx, certDomainChanged, certDomain, client, kc, cfg, prevServeConfig, readiness.serve)
 				})
 			}
 
@@ -930,6 +1052,7 @@ runLoop:
 						stateSecret:  cfg.KubeSecret,
 						netmapChan:   egressSvcsNotify,
 						podIPv4:      cfg.PodIPv4,
+						podIPv6:      cfg.PodIPv6,
 						tailnetAddrs: addrs,
 					}
 					go func() {
@@ -1114,7 +1237,8 @@ func runHTTPServer(mux *http.ServeMux, addr string) (close func() error) {
 }
 
 // resolveTailnetFQDN resolves a tailnet FQDN to a list of IP prefixes, which
-// can be either a peer device or a Tailscale Service.
+// can be either a peer device, a Tailscale Service, or a 4via6 synthesized
+// DNS name (e.g. "10-1-0-5-via-7.tailnet.ts.net").
 func resolveTailnetFQDN(nm netmapState, fqdn string) ([]netip.Prefix, error) {
 	dnsFQDN, err := dnsname.ToFQDN(fqdn)
 	if err != nil {
@@ -1137,8 +1261,20 @@ func resolveTailnetFQDN(nm netmapState, fqdn string) ([]netip.Prefix, error) {
 	if svcIPs := serviceIPsFromNetMap(nm, dnsFQDN); len(svcIPs) != 0 {
 		return svcIPs, nil
 	}
+	// If not found yet, check for a matching 4via6 DNS name.
+	if addr, ok := kubeutils.ResolveViaDomain(dnsFQDN.WithTrailingDot()); ok {
+		prefix := netip.PrefixFrom(addr, addr.BitLen())
+		for nn := range nm.peers() {
+			for _, allowedIP := range nn.AllowedIPs().All() {
+				if allowedIP.Contains(addr) {
+					return []netip.Prefix{prefix}, nil
+				}
+			}
+		}
+		return nil, fmt.Errorf("resolved 4via6 address %v for %q but no peer advertises a route containing it", addr, fqdn)
+	}
 
-	return nil, fmt.Errorf("could not find Tailscale node or service %q; it either does not exist, or not reachable because of ACLs", fqdn)
+	return nil, fmt.Errorf("could not find Tailscale node, service or 4via6 address %q; it either does not exist, or not reachable because of ACLs", fqdn)
 }
 
 // serviceIPsFromNetMap returns all IPs of a Tailscale Service if its FQDN is
@@ -1168,11 +1304,11 @@ func serviceIPsFromNetMap(nm netmapState, fqdn dnsname.FQDN) []netip.Prefix {
 			continue
 		}
 		ipPrefix := netip.PrefixFrom(ip, ip.BitLen())
+		// One prefix per record, however many peers host the Service.
 		for ps := range nm.peers() {
-			for _, allowedIP := range ps.AllowedIPs().All() {
-				if allowedIP == ipPrefix {
-					prefixes = append(prefixes, ipPrefix)
-				}
+			if views.SliceContains(ps.AllowedIPs(), ipPrefix) {
+				prefixes = append(prefixes, ipPrefix)
+				break
 			}
 		}
 	}

@@ -56,19 +56,20 @@ func (fs *Filesystem) stepExistingLocked(ctx context.Context, rp *vfs.ResolvingP
 		return d, false, nil
 	}
 	if name == ".." {
+		parent := d.parent.Load()
 		if isRoot, err := rp.CheckRoot(ctx, d.VFSDentry()); err != nil {
 			return nil, false, err
-		} else if isRoot || d.parent.Load() == nil {
+		} else if isRoot || parent == nil {
 			rp.Advance()
 			return d, false, nil
 		}
-		if err := rp.CheckMount(ctx, d.Parent().VFSDentry()); err != nil {
+		if err := rp.CheckMount(ctx, parent.VFSDentry()); err != nil {
 			return nil, false, err
 		}
 		rp.Advance()
-		return d.parent.Load(), false, nil
+		return parent, false, nil
 	}
-	if len(name) > linux.NAME_MAX {
+	if len(name) > linux.NAME_MAX && !fs.NoNegativeDentries {
 		return nil, false, linuxerr.ENAMETOOLONG
 	}
 	next, err := fs.revalidateChildLocked(ctx, rp.VirtualFilesystem(), d, name)
@@ -231,19 +232,41 @@ func (fs *Filesystem) walkParentDirLocked(ctx context.Context, rp *vfs.Resolving
 	return d, nil
 }
 
-// checkCreateLocked checks that a file named rp.Component() may be created in
-// directory parent, then returns rp.Component().
+// A syntheticMountpointWriter checks whether a runtime mountpoint can be
+// created under an inode without changing the underlying directory.
+type syntheticMountpointWriter interface {
+	CheckSyntheticMountpointWrite(context.Context, *auth.Credentials) error
+}
+
+// checkCreateLocked checks that a file named name may be created in parent.
+// forSyntheticMountpoint permits creating a mountpoint even if the filesystem
+// does not create negative dentries or the directory is immutable. The caller
+// still needs write permission on the directory.
 //
 // Preconditions:
-//   - Filesystem.mu must be locked for at least reading.
-//   - isDir(parentInode) == true.
-func checkCreateLocked(ctx context.Context, creds *auth.Credentials, name string, parent *Dentry) error {
+//   - Filesystem.mu must be locked for writing.
+//   - parent.dirMu must be locked; it may be temporarily released and reacquired.
+//   - parent.isDir().
+//
+// Postcondition: Caller must call fs.processDeferredDecRefs*.
+func checkCreateLocked(ctx context.Context, creds *auth.Credentials, name string, parent *Dentry, forSyntheticMountpoint bool) error {
 	// Order of checks is important. First check if parent directory can be
 	// executed, then check for existence, and lastly check if mount is writable.
 	if err := parent.inode.CheckPermissions(ctx, creds, vfs.MayExec); err != nil {
 		return err
 	}
 	if name == "." || name == ".." {
+		return linuxerr.EEXIST
+	}
+	if parent.fs.NoNegativeDentries && !forSyntheticMountpoint {
+		// revalidateChildLocked takes dirMu. The caller holds fs.mu for writing,
+		// so parent.children cannot change while dirMu is released.
+		parent.dirMu.Unlock()
+		defer parent.dirMu.Lock()
+		_, err := parent.fs.revalidateChildLocked(ctx, parent.fs.vfsfs.VirtualFilesystem(), parent, name)
+		if err != nil {
+			return err
+		}
 		return linuxerr.EEXIST
 	}
 	if len(name) > linux.NAME_MAX {
@@ -255,10 +278,14 @@ func checkCreateLocked(ctx context.Context, creds *auth.Credentials, name string
 	if parent.VFSDentry().IsDead() {
 		return linuxerr.ENOENT
 	}
-	if err := parent.inode.CheckPermissions(ctx, creds, vfs.MayWrite); err != nil {
-		return err
+	if forSyntheticMountpoint {
+		// An immutable directory may allow a synthetic mountpoint if
+		// creds would otherwise have write access.
+		if inode, ok := parent.inode.(syntheticMountpointWriter); ok {
+			return inode.CheckSyntheticMountpointWrite(ctx, creds)
+		}
 	}
-	return nil
+	return parent.inode.CheckPermissions(ctx, creds, vfs.MayWrite)
 }
 
 // checkDeleteLocked checks that the file represented by vfsd may be deleted.
@@ -284,6 +311,15 @@ func checkDeleteLocked(ctx context.Context, rp *vfs.ResolvingPath, d *Dentry) er
 	if err := parent.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
 		return err
 	}
+	if err := vfs.CheckDeleteSticky(
+		rp.Credentials(),
+		linux.FileMode(parent.inode.Mode()),
+		auth.KUID(parent.inode.UID()),
+		auth.KUID(d.inode.UID()),
+		auth.KGID(d.inode.GID()),
+	); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -295,12 +331,52 @@ func (fs *Filesystem) Release(ctx context.Context) {
 	}
 	fs.mu.Lock()
 	root.releaseKeptDentriesLocked(ctx)
-	for fs.cachedDentriesLen != 0 {
-		fs.evictCachedDentryLocked(ctx)
-	}
+	fs.evictAllCachedDentriesLocked(ctx)
 	fs.mu.Unlock()
 	// Drop ref acquired in Dentry.InitRoot().
 	root.DecRef(ctx)
+}
+
+// EvictCachedDentries evicts all dentries that are only kept alive by the
+// dentry cache, except for dentries with inotify watches.
+func (fs *Filesystem) EvictCachedDentries(ctx context.Context) {
+	fs.mu.Lock()
+	defer fs.processDeferredDecRefs(ctx)
+	defer fs.mu.Unlock()
+	// Inotify watches don't hold a reference on their target, so a watched
+	// dentry can be cached with no references. Evicting it may destroy its
+	// inode along with its watches, so set it aside and cache it again below.
+	var watched dentryList
+	for fs.cachedDentriesLen != 0 {
+		d := fs.cachedDentries.Back()
+		if d.refs.Load() == 0 && !d.VFSDentry().IsDead() && d.inode.Watches().Size() > 0 {
+			fs.cachedDentries.Remove(d)
+			fs.cachedDentriesLen--
+			d.cached = false
+			watched.PushBack(d)
+			continue
+		}
+		d.evictLocked(ctx)
+	}
+	// Cache watched dentries as most recently used, so that they are the last
+	// to be evicted if the cache overflows.
+	for !watched.Empty() {
+		d := watched.Front()
+		watched.Remove(d)
+		fs.cachedDentries.PushFront(d)
+		fs.cachedDentriesLen++
+		d.cached = true
+	}
+}
+
+// Preconditions:
+//   - fs.mu must be locked for writing.
+func (fs *Filesystem) evictAllCachedDentriesLocked(ctx context.Context) {
+	// Evicting a dentry can add its parent to the cache, so loop until the
+	// cache is empty.
+	for fs.cachedDentriesLen != 0 {
+		fs.evictCachedDentryLocked(ctx)
+	}
 }
 
 // releaseKeptDentriesLocked recursively drops all dentry references created by
@@ -325,6 +401,11 @@ func (d *Dentry) releaseKeptDentriesLocked(ctx context.Context) {
 	}
 }
 
+// DrainDentryCache implements vfs.FilesystemImpl.DrainDentryCache.
+func (fs *Filesystem) DrainDentryCache(ctx context.Context) error {
+	return linuxerr.EOPNOTSUPP
+}
+
 // Sync implements vfs.FilesystemImpl.Sync.
 func (fs *Filesystem) Sync(ctx context.Context) error {
 	// All filesystem state is in-memory.
@@ -344,10 +425,7 @@ func (fs *Filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds
 	if err := d.inode.CheckPermissions(ctx, creds, ats); err != nil {
 		return err
 	}
-	if ats.MayWrite() && rp.Mount().ReadOnly() {
-		return linuxerr.EROFS
-	}
-	return nil
+	return vfs.CheckMountAccess(rp, ats, d.inode.Mode())
 }
 
 // GetDentryAt implements vfs.FilesystemImpl.GetDentryAt.
@@ -399,6 +477,13 @@ func (fs *Filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 		return err
 	}
 
+	if fs.NoNegativeDentries {
+		// Linux's do_linkat looks up the destination before checking the
+		// mounts or source inode. Here no lookup can leave a negative dentry.
+		parent.dirMu.Lock()
+		defer parent.dirMu.Unlock()
+		return checkCreateLocked(ctx, rp.Credentials(), rp.Component(), parent, false)
+	}
 	if rp.Mount() != vd.Mount() {
 		return linuxerr.EXDEV
 	}
@@ -406,13 +491,13 @@ func (fs *Filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 	if inode.Mode().IsDir() {
 		return linuxerr.EPERM
 	}
-	if err := vfs.MayLink(rp.Credentials(), inode.Mode(), inode.UID(), inode.GID()); err != nil {
+	if err := vfs.MayLink(rp.Credentials(), inode.Mode(), nil, inode.UID(), inode.GID()); err != nil {
 		return err
 	}
 	parent.dirMu.Lock()
 	defer parent.dirMu.Unlock()
 	pc := rp.Component()
-	if err := checkCreateLocked(ctx, rp.Credentials(), pc, parent); err != nil {
+	if err := checkCreateLocked(ctx, rp.Credentials(), pc, parent, false); err != nil {
 		return err
 	}
 	if rp.MustBeDir() {
@@ -451,7 +536,7 @@ func (fs *Filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	parent.dirMu.Lock()
 	defer parent.dirMu.Unlock()
 	pc := rp.Component()
-	if err := checkCreateLocked(ctx, rp.Credentials(), pc, parent); err != nil {
+	if err := checkCreateLocked(ctx, rp.Credentials(), pc, parent, opts.ForSyntheticMountpoint); err != nil {
 		return err
 	}
 	if err := rp.Mount().CheckBeginWrite(); err != nil {
@@ -488,7 +573,7 @@ func (fs *Filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	parent.dirMu.Lock()
 	defer parent.dirMu.Unlock()
 	pc := rp.Component()
-	if err := checkCreateLocked(ctx, rp.Credentials(), pc, parent); err != nil {
+	if err := checkCreateLocked(ctx, rp.Credentials(), pc, parent, false); err != nil {
 		return err
 	}
 	if rp.MustBeDir() {
@@ -509,9 +594,26 @@ func (fs *Filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	return nil
 }
 
+func (d *Dentry) mayOpen(ctx context.Context, creds *auth.Credentials, opts vfs.OpenOptions) error {
+	ats := vfs.AccessTypesForOpenFlags(&opts)
+	// Linux rejects a writable open of a directory before checking inode
+	// permissions. O_TMPFILE creates a file inside the directory instead.
+	if d.isDir() && opts.Flags&linux.O_TMPFILE == 0 && (opts.Flags&linux.O_CREAT != 0 || ats.MayWrite()) {
+		return linuxerr.EISDIR
+	}
+	if err := d.inode.CheckPermissions(ctx, creds, ats); err != nil {
+		return err
+	}
+	// A non-regular inode's open handler may block or acquire a controlling
+	// terminal. Let symlinks produce ELOOP, as in Linux's may_open().
+	if opts.FileExec && !d.isRegular() && !d.isSymlink() {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
 // OpenAt implements vfs.FilesystemImpl.OpenAt.
 func (fs *Filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
-	ats := vfs.AccessTypesForOpenFlags(&opts)
 	trunc := opts.Flags&linux.O_TRUNC != 0
 	mnt := rp.Mount()
 
@@ -524,7 +626,7 @@ func (fs *Filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 			fs.mu.RUnlock()
 			return nil, err
 		}
-		if err := d.inode.CheckPermissions(ctx, rp.Credentials(), ats); err != nil {
+		if err := d.mayOpen(ctx, rp.Credentials(), opts); err != nil {
 			fs.mu.RUnlock()
 			return nil, err
 		}
@@ -567,7 +669,7 @@ func (fs *Filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 		if mustCreate {
 			return nil, linuxerr.EEXIST
 		}
-		if err := start.inode.CheckPermissions(ctx, rp.Credentials(), ats); err != nil {
+		if err := start.mayOpen(ctx, rp.Credentials(), opts); err != nil {
 			return nil, err
 		}
 		if trunc && start.isRegular() {
@@ -601,7 +703,7 @@ afterTrailingSymlink:
 	if pc == "." || pc == ".." {
 		return nil, linuxerr.EISDIR
 	}
-	if len(pc) > linux.NAME_MAX {
+	if len(pc) > linux.NAME_MAX && !fs.NoNegativeDentries {
 		return nil, linuxerr.ENAMETOOLONG
 	}
 	if parent.VFSDentry().IsDead() {
@@ -622,7 +724,7 @@ afterTrailingSymlink:
 		start = parent
 		goto afterTrailingSymlink
 	}
-	if linuxerr.Equals(linuxerr.ENOENT, err) {
+	if linuxerr.Equals(linuxerr.ENOENT, err) && !fs.NoNegativeDentries {
 		// Already checked for searchability above; now check for writability.
 		if err := parent.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite); err != nil {
 			return nil, err
@@ -643,10 +745,14 @@ afterTrailingSymlink:
 		// its destruction while fs.mu is unlocked.
 		child.IncRef()
 		unlock()
-		parent.inode.Watches().Notify(ctx, pc, linux.IN_CREATE, 0, vfs.PathEvent, false /* unlinked */)
 		fd, err := child.inode.Open(ctx, rp, &child, opts)
 		child.DecRef(ctx)
-		return fd, err
+		if err != nil {
+			return nil, err
+		}
+		parent.inode.Watches().Notify(ctx, pc, linux.IN_CREATE, 0, vfs.PathEvent, false /* unlinked */)
+		fd.SetCreated()
+		return fd, nil
 	}
 	if err != nil {
 		return nil, err
@@ -658,7 +764,7 @@ afterTrailingSymlink:
 	if rp.MustBeDir() && !child.isDir() {
 		return nil, linuxerr.ENOTDIR
 	}
-	if err := child.inode.CheckPermissions(ctx, rp.Credentials(), ats); err != nil {
+	if err := child.mayOpen(ctx, rp.Credentials(), opts); err != nil {
 		return nil, err
 	}
 	if trunc && child.isRegular() {
@@ -666,19 +772,6 @@ afterTrailingSymlink:
 			return nil, err
 		}
 		defer mnt.EndWrite()
-	}
-	if child.isDir() {
-		// Can't open directories with O_CREAT.
-		if opts.Flags&linux.O_CREAT != 0 {
-			return nil, linuxerr.EISDIR
-		}
-		// Can't open directories writably.
-		if ats&vfs.MayWrite != 0 {
-			return nil, linuxerr.EISDIR
-		}
-		if opts.Flags&linux.O_DIRECT != 0 {
-			return nil, linuxerr.EINVAL
-		}
 	}
 	// Open may block so we need to unlock fs.mu. IncRef child to prevent
 	// its destruction while fs.mu is unlocked.
@@ -740,11 +833,20 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 	defer mnt.EndWrite()
 	oldParentDir := oldParentVD.Dentry().Impl().(*Dentry).Inode()
-	if err := oldParentDir.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-		return err
-	}
-	if err := dstDir.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-		return err
+	if fs.NoNegativeDentries {
+		// As in Linux's do_renameat2, look up both names before checking
+		// whether either directory can be modified. checkCreateLocked will
+		// check search permission on dstDir when it looks up the destination.
+		if err := oldParentDir.CheckPermissions(ctx, rp.Credentials(), vfs.MayExec); err != nil {
+			return err
+		}
+	} else {
+		if err := oldParentDir.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+			return err
+		}
+		if err := dstDir.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+			return err
+		}
 	}
 
 	srcDirVFSD := oldParentVD.Dentry()
@@ -754,9 +856,10 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return err
 	}
 
-	// Can we remove the src dentry?
-	if err := checkDeleteLocked(ctx, rp, src); err != nil {
-		return err
+	if !fs.NoNegativeDentries {
+		if err := checkDeleteLocked(ctx, rp, src); err != nil {
+			return err
+		}
 	}
 
 	// Can we create the dst dentry?
@@ -768,11 +871,20 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		}
 		return linuxerr.EBUSY
 	}
-	if len(newName) > linux.NAME_MAX {
+	if !fs.NoNegativeDentries && len(newName) > linux.NAME_MAX {
 		return linuxerr.ENAMETOOLONG
 	}
 
-	err = checkCreateLocked(ctx, rp.Credentials(), newName, dstDir)
+	err = func() error {
+		dstDir.dirMu.Lock()
+		defer dstDir.dirMu.Unlock()
+		err := checkCreateLocked(ctx, rp.Credentials(), newName, dstDir, false)
+		if linuxerr.Equals(linuxerr.EEXIST, err) {
+			// A successful revalidation leaves the child in dstDir.children.
+			dst = dstDir.children[newName]
+		}
+		return err
+	}()
 	switch {
 	case err == nil:
 		// Ok, continue with rename as replacement.
@@ -781,9 +893,29 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			// Won't overwrite existing node since RENAME_NOREPLACE was requested.
 			return linuxerr.EEXIST
 		}
-		dst = dstDir.children[newName]
 		if dst == nil {
 			panic(fmt.Sprintf("Child %q for parent Dentry %+v disappeared inside atomic section?", newName, dstDir))
+		}
+		if fs.NoNegativeDentries {
+			// vfs_rename succeeds for the same inode before may_delete.
+			if src.inode == dst.inode {
+				return nil
+			}
+			if err := checkDeleteLocked(ctx, rp, src); err != nil {
+				return err
+			}
+			if err := dstDir.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite); err != nil {
+				return err
+			}
+		}
+		if err := vfs.CheckDeleteSticky(
+			rp.Credentials(),
+			linux.FileMode(dstDir.inode.Mode()),
+			auth.KUID(dstDir.inode.UID()),
+			auth.KUID(dst.inode.UID()),
+			auth.KGID(dst.inode.GID()),
+		); err != nil {
+			return err
 		}
 	default:
 		return err
@@ -812,14 +944,16 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 
 	srcVFSD := src.VFSDentry()
-	if err := virtfs.PrepareRenameDentry(mntns, srcVFSD, dstVFSD); err != nil {
+	handle, err := virtfs.PrepareRenameDentry(mntns, srcVFSD, dstVFSD)
+	if err != nil {
 		return err
 	}
 	err = srcDir.inode.Rename(ctx, src.name, newName, src.inode, dstDir.inode)
 	if err != nil {
-		virtfs.AbortRenameDentry(srcVFSD, dstVFSD)
+		virtfs.AbortRenameDentry(&handle, srcVFSD, dstVFSD)
 		return err
 	}
+	virtfs.RenameBegin(&handle)
 	delete(srcDir.children, src.name)
 	if srcDir != dstDir {
 		fs.deferDecRef(srcDir) // child (src) drops ref on old parent.
@@ -840,7 +974,7 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		replaced.setDeleted()
 	}
 	vfs.InotifyRename(ctx, src.inode.Watches(), srcDir.inode.Watches(), dstDir.inode.Watches(), oldName, newName, src.isDir())
-	for _, rc := range virtfs.CommitRenameReplaceDentry(ctx, srcVFSD, replaceVFSD) { // +checklocksforce: to may be nil, that's okay.
+	for _, rc := range virtfs.CommitRenameReplaceDentry(ctx, &handle, srcVFSD, replaceVFSD) { // +checklocksforce: to may be nil, that's okay.
 		fs.deferDecRef(rc)
 	}
 	return nil
@@ -855,9 +989,6 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if err != nil {
 		return err
 	}
-	if err := parent.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-		return err
-	}
 	if err := rp.Mount().CheckBeginWrite(); err != nil {
 		return err
 	}
@@ -869,20 +1000,11 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if name == ".." {
 		return linuxerr.ENOTEMPTY
 	}
-	child, ok := parent.children[name]
-	if !ok {
-		return linuxerr.ENOENT
-	}
-	if err := checkDeleteLocked(ctx, rp, child); err != nil {
+	child, err := fs.revalidateChildLocked(ctx, rp.VirtualFilesystem(), parent, name)
+	if err != nil {
 		return err
 	}
-	if err := vfs.CheckDeleteSticky(
-		rp.Credentials(),
-		linux.FileMode(parent.inode.Mode()),
-		auth.KUID(parent.inode.UID()),
-		auth.KUID(child.inode.UID()),
-		auth.KGID(child.inode.GID()),
-	); err != nil {
+	if err := checkDeleteLocked(ctx, rp, child); err != nil {
 		return err
 	}
 	if !child.isDir() {
@@ -907,6 +1029,14 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		return err
 	}
 	delete(parent.children, child.name)
+	// Linux sends the parent's IN_DELETE|IN_ISDIR at rmdir() time, but
+	// defers the child's IN_DELETE_SELF/IN_IGNORED until the last ref is
+	// dropped. A removed kernfs dentry keeps one tree ref until we drop it
+	// below, so refs==1 means no external refs remain. Otherwise defer to
+	// cacheLocked(). HandleDeletion() is idempotent.
+	if child.refs.Load() == 1 {
+		child.inode.Watches().HandleDeletion(ctx)
+	}
 	parent.inode.Watches().Notify(ctx, child.name, linux.IN_DELETE|linux.IN_ISDIR, 0, vfs.InodeEvent, true /* unlinked */)
 	// Defer decref so that fs.mu and parentDentry.dirMu are unlocked by then.
 	fs.deferDecRef(child)
@@ -945,7 +1075,12 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 // StatAt implements vfs.FilesystemImpl.StatAt.
 func (fs *Filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.StatOptions) (linux.Statx, error) {
 	if rp.Done() && opts.Sync == linux.AT_STATX_DONT_SYNC {
-		return rp.Start().Impl().(*Dentry).inode.Stat(ctx, fs.VFSFilesystem(), opts)
+		stat, err := rp.Start().Impl().(*Dentry).inode.Stat(ctx, fs.VFSFilesystem(), opts)
+		if err != nil {
+			return linux.Statx{}, err
+		}
+		rp.AddMountRootAttr(rp.Start(), &stat)
+		return stat, nil
 	}
 
 	fs.mu.RLock()
@@ -955,7 +1090,12 @@ func (fs *Filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	if err != nil {
 		return linux.Statx{}, err
 	}
-	return d.inode.Stat(ctx, fs.VFSFilesystem(), opts)
+	stat, err := d.inode.Stat(ctx, fs.VFSFilesystem(), opts)
+	if err != nil {
+		return linux.Statx{}, err
+	}
+	rp.AddMountRootAttr(d.VFSDentry(), &stat)
+	return stat, nil
 }
 
 // StatFSAt implements vfs.FilesystemImpl.StatFSAt.
@@ -986,7 +1126,7 @@ func (fs *Filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, targ
 	defer parent.dirMu.Unlock()
 
 	pc := rp.Component()
-	if err := checkCreateLocked(ctx, rp.Credentials(), pc, parent); err != nil {
+	if err := checkCreateLocked(ctx, rp.Credentials(), pc, parent, false); err != nil {
 		return err
 	}
 	if rp.MustBeDir() {
@@ -1073,9 +1213,25 @@ func (fs *Filesystem) ListXattrAt(ctx context.Context, rp *vfs.ResolvingPath, si
 	fs.mu.RLock()
 	defer fs.processDeferredDecRefs(ctx)
 	defer fs.mu.RUnlock()
-	_, err := fs.walkExistingLocked(ctx, rp)
+	d, err := fs.walkExistingLocked(ctx, rp)
 	if err != nil {
 		return nil, err
+	}
+	if xi, ok := d.inode.(InodeWithXattrs); ok {
+		creds := rp.Credentials()
+		mode := d.inode.Mode()
+		kuid := d.inode.UID()
+		names, err := xi.ListXattr(ctx, size)
+		if err != nil {
+			return nil, err
+		}
+		filtered := make([]string, 0, len(names))
+		for _, name := range names {
+			if err := vfs.CheckXattrPermissions(creds, vfs.MayRead, mode, kuid, name); err == nil {
+				filtered = append(filtered, name)
+			}
+		}
+		return filtered, nil
 	}
 	// kernfs currently does not support extended attributes.
 	return nil, linuxerr.ENOTSUP
@@ -1086,9 +1242,26 @@ func (fs *Filesystem) GetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 	fs.mu.RLock()
 	defer fs.processDeferredDecRefs(ctx)
 	defer fs.mu.RUnlock()
-	_, err := fs.walkExistingLocked(ctx, rp)
+	d, err := fs.walkExistingLocked(ctx, rp)
 	if err != nil {
 		return "", err
+	}
+	if xi, ok := d.inode.(InodeWithXattrs); ok {
+		creds := rp.Credentials()
+		mode := d.inode.Mode()
+		kuid := d.inode.UID()
+		kgid := d.inode.GID()
+		// Linux only skips the read permission check for reads of security.*,
+		// system.*, and trusted.* xattrs, see fs/xattr.c:xattr_permission().
+		if vfs.XattrReadNeedsFilePermission(opts.Name) {
+			if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, nil, kuid, kgid); err != nil {
+				return "", err
+			}
+		}
+		if err := vfs.CheckXattrPermissions(creds, vfs.MayRead, mode, kuid, opts.Name); err != nil {
+			return "", err
+		}
+		return xi.GetXattr(ctx, opts)
 	}
 	// kernfs currently does not support extended attributes.
 	return "", linuxerr.ENOTSUP
@@ -1099,9 +1272,22 @@ func (fs *Filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 	fs.mu.RLock()
 	defer fs.processDeferredDecRefs(ctx)
 	defer fs.mu.RUnlock()
-	_, err := fs.walkExistingLocked(ctx, rp)
+	d, err := fs.walkExistingLocked(ctx, rp)
 	if err != nil {
 		return err
+	}
+	if xi, ok := d.inode.(InodeWithXattrs); ok {
+		creds := rp.Credentials()
+		mode := d.inode.Mode()
+		kuid := d.inode.UID()
+		kgid := d.inode.GID()
+		if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, nil, kuid, kgid); err != nil {
+			return err
+		}
+		if err := vfs.CheckXattrPermissions(creds, vfs.MayWrite, mode, kuid, opts.Name); err != nil {
+			return err
+		}
+		return xi.SetXattr(ctx, opts)
 	}
 	// kernfs currently does not support extended attributes.
 	return linuxerr.ENOTSUP
@@ -1112,12 +1298,51 @@ func (fs *Filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, 
 	fs.mu.RLock()
 	defer fs.processDeferredDecRefs(ctx)
 	defer fs.mu.RUnlock()
-	_, err := fs.walkExistingLocked(ctx, rp)
+	d, err := fs.walkExistingLocked(ctx, rp)
 	if err != nil {
 		return err
 	}
+	if xi, ok := d.inode.(InodeWithXattrs); ok {
+		creds := rp.Credentials()
+		mode := d.inode.Mode()
+		kuid := d.inode.UID()
+		kgid := d.inode.GID()
+		if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, nil, kuid, kgid); err != nil {
+			return err
+		}
+		if err := vfs.CheckXattrPermissions(creds, vfs.MayWrite, mode, kuid, name); err != nil {
+			return err
+		}
+		return xi.RemoveXattr(ctx, name)
+	}
 	// kernfs currently does not support extended attributes.
 	return linuxerr.ENOTSUP
+}
+
+// GetPosixACLAt implements vfs.FilesystemImpl.GetPosixACLAt.
+func (fs *Filesystem) GetPosixACLAt(ctx context.Context, rp *vfs.ResolvingPath, t vfs.ACLType) (*vfs.PosixACL, error) {
+	fs.mu.RLock()
+	defer fs.processDeferredDecRefs(ctx)
+	defer fs.mu.RUnlock()
+	_, err := fs.walkExistingLocked(ctx, rp)
+	if err != nil {
+		return nil, err
+	}
+	// kernfs currently does not support POSIX ACLs.
+	return nil, nil
+}
+
+// SetPosixACLAt implements vfs.FilesystemImpl.SetPosixACLAt.
+func (fs *Filesystem) SetPosixACLAt(ctx context.Context, rp *vfs.ResolvingPath, t vfs.ACLType, acl *vfs.PosixACL, clearSGID bool) (*vfs.PosixACL, linux.FileMode, error) {
+	fs.mu.RLock()
+	defer fs.processDeferredDecRefs(ctx)
+	defer fs.mu.RUnlock()
+	_, err := fs.walkExistingLocked(ctx, rp)
+	if err != nil {
+		return nil, 0, err
+	}
+	// kernfs currently does not support POSIX ACLs.
+	return nil, 0, linuxerr.EOPNOTSUPP
 }
 
 // PrependPath implements vfs.FilesystemImpl.PrependPath.

@@ -21,8 +21,10 @@ import (
 	"runtime"
 
 	"github.com/google/subcommands"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/runsc/cmd/util"
+	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/runsc/mitigate"
 )
@@ -70,6 +72,12 @@ func (m *Mitigate) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&m.dryRun, "dryrun", false, "run the command without changing system")
 	f.BoolVar(&m.reverse, "reverse", false, "reverse mitigate by enabling all CPUs")
 	m.setFlags(f)
+}
+
+// FetchSpec implements util.SubCommand.FetchSpec.
+func (*Mitigate) FetchSpec(_ *config.Config, _ *flag.FlagSet) (string, *specs.Spec, error) {
+	// This command does not operate on a single container, so nothing to fetch.
+	return "", nil, nil
 }
 
 // Execute implements subcommands.Command.Execute.
@@ -139,7 +147,6 @@ func (m *Mitigate) doEnableDisable(set mitigate.CPUSet) error {
 type machineControl interface {
 	enable() error
 	disable() error
-	isEnabled() (bool, error)
 	getCPUs() (mitigate.CPUSet, error)
 }
 
@@ -159,16 +166,11 @@ func (*machineControlImpl) disable() error {
 // thread per core in the first place. Otherwise returns error from os.WriteFile.
 func checkFileExistsOnWrite(op, data string) error {
 	err := os.WriteFile(smtPath, []byte(data), 0644)
-	if err != nil && os.IsExist(err) {
+	if err != nil && os.IsNotExist(err) {
 		log.Infof("File %q does not exist for operation %s. This machine probably has no smt control.", smtPath, op)
 		return nil
 	}
 	return err
-}
-
-func (*machineControlImpl) isEnabled() (bool, error) {
-	data, err := os.ReadFile(cpuInfo)
-	return string(data) == "on", err
 }
 
 func (*machineControlImpl) getCPUs() (mitigate.CPUSet, error) {

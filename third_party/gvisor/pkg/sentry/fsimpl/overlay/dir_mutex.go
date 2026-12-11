@@ -25,42 +25,49 @@ type dirlockNameIndex int
 
 // DO NOT REMOVE: The following function automatically replaced with lock index constants.
 const (
-	dirLockNew      = dirlockNameIndex(0)
-	dirLockReplaced = dirlockNameIndex(1)
-	dirLockChild    = dirlockNameIndex(2)
+	dirLockD1         = dirlockNameIndex(0)
+	dirLockD1New      = dirlockNameIndex(1)
+	dirLockD1Replaced = dirlockNameIndex(2)
+	dirLockD1Child    = dirlockNameIndex(3)
+	dirLockD2         = dirlockNameIndex(4)
+	dirLockD2New      = dirlockNameIndex(5)
+	dirLockD2Replaced = dirlockNameIndex(6)
+	dirLockD2Child    = dirlockNameIndex(7)
 )
 const ()
 
 // Lock locks m.
 // +checklocksignore
 func (m *dirMutex) Lock() {
-	locking.AddGLock(dirprefixIndex, -1)
+	locking.AddGLock(dirprefixIndex, -1) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // NestedLock locks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *dirMutex) NestedLock(i dirlockNameIndex) {
-	locking.AddGLock(dirprefixIndex, int(i))
+	locking.AddGLock(dirprefixIndex, int(i)) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // Unlock unlocks m.
 // +checklocksignore
 func (m *dirMutex) Unlock() {
-	locking.DelGLock(dirprefixIndex, -1)
+	locking.DelGLock(dirprefixIndex, -1) // escapes: lockdep.
 	m.mu.Unlock()
 }
 
 // NestedUnlock unlocks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *dirMutex) NestedUnlock(i dirlockNameIndex) {
-	locking.DelGLock(dirprefixIndex, int(i))
+	locking.DelGLock(dirprefixIndex, int(i)) // escapes: lockdep.
 	m.mu.Unlock()
 }
 
 // DO NOT REMOVE: The following function is automatically replaced.
-func dirinitLockNames() { dirlockNames = []string{"new", "replaced", "child"} }
+func dirinitLockNames() {
+	dirlockNames = []string{"d1", "d1new", "d1replaced", "d1child", "d2", "d2new", "d2replaced", "d2child"}
+}
 
 func init() {
 	dirinitLockNames()

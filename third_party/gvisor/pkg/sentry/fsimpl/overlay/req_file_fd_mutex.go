@@ -24,39 +24,42 @@ var regularFileFDlockNames []string
 type regularFileFDlockNameIndex int
 
 // DO NOT REMOVE: The following function automatically replaced with lock index constants.
-// LOCK_NAME_INDEX_CONSTANTS
+const (
+	regularFileFDLockD1 = regularFileFDlockNameIndex(0)
+	regularFileFDLockD2 = regularFileFDlockNameIndex(1)
+)
 const ()
 
 // Lock locks m.
 // +checklocksignore
 func (m *regularFileFDMutex) Lock() {
-	locking.AddGLock(regularFileFDprefixIndex, -1)
+	locking.AddGLock(regularFileFDprefixIndex, -1) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // NestedLock locks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *regularFileFDMutex) NestedLock(i regularFileFDlockNameIndex) {
-	locking.AddGLock(regularFileFDprefixIndex, int(i))
+	locking.AddGLock(regularFileFDprefixIndex, int(i)) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // Unlock unlocks m.
 // +checklocksignore
 func (m *regularFileFDMutex) Unlock() {
-	locking.DelGLock(regularFileFDprefixIndex, -1)
+	locking.DelGLock(regularFileFDprefixIndex, -1) // escapes: lockdep.
 	m.mu.Unlock()
 }
 
 // NestedUnlock unlocks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *regularFileFDMutex) NestedUnlock(i regularFileFDlockNameIndex) {
-	locking.DelGLock(regularFileFDprefixIndex, int(i))
+	locking.DelGLock(regularFileFDprefixIndex, int(i)) // escapes: lockdep.
 	m.mu.Unlock()
 }
 
 // DO NOT REMOVE: The following function is automatically replaced.
-func regularFileFDinitLockNames() {}
+func regularFileFDinitLockNames() { regularFileFDlockNames = []string{"d1", "d2"} }
 
 func init() {
 	regularFileFDinitLockNames()

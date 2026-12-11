@@ -4,7 +4,6 @@
 package health
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"maps"
@@ -48,6 +47,34 @@ func wantChange(c Change) func(c Change) (bool, error) {
 		}
 
 		return true, nil
+	}
+}
+
+func TestReceiveFuncStats(t *testing.T) {
+	tr := NewTracker(eventbustest.NewBus(t))
+	const v4, v6, derp = "ReceiveIPv4", "ReceiveIPv6", "ReceiveDERP"
+	names := []string{v4, v6, derp}
+	byName := map[string]*ReceiveFuncStats{}
+	for _, name := range names {
+		f := tr.ReceiveFuncStats(name)
+		if f == nil {
+			t.Fatalf("ReceiveFuncStats(%q) = nil", name)
+		}
+		if f.Name() != name {
+			t.Errorf("ReceiveFuncStats(%q).Name() = %q", name, f.Name())
+		}
+		for prev, prevStats := range byName {
+			if f == prevStats {
+				t.Errorf("ReceiveFuncStats(%q) and (%q) are the same tracker", prev, name)
+			}
+		}
+		byName[name] = f
+	}
+	// A second lookup returns the same tracker.
+	for _, name := range names {
+		if got := tr.ReceiveFuncStats(name); got != byName[name] {
+			t.Errorf("ReceiveFuncStats(%q) returned a different tracker on the second call", name)
+		}
 	}
 }
 
@@ -323,7 +350,7 @@ func TestSetUnhealthyWithTimeToVisible(t *testing.T) {
 					// after mw.TimeToVisible / 2.
 				}
 
-				// Advance time to get past the the TimeToVisible duration.
+				// Advance time to get past the TimeToVisible duration.
 				// The watcher should be notified of the unhealthy state.
 				clock.Advance(mw.TimeToVisible/2 + 1)
 				<-becameUnhealthy
@@ -340,7 +367,7 @@ func TestSetUnhealthyWithTimeToVisible(t *testing.T) {
 				ht.SetUnhealthy(mw, Args{ArgError: "Hello world"})
 				ht.SetHealthy(mw)
 
-				// Advance to get past the the TimeToVisible delay.
+				// Advance to get past the TimeToVisible delay.
 				clock.Advance(mw.TimeToVisible * 2)
 				synctest.Wait()
 
@@ -419,6 +446,44 @@ func TestCheckDependsOnAppearsInUnhealthyState(t *testing.T) {
 	wantDependsOn = slices.Concat([]WarnableCode{w1.Code}, wantDependsOn)
 	if !reflect.DeepEqual(us2.DependsOn, wantDependsOn) {
 		t.Fatalf("Expected DependsOn = %v in the unhealthy state, got: %v", wantDependsOn, us2.DependsOn)
+	}
+}
+
+// TestWarmingUpHidesOtherWarnables asserts that unhealthy Warnables are omitted from
+// [Tracker.CurrentState] and [Tracker.Strings] while the backend is warming up.
+func TestWarmingUpHidesOtherWarnables(t *testing.T) {
+	ht := NewTracker(eventbustest.NewBus(t))
+	w := Register(&Warnable{
+		Code: "w",
+		Text: StaticMessage("W Text"),
+	})
+	defer unregister(w)
+
+	ht.SetIPNState("Starting", true)
+	ht.SetUnhealthy(w, nil)
+
+	warnings := ht.CurrentState().Warnings
+	if _, ok := warnings[warmingUpWarnable.Code]; !ok {
+		t.Fatalf("warming-up warnable is not unhealthy; want unhealthy")
+	}
+	if _, ok := warnings[w.Code]; ok {
+		t.Errorf("w is unhealthy while warming up; want it hidden")
+	}
+	if got := ht.Strings(); slices.Contains(got, "W Text") {
+		t.Errorf("Strings() = %q while warming up; want w hidden", got)
+	}
+
+	ht.SetIPNState("Running", true)
+
+	warnings = ht.CurrentState().Warnings
+	if _, ok := warnings[warmingUpWarnable.Code]; ok {
+		t.Errorf("warming-up warnable is unhealthy in Running state; want healthy")
+	}
+	if _, ok := warnings[w.Code]; !ok {
+		t.Errorf("w is not unhealthy after warming up; want unhealthy")
+	}
+	if got := ht.Strings(); !slices.Contains(got, "W Text") {
+		t.Errorf("Strings() = %q after warming up; want w included", got)
 	}
 }
 
@@ -577,7 +642,7 @@ func TestNoDERPHomeWarnable(t *testing.T) {
 	clock.Advance(30 * time.Second)
 	ht.updateBuiltinWarnablesLocked()
 
-	// Advance to get past the the TimeToVisible delay.
+	// Advance to get past the TimeToVisible delay.
 	clock.Advance(noDERPHomeWarnable.TimeToVisible * 2)
 
 	ht.updateBuiltinWarnablesLocked()
@@ -780,6 +845,7 @@ func TestControlHealthNotifies(t *testing.T) {
 				tw := eventbustest.NewWatcher(t, bus)
 
 				ht := NewTracker(bus)
+				ht.ReceiveFuncStats("TestReceiveFunc")
 				ht.SetIPNState("NeedsLogin", true)
 				ht.GotStreamedMapResponse()
 
@@ -854,20 +920,12 @@ func TestControlHealthIgnoredOutsideMapPoll(t *testing.T) {
 			t.Error("got a warning with code 'control-health', want none")
 		}
 
-		// An event is emitted when SetIPNState is run above,
-		// so only fail on the second event.
-		eventCounter := 0
-		expectOne := func(c *Change) error {
-			eventCounter++
-			if eventCounter == 1 {
-				return nil
-			}
-			return errors.New("saw more than 1 event")
-		}
-
+		// Other Warnables emit events above, but SetControlHealth must not
+		// emit a control health change outside of a map poll.
 		synctest.Wait()
-		if err := eventbustest.Expect(tw, expectOne); err == nil {
-			t.Error("event got emitted, want it to not be called")
+		controlHealthChanged := func(c Change) bool { return c.ControlHealthChanged }
+		if err := eventbustest.Expect(tw, controlHealthChanged); err == nil {
+			t.Error("got a ControlHealthChanged event, want none")
 		}
 	})
 }
@@ -983,7 +1041,7 @@ func TestCurrentStateETagWarnable(t *testing.T) {
 	newTracker := func(clock tstime.Clock) *Tracker {
 		ht := NewTracker(eventbustest.NewBus(t))
 		ht.testClock = clock
-		ht.SetIPNState("NeedsLogin", true)
+		ht.SetIPNState("Running", true)
 		ht.GotStreamedMapResponse()
 		return ht
 	}

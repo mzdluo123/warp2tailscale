@@ -35,15 +35,19 @@ import (
 	"go4.org/mem"
 	"tailscale.com/client/local"
 	"tailscale.com/cmd/testwrapper/flakytest"
+	"tailscale.com/envknob"
 	"tailscale.com/feature"
 	_ "tailscale.com/feature/clientupdate"
 	"tailscale.com/health"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
 	"tailscale.com/net/udprelay/status"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
+	"tailscale.com/tsconst"
 	"tailscale.com/tstest"
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/key"
@@ -51,12 +55,18 @@ import (
 	"tailscale.com/types/opt"
 	"tailscale.com/util/must"
 	"tailscale.com/util/set"
+	"tailscale.com/util/syspolicy/pkey"
 )
 
 func TestMain(m *testing.M) {
 	// Have to disable UPnP which hits the network, otherwise it fails due to HTTP proxy.
 	os.Setenv("TS_DISABLE_UPNP", "true")
 	flag.Parse()
+	if *runWindowsServiceTests && runtime.GOOS == "windows" {
+		// On Windows the service is a singleton, so its tests run serially.
+		// envknob.Setenv refreshes the TS_SERIAL_TESTS that tstest.Parallel reads.
+		envknob.Setenv("TS_SERIAL_TESTS", "true")
+	}
 	v := m.Run()
 	if v != 0 {
 		os.Exit(v)
@@ -82,8 +92,7 @@ func TestTUNMode(t *testing.T) {
 	tstest.RequireRoot(t)
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
-	env.tunMode = true
-	n1 := NewTestNode(t, env)
+	n1 := NewTestNode(t, env, TUNMode(true))
 	d1 := n1.StartDaemon()
 
 	n1.AwaitResponding()
@@ -239,6 +248,32 @@ func TestCollectPanic(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestLogLineHooks checks that a node's log line hooks see its output, even as the Windows service.
+func TestLogLineHooks(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	n1 := NewTestNode(t, env)
+	started := make(chan bool, 1)
+	n1.addLogLineHook(func(line []byte) {
+		if mem.Contains(mem.B(line), mem.S("Program starting: ")) {
+			select {
+			case started <- true:
+			default:
+			}
+		}
+	})
+
+	d1 := n1.StartDaemon()
+	n1.AwaitResponding()
+	select {
+	case <-started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("log line hooks never saw tailscaled's startup line")
+	}
+
+	d1.MustCleanShutdown(t)
 }
 
 func TestControlTimeLogLine(t *testing.T) {
@@ -532,6 +567,157 @@ func TestOneNodeUpAuth(t *testing.T) {
 	}
 }
 
+func TestOneNodeUpAuthKeyPolicy(t *testing.T) {
+	tstest.Parallel(t)
+	const authKey = "opensesame"
+	env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
+		control.RequireAuthKey = authKey
+	}))
+	n1 := NewTestNode(t, env)
+	n1.syspolicy = map[pkey.Key]any{pkey.AuthKey: authKey}
+
+	d1 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.MustUp()
+
+	t.Logf("Got IP: %v", n1.AwaitIP4())
+	n1.AwaitRunning()
+
+	d1.MustCleanShutdown(t)
+}
+
+// TestRetagStaleMapRequestRace reproduces tailscale/tailscale#20365: a node
+// tagged tag:tag1, where tag:tag1 owns tag:tag2, is retagged with "tailscale
+// up --advertise-tags=tag:tag2". This should always succeed, but sometimes
+// the machine is logged out instead.
+//
+// The cause is a race: "tailscale up" makes LocalBackend.Start shut down the
+// old control client asynchronously while the new one starts, so a lite map
+// update carrying the old Hostinfo.RequestTags can still be in flight when
+// the new client's requests retag the node. If control processes the stale
+// update after the tag transition, it looks like a request to change the
+// node's tags from tag:tag2 back to tag:tag1. That fails the tag ownership
+// check (tag:tag2 doesn't own tag:tag1), and control expires the node's key
+// to force reauthentication, logging the machine out.
+//
+// The test recreates that interleaving deterministically: it triggers a lite
+// map update carrying the old tags (any routine hostinfo change does that),
+// holds it at the server, retags the node, and only then lets the held
+// update be processed.
+func TestRetagStaleMapRequestRace(t *testing.T) {
+	tstest.Parallel(t)
+
+	var (
+		holdStale    atomic.Bool
+		staleHeld    = make(chan struct{}, 1)
+		staleRelease = make(chan struct{})
+		staleDone    = make(chan struct{}, 1)
+	)
+	env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
+		control.TagOwners = map[string][]string{
+			"tag:tag1": nil,
+			"tag:tag2": {"tag:tag1"},
+		}
+		control.HoldMapRequest = func(req *tailcfg.MapRequest) (done func()) {
+			if req.Stream || req.Hostinfo == nil || !holdStale.Load() {
+				return nil
+			}
+			if !slices.Equal(req.Hostinfo.RequestTags, []string{"tag:tag1"}) {
+				return nil
+			}
+			select {
+			case staleHeld <- struct{}{}:
+			default:
+			}
+			<-staleRelease
+			return func() {
+				select {
+				case staleDone <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}))
+
+	n1 := NewTestNode(t, env)
+	d1 := n1.StartDaemon()
+	defer d1.MustCleanShutdown(t)
+	n1.AwaitResponding()
+	n1.MustUp("--advertise-tags=tag:tag1")
+	n1.AwaitRunning()
+
+	nodes := env.Control.AllNodes()
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+	origKey := nodes[0].Key
+	if got, want := nodes[0].Tags, []string{"tag:tag1"}; !slices.Equal(got, want) {
+		t.Fatalf("node tags = %v; want %v", got, want)
+	}
+
+	// Make the current control client send a lite map update carrying the
+	// old RequestTags, as any routine hostinfo change does. Control holds
+	// it (per HoldMapRequest above) so that it's still outstanding when
+	// the node is retagged below. Shutting down that control client
+	// cancels the request but can't unsend it; control still has it.
+	holdStale.Store(true)
+	if out, err := n1.Tailscale("set", "--hostname=retag-race-test").CombinedOutput(); err != nil {
+		t.Fatalf("tailscale set: %v, %s", err, out)
+	}
+	select {
+	case <-staleHeld:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the stale map update to reach control")
+	}
+
+	// Retag the node while the stale update is still outstanding. This
+	// doesn't block on the held update: the new control client's requests
+	// are processed while it is held.
+	n1.MustUp("--advertise-tags=tag:tag2")
+	if err := tstest.WaitFor(10*time.Second, func() error {
+		n := env.Control.Node(origKey)
+		if n == nil {
+			return fmt.Errorf("node %v not found in control", origKey.ShortString())
+		}
+		if !slices.Equal(n.Tags, []string{"tag:tag2"}) {
+			return fmt.Errorf("node tags = %v; want [tag:tag2]", n.Tags)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Let control process the stale update, now that the retag has been
+	// committed, and wait for it to finish.
+	close(staleRelease)
+	select {
+	case <-staleDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for control to process the stale map update")
+	}
+
+	// The retag should stick, and the machine should stay logged in with
+	// the same node key. With the bug present, control instead expires the
+	// node key when it processes the stale update.
+	n := env.Control.Node(origKey)
+	if n == nil {
+		t.Fatalf("node %v disappeared from control", origKey.ShortString())
+	}
+	if !n.KeyExpiry.IsZero() {
+		t.Fatalf("control expired the node key after processing a stale map update; the machine was logged out (issue 20365)")
+	}
+	if got, want := n.Tags, []string{"tag:tag2"}; !slices.Equal(got, want) {
+		t.Fatalf("node tags = %v; want %v", got, want)
+	}
+	st := n1.MustStatus()
+	if st.BackendState != "Running" {
+		t.Errorf("BackendState = %q; want Running", st.BackendState)
+	}
+	if st.Self.PublicKey != origKey {
+		t.Errorf("node key changed from %v to %v; the machine was logged out and re-registered", origKey.ShortString(), st.Self.PublicKey.ShortString())
+	}
+}
+
 // Returns true if the error returned by [exec.Run] fails with a non-zero
 // exit code, false otherwise.
 func isNonZeroExitCode(err error) bool {
@@ -707,6 +893,9 @@ func TestOneNodeUpInterruptedDeviceApproval(t *testing.T) {
 }
 
 func TestConfigFileAuthKey(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Windows service gets no --config, and outside it a CLI command swaps the config's profile for the user's own; see #20871")
+	}
 	t.Parallel()
 	const authKey = "opensesame"
 	env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
@@ -770,10 +959,11 @@ func TestTwoNodes(t *testing.T) {
 		os.WriteFile("n2.log", cleanLog(n2), 0666)
 	})
 
-	n1Socks := n1.AwaitSocksAddr(n1SocksAddrCh)
-	n2Socks := n1.AwaitSocksAddr(n2SocksAddrCh)
-	t.Logf("node1 SOCKS5 addr: %v", n1Socks)
-	t.Logf("node2 SOCKS5 addr: %v", n2Socks)
+	// The Windows service runs tailscaled without --socks5-server.
+	if d1.svc == nil {
+		t.Logf("node1 SOCKS5 addr: %v", n1.AwaitSocksAddr(n1SocksAddrCh))
+	}
+	t.Logf("node2 SOCKS5 addr: %v", n1.AwaitSocksAddr(n2SocksAddrCh))
 
 	n1.AwaitListening()
 	t.Logf("n1 is listening")
@@ -1015,6 +1205,81 @@ func TestNodeAddressIPFields(t *testing.T) {
 	d1.MustCleanShutdown(t)
 }
 
+func TestPeerProtocolStatus(t *testing.T) {
+	tstest.Parallel(t)
+	tests := []struct {
+		name         string
+		nodeCap      tailcfg.NodeCapMap
+		wantProtocol string
+	}{
+		{name: "hybrid", wantProtocol: ipnstate.ProtocolWireGuardV1TSPQHybridV1},
+		{
+			name:         "disabled",
+			nodeCap:      tailcfg.NodeCapMap{nodecap.DisableHybridHandshakes: nil},
+			wantProtocol: ipnstate.ProtocolWireGuardV1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tstest.Parallel(t)
+			env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
+				if tt.nodeCap != nil {
+					control.DefaultNodeCapabilities = &tt.nodeCap
+				}
+			}))
+			nodes := []*TestNode{NewTestNode(t, env), NewTestNode(t, env)}
+			for _, n := range nodes {
+				n.StartDaemon()
+				n.AwaitListening()
+				n.MustUp()
+				n.AwaitRunning()
+			}
+
+			// ensure that a WireGuard session is established
+			n1, n2 := nodes[0], nodes[1]
+			n2IP := n2.AwaitIP4().String()
+			if err := tstest.WaitFor(20*time.Second, func() error {
+				return n1.Tailscale("ping", "--tsmp", "-c", "1", "--timeout=5s", n2IP).Run()
+			}); err != nil {
+				t.Fatalf("ping: %v", err)
+			}
+
+			peerIDs := []tailcfg.StableNodeID{n2.MustStatus().Self.ID, n1.MustStatus().Self.ID}
+			for i, n := range nodes {
+				// Wait for the session on the IPN bus first: tailscaled updates
+				// the peer's state asynchronously, and status reads the same state.
+				if st := n.AwaitPeerWireGuardEstablished(peerIDs[i]); st.Protocol != tt.wantProtocol {
+					t.Errorf("node %d: IPN bus Protocol = %q, want %q", i, st.Protocol, tt.wantProtocol)
+				}
+
+				var ps *ipnstate.PeerStatus
+				for _, p := range n.MustStatus().Peer {
+					if p.ID == peerIDs[i] {
+						ps = p
+					}
+				}
+				if ps == nil {
+					t.Fatalf("node %d: peer not in status", i)
+				}
+				if ps.Protocol != tt.wantProtocol {
+					t.Errorf("node %d: Protocol = %q, want %q", i, ps.Protocol, tt.wantProtocol)
+				}
+
+				for _, verbose := range []bool{false, true} {
+					out, err := n.TailscaleForOutput("status", fmt.Sprintf("--verbose=%v", verbose)).CombinedOutput()
+					if err != nil {
+						t.Fatalf("node %d: status: %v, %s", i, err, out)
+					}
+					want := verbose && tt.wantProtocol == ipnstate.ProtocolWireGuardV1TSPQHybridV1
+					if got := strings.Contains(string(out), "hybrid-pq"); got != want {
+						t.Errorf("node %d: status --verbose=%v shows hybrid-pq = %v, want %v:\n%s", i, verbose, got, want, out)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestAddPingRequest(t *testing.T) {
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
@@ -1174,6 +1439,56 @@ func TestNoControlConnWhenDown(t *testing.T) {
 	d2.MustCleanShutdown(t)
 }
 
+// TestNodeRemovedHealth tests that once control starts answering map requests
+// with a 404, as it does after the node has been deleted, the node-removed
+// health warning shows up on the IPN bus.
+func TestNodeRemovedHealth(t *testing.T) {
+	tstest.Parallel(t)
+	var removed atomic.Bool
+	env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
+		control.MaybeRejectRequest = testcontrol.RejectRequestForPath("/machine/map", func() (int, string, string) {
+			if removed.Load() {
+				return http.StatusNotFound, "", "node not found"
+			}
+			return 0, "", ""
+		})
+	}))
+	n1 := NewTestNode(t, env)
+
+	d1 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.MustUp()
+	n1.AwaitRunning()
+
+	// Restart so that the node starts a new map poll after the removal.
+	removed.Store(true)
+	d1.MustCleanShutdown(t)
+	d2 := n1.StartDaemon()
+	n1.AwaitResponding()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	w, err := n1.LocalClient().WatchIPNBus(ctx, ipn.NotifyInitialHealthState)
+	if err != nil {
+		t.Fatalf("WatchIPNBus: %v", err)
+	}
+	defer w.Close()
+	for {
+		n, err := w.Next()
+		if err != nil {
+			t.Fatalf("waiting for %q health warning: %v", tsconst.HealthWarnableNodeRemoved, err)
+		}
+		if n.Health != nil {
+			if _, ok := n.Health.Warnings[tsconst.HealthWarnableNodeRemoved]; ok {
+				break
+			}
+		}
+	}
+	n1.AwaitNeedsLogin()
+
+	d2.MustCleanShutdown(t)
+}
+
 // Issue 2137: make sure Windows tailscaled works with the CLI alone,
 // without the GUI to kick off a Start.
 func TestOneNodeUpWindowsStyle(t *testing.T) {
@@ -1192,15 +1507,70 @@ func TestOneNodeUpWindowsStyle(t *testing.T) {
 	d1.MustCleanShutdown(t)
 }
 
+// TestUnattendedModeOn checks that --unattended keeps a Windows node connected after the CLI exits.
+func TestUnattendedModeOn(t *testing.T) {
+	env, n1, d1 := startUnattendedModeNode(t)
+	n1.MustUp("--unattended=true")
+
+	stayed := regexp.MustCompile(`client disconnected \(.*\): staying on profile `)
+	disconnects := regexp.MustCompile(`client disconnected .*`)
+	if err := tstest.WaitFor(20*time.Second, func() error {
+		logs := env.LogCatcher.logsString()
+		if !stayed.MatchString(logs) {
+			return fmt.Errorf("want a log line matching %#q, got %q", stayed, disconnects.FindAllString(logs, -1))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := env.Control.InServeMap(); n == 0 {
+		t.Fatalf("no control connection after the CLI exited: in serve map = %d; want 1", n)
+	}
+
+	d1.MustCleanShutdown(t)
+}
+
+// TestUnattendedModeOff checks that a Windows node with no GUI disconnects once the CLI exits.
+func TestUnattendedModeOff(t *testing.T) {
+	env, n1, d1 := startUnattendedModeNode(t)
+	n1.MustUp("--unattended=false")
+
+	if err := tstest.WaitFor(20*time.Second, func() error {
+		if n := env.Control.InServeMap(); n != 0 {
+			return fmt.Errorf("in serve map = %d; want 0", n)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("control connection left open after the CLI exited: %v", err)
+	}
+
+	d1.MustCleanShutdown(t)
+}
+
+// startUnattendedModeNode starts a node that acts as Windows, so the tests run on every platform.
+func startUnattendedModeNode(t *testing.T) (*TestEnv, *TestNode, *Daemon) {
+	t.Helper()
+	if !*windowsUnattended {
+		t.Skip("tests unattended mode with no GUI attached (re-run with --windows-unattended)")
+	}
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	n1 := NewTestNode(t, env)
+	n1.upFlagGOOS = "windows"
+	d1 := n1.StartDaemonAsIPNGOOS("windows")
+	n1.AwaitResponding()
+	return env, n1, d1
+}
+
 // TestClientSideJailing tests that when one node is jailed for another, the
 // jailed node cannot initiate connections to the other node however the other
 // node can initiate connections to the jailed node.
 func TestClientSideJailing(t *testing.T) {
-	flakytest.Mark(t, "https://github.com/tailscale/tailscale/issues/17419")
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
 	registerNode := func() (*TestNode, key.NodePublic) {
-		n := NewTestNode(t, env)
+		// The dial being tested only reaches the listener in userspace networking mode.
+		n := NewTestNode(t, env, TUNMode(false))
 		n.StartDaemon()
 		n.AwaitListening()
 		n.MustUp()
@@ -1252,17 +1622,30 @@ func TestClientSideJailing(t *testing.T) {
 		},
 	}
 
-	testDial := func(t *testing.T, lc *local.Client, ip netip.Addr, port uint16, shouldFail bool) {
-		t.Helper()
+	dialOnce := func(lc *local.Client, ip netip.Addr, port uint16) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		c, err := lc.DialTCP(ctx, ip.String(), port)
-		failed := err != nil
-		if failed != shouldFail {
-			t.Errorf("failed = %v; want %v", failed, shouldFail)
+		if err != nil {
+			return err
 		}
-		if c != nil {
-			c.Close()
+		c.Close()
+		return nil
+	}
+	testDial := func(t *testing.T, lc *local.Client, ip netip.Addr, port uint16, shouldFail bool) {
+		t.Helper()
+		if shouldFail {
+			if err := dialOnce(lc, ip, port); err == nil {
+				t.Errorf("dial %v succeeded; want failure", ip)
+			}
+			return
+		}
+		// Peer paths arrive asynchronously and WireGuard only retries
+		// a dropped handshake after 5s, so retry.
+		if err := tstest.WaitFor(20*time.Second, func() error {
+			return dialOnce(lc, ip, port)
+		}); err != nil {
+			t.Errorf("dial %v: %v; want success", ip, err)
 		}
 	}
 
@@ -1308,7 +1691,6 @@ func TestClientSideJailing(t *testing.T) {
 // TestNATPing creates two nodes, n1 and n2, sets up masquerades for both and
 // tries to do bi-directional pings between them.
 func TestNATPing(t *testing.T) {
-	flakytest.Mark(t, "https://github.com/tailscale/tailscale/issues/12169")
 	tstest.Parallel(t)
 	for _, v6 := range []bool{false, true} {
 		env := NewTestEnv(t)
@@ -1394,42 +1776,60 @@ func TestNATPing(t *testing.T) {
 			},
 		}
 
+		// awaitPeerIP waits for n's status to report the peer with node
+		// key peer as having the Tailscale IP want. Masquerade changes
+		// reach the nodes asynchronously via their streaming map
+		// responses, so the status can't be checked immediately after
+		// SetMasqueradeAddresses.
+		awaitPeerIP := func(t *testing.T, n *TestNode, peer key.NodePublic, want netip.Addr) {
+			t.Helper()
+			if err := tstest.WaitFor(20*time.Second, func() error {
+				st, err := n.Status()
+				if err != nil {
+					return err
+				}
+				ps, ok := st.Peer[peer]
+				if !ok {
+					return fmt.Errorf("peer %v not in status", peer.ShortString())
+				}
+				if !slices.Contains(ps.TailscaleIPs, want) {
+					return fmt.Errorf("peer %v has IPs %v; want %v", peer.ShortString(), ps.TailscaleIPs, want)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// ping runs "tailscale ping" with the provided arguments from n,
+		// retrying on failure. A ping can fail transiently right after a
+		// map response changes the peer's addresses, before the engine
+		// has been reconfigured with the new netmap.
+		ping := func(t *testing.T, n *TestNode, args ...string) {
+			t.Helper()
+			args = append([]string{"ping"}, args...)
+			if err := tstest.WaitFor(30*time.Second, func() error {
+				out, err := n.TailscaleForOutput(args...).CombinedOutput()
+				if err != nil {
+					return fmt.Errorf("tailscale %v: %v; output: %s", args, err, out)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
 		for _, tc := range tests {
 			t.Run(fmt.Sprintf("v6=%t/%v", v6, tc.name), func(t *testing.T) {
 				env.Control.SetMasqueradeAddresses(tc.pairs)
 
-				ipIdx := 0
-				if v6 {
-					ipIdx = 1
-				}
+				awaitPeerIP(t, n1, k2, tc.n1SeesN2IP)
+				awaitPeerIP(t, n2, k1, tc.n2SeesN1IP)
 
-				s1 := n1.MustStatus()
-				n2AsN1Peer := s1.Peer[k2]
-				if got := n2AsN1Peer.TailscaleIPs[ipIdx]; got != tc.n1SeesN2IP {
-					t.Fatalf("n1 sees n2 as %v; want %v", got, tc.n1SeesN2IP)
-				}
-
-				s2 := n2.MustStatus()
-				n1AsN2Peer := s2.Peer[k1]
-				if got := n1AsN2Peer.TailscaleIPs[ipIdx]; got != tc.n2SeesN1IP {
-					t.Fatalf("n2 sees n1 as %v; want %v", got, tc.n2SeesN1IP)
-				}
-
-				if err := n1.Tailscale("ping", tc.n1SeesN2IP.String()).Run(); err != nil {
-					t.Fatal(err)
-				}
-
-				if err := n1.Tailscale("ping", "-peerapi", tc.n1SeesN2IP.String()).Run(); err != nil {
-					t.Fatal(err)
-				}
-
-				if err := n2.Tailscale("ping", tc.n2SeesN1IP.String()).Run(); err != nil {
-					t.Fatal(err)
-				}
-
-				if err := n2.Tailscale("ping", "-peerapi", tc.n2SeesN1IP.String()).Run(); err != nil {
-					t.Fatal(err)
-				}
+				ping(t, n1, tc.n1SeesN2IP.String())
+				ping(t, n1, "-peerapi", tc.n1SeesN2IP.String())
+				ping(t, n2, tc.n2SeesN1IP.String())
+				ping(t, n2, "-peerapi", tc.n2SeesN1IP.String())
 			})
 		}
 	}
@@ -1531,7 +1931,7 @@ func testAutoUpdateDefaults(t *testing.T, useCap bool) {
 				if mr.Node.CapMap == nil {
 					mr.Node.CapMap = make(tailcfg.NodeCapMap)
 				}
-				mr.Node.CapMap[tailcfg.NodeAttrDefaultAutoUpdate] = []tailcfg.RawMessage{
+				mr.Node.CapMap[nodecap.DefaultAutoUpdate] = []tailcfg.RawMessage{
 					tailcfg.RawMessage(fmt.Sprintf("%t", send)),
 				}
 			} else {
@@ -1631,8 +2031,7 @@ func testAutoUpdateDefaults(t *testing.T, useCap bool) {
 func TestDNSOverTCPIntervalResolver(t *testing.T) {
 	tstest.RequireRoot(t)
 	env := NewTestEnv(t)
-	env.tunMode = true
-	n1 := NewTestNode(t, env)
+	n1 := NewTestNode(t, env, TUNMode(true))
 	d1 := n1.StartDaemon()
 
 	n1.AwaitResponding()
@@ -1701,11 +2100,10 @@ func TestNetstackTCPLoopback(t *testing.T) {
 	tstest.RequireRoot(t)
 
 	env := NewTestEnv(t)
-	env.tunMode = true
 	loopbackPort := 5201
 	env.loopbackPort = &loopbackPort
 	loopbackPortStr := strconv.Itoa(loopbackPort)
-	n1 := NewTestNode(t, env)
+	n1 := NewTestNode(t, env, TUNMode(true))
 	d1 := n1.StartDaemon()
 
 	n1.AwaitResponding()
@@ -1840,10 +2238,9 @@ func TestNetstackUDPLoopback(t *testing.T) {
 	tstest.RequireRoot(t)
 
 	env := NewTestEnv(t)
-	env.tunMode = true
 	loopbackPort := 5201
 	env.loopbackPort = &loopbackPort
-	n1 := NewTestNode(t, env)
+	n1 := NewTestNode(t, env, TUNMode(true))
 	d1 := n1.StartDaemon()
 
 	n1.AwaitResponding()
@@ -1987,7 +2384,8 @@ func TestEncryptStateMigration(t *testing.T) {
 	}
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
-	n := NewTestNode(t, env)
+	// A userspace node, because runNode reads the state file from the test's own dir.
+	n := NewTestNode(t, env, TUNMode(false))
 
 	runNode := func(t *testing.T, wantStateKeys []string) {
 		t.Helper()
@@ -2317,11 +2715,10 @@ func TestC2NDebugNetmap(t *testing.T) {
 }
 
 func TestTailnetLock(t *testing.T) {
-
 	// If you run `tailscale lock log` on a node where Tailnet Lock isn't
 	// enabled, you get an error explaining that.
 	t.Run("log-when-not-enabled", func(t *testing.T) {
-		t.Parallel()
+		tstest.Parallel(t)
 
 		env := NewTestEnv(t)
 		n1 := NewTestNode(t, env)
@@ -2358,11 +2755,11 @@ func TestTailnetLock(t *testing.T) {
 	// the signed nodes can talk to each other but the unsigned node cannot
 	// talk to anybody.
 	t.Run("node-connectivity", func(t *testing.T) {
-		t.Parallel()
+		tstest.Parallel(t)
 
 		env := NewTestEnv(t)
 		env.Control.DefaultNodeCapabilities = &tailcfg.NodeCapMap{
-			tailcfg.CapabilityTailnetLock: []tailcfg.RawMessage{},
+			nodecap.TailnetLock: []tailcfg.RawMessage{},
 		}
 
 		// Start two nodes which will be our signing nodes.
@@ -2382,7 +2779,7 @@ func TestTailnetLock(t *testing.T) {
 		initCmd := signing1.Tailscale("lock", "init",
 			"--gen-disablements", "10",
 			"--confirm",
-			signing1.NLPublicKey(), signing2.NLPublicKey(),
+			signing1.TLPublicKey(), signing2.TLPublicKey(),
 		)
 		out, err := initCmd.CombinedOutput()
 		if err != nil {
@@ -2433,7 +2830,7 @@ func TestTailnetLock(t *testing.T) {
 	t.Run("no-keys-is-error", func(t *testing.T) {
 		for _, verb := range []string{"add", "remove", "revoke-keys"} {
 			t.Run(verb, func(t *testing.T) {
-				t.Parallel()
+				tstest.Parallel(t)
 
 				env := NewTestEnv(t)
 				n1 := NewTestNode(t, env)
@@ -2461,7 +2858,8 @@ func TestTailnetLock(t *testing.T) {
 func TestNodeWithBadStateFile(t *testing.T) {
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
-	n1 := NewTestNode(t, env)
+	// A userspace node keeps its state in the test's temp dir, where the corrupt file can be seeded.
+	n1 := NewTestNode(t, env, TUNMode(false))
 	if err := os.WriteFile(n1.stateFile, []byte("bad json"), 0644); err != nil {
 		t.Fatal(err)
 	}

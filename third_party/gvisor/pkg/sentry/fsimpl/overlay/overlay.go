@@ -32,6 +32,9 @@
 // Locking dentry.dirMu in multiple dentries requires that parent dentries are
 // locked before child dentries, and that filesystem.renameMu is locked to
 // stabilize this relationship.
+//
+// Locks on an outer stacked overlay filesystem (higher stackDepth) precede
+// locks on an inner overlay filesystem (lower stackDepth).
 package overlay
 
 import (
@@ -42,6 +45,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
@@ -100,6 +104,13 @@ type filesystem struct {
 	// used for accesses to the filesystem's layers. creds is immutable.
 	creds *auth.Credentials
 
+	// xattrPrefix is the xattr key prefix for overlay metadata
+	// ("trusted.overlay." or "user.overlay."). xattrPrefix is immutable.
+	xattrPrefix string
+
+	// xattrOpaque is xattrPrefix + "opaque". xattrOpaque is immutable.
+	xattrOpaque string
+
 	// createCreds is a cache of credentials that is used for create operations.
 	createCredsMu createCredsMutex `state:"nosave"`
 	createCreds   map[createCredsKey]*auth.Credentials
@@ -139,6 +150,64 @@ type filesystem struct {
 
 	// MaxFilenameLen is the maximum filename length allowed by the overlayfs.
 	maxFilenameLen uint64
+
+	// stackDepth is the 1-based overlay stacking depth of this filesystem,
+	// analogous to Linux's super_block.s_stack_depth. stackDepth is immutable.
+	stackDepth int
+}
+
+func layerStackDepth(vd vfs.VirtualDentry) int {
+	if !vd.Ok() {
+		return 0
+	}
+	if ovlFS, ok := vd.Mount().Filesystem().Impl().(*filesystem); ok {
+		return ovlFS.stackDepth
+	}
+	return 0
+}
+
+func computeStackDepth(opts FilesystemOptions) int {
+	depth := layerStackDepth(opts.UpperRoot)
+	for _, lowerRoot := range opts.LowerRoots {
+		if d := layerStackDepth(lowerRoot); d > depth {
+			depth = d
+		}
+	}
+	return depth + 1
+}
+
+// maxLockdepStackDepth is the number of per-depth lockdep subclasses declared
+// for overlay locks, matching Linux's FILESYSTEM_MAX_STACK_DEPTH.
+const maxLockdepStackDepth = 2
+
+func (fs *filesystem) depthIndex() int {
+	// GetFilesystem does not restrict stackDepth; clamping keeps the slice
+	// index in bounds when stackDepth > maxLockdepStackDepth (with lockdep
+	// enabled, traversing from depth >= 3 into depth 2 will still trigger a
+	// nested-locking panic on subclass "d2"; without lockdep, this index is
+	// ignored).
+	if fs.stackDepth >= maxLockdepStackDepth {
+		return maxLockdepStackDepth - 1
+	}
+	return fs.stackDepth - 1
+}
+
+func (fs *filesystem) renameLockIndex() renamelockNameIndex {
+	return renamelockNameIndex(fs.depthIndex())
+}
+
+const dirLocksPerDepth = dirLockD2 - dirLockD1
+
+func (d *dentry) dirLockIndex(offset dirlockNameIndex) dirlockNameIndex {
+	return dirlockNameIndex(d.fs.depthIndex())*dirLocksPerDepth + offset
+}
+
+func (d *dentry) mapsLockIndex() mapslockNameIndex {
+	return mapslockNameIndex(d.fs.depthIndex())
+}
+
+func (d *dentry) dataLockIndex() datalockNameIndex {
+	return datalockNameIndex(d.fs.depthIndex())
 }
 
 // +stateify savable
@@ -173,6 +242,19 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		defer vfsroot.DecRef(ctx)
 	}
 
+	// Used to resolve relative pathnames in the options below; see resolveStart.
+	vfscwd := vfs.WorkingDirectoryFromContext(ctx)
+	if vfscwd.Ok() {
+		defer vfscwd.DecRef(ctx)
+	}
+
+	userXattrVal, userXattr := mopts["userxattr"]
+	if userXattr && userXattrVal != "" {
+		ctx.Infof("overlay.FilesystemType.GetFilesystem: userxattr option does not take a value but got %q", userXattrVal)
+		return nil, nil, linuxerr.EINVAL
+	}
+	delete(mopts, "userxattr")
+
 	if upperPathname, ok := mopts["upperdir"]; ok {
 		if fsopts.UpperRoot.Ok() {
 			ctx.Infof("overlay.FilesystemType.GetFilesystem: both upperdir and FilesystemOptions.UpperRoot are specified")
@@ -182,17 +264,22 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		// Linux overlayfs also requires a workdir when upperdir is
 		// specified; we don't, so silently ignore this option.
 		if workdir, ok := mopts["workdir"]; ok {
+			if len(workdir) == 0 {
+				ctx.Infof("overlay.FilesystemType.GetFilesystem: workdir must not be empty")
+				return nil, nil, linuxerr.EINVAL
+			}
 			// Linux creates the "work" directory in `workdir`.
 			// Docker calls chown on it and fails if it doesn't
 			// exist.
 			workdirPath := fspath.Parse(workdir + "/work")
-			if !workdirPath.Absolute {
-				ctx.Infof("overlay.FilesystemType.GetFilesystem: workdir %q must be absolute", workdir)
-				return nil, nil, linuxerr.EINVAL
+			workdirStart, err := resolveStart(vfsroot, vfscwd, workdirPath)
+			if err != nil {
+				ctx.Infof("overlay.FilesystemType.GetFilesystem: workdir %q is relative, but the mount has no working directory", workdir)
+				return nil, nil, err
 			}
 			pop := vfs.PathOperation{
 				Root:               vfsroot,
-				Start:              vfsroot,
+				Start:              workdirStart,
 				Path:               workdirPath,
 				FollowFinalSymlink: false,
 			}
@@ -204,14 +291,19 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			}
 			delete(mopts, "workdir")
 		}
-		upperPath := fspath.Parse(upperPathname)
-		if !upperPath.Absolute {
-			ctx.Infof("overlay.FilesystemType.GetFilesystem: upperdir %q must be absolute", upperPathname)
+		if len(upperPathname) == 0 {
+			ctx.Infof("overlay.FilesystemType.GetFilesystem: upperdir must not be empty")
 			return nil, nil, linuxerr.EINVAL
+		}
+		upperPath := fspath.Parse(upperPathname)
+		upperStart, err := resolveStart(vfsroot, vfscwd, upperPath)
+		if err != nil {
+			ctx.Infof("overlay.FilesystemType.GetFilesystem: upperdir %q is relative, but the mount has no working directory", upperPathname)
+			return nil, nil, err
 		}
 		upperRoot, err := vfsObj.GetDentryAt(ctx, creds, &vfs.PathOperation{
 			Root:               vfsroot,
-			Start:              vfsroot,
+			Start:              upperStart,
 			Path:               upperPath,
 			FollowFinalSymlink: true,
 		}, &vfs.GetDentryOptions{
@@ -221,15 +313,26 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to resolve upperdir %q: %v", upperPathname, err)
 			return nil, nil, err
 		}
-		// TODO(b/286942303): Only tmpfs supports whiteouts and
-		// trusted.overlay attributes. Don't allow to use non-tmpfs
-		// mounts on upper levels for mounts created through the mount
-		// syscall. In gVisor configs, users can specify any
-		// configurations on their own risk.
-		if !opts.InternalMount && upperRoot.Mount().Filesystem().FilesystemType().Name() != "tmpfs" {
-			return nil, nil, linuxerr.EINVAL
+		// Only filesystems that support whiteouts (char 0,0 devices) and overlay
+		// xattrs (trusted.overlay.* or user.overlay.*) can be used as overlay
+		// upper layers. For mounts created through the mount syscall (not
+		// internal), restrict to tmpfs and gofer ("9p").
+		upperFSName := upperRoot.Mount().Filesystem().FilesystemType().Name()
+		if !opts.InternalMount {
+			if upperFSName != "tmpfs" && upperFSName != "9p" {
+				upperRoot.DecRef(ctx)
+				return nil, nil, linuxerr.EINVAL
+			}
 		}
-		privateUpperRoot, err := clonePrivateMount(vfsObj, upperRoot, false /* forceReadOnly */)
+		if upperFSName == "9p" && !userXattr {
+			// Neither the gofer nor sentry processes have the capabilities to set
+			// trusted xattrs on the host filesystem. Setting `trusted.overlay.*`
+			// xattrs requires CAP_SYS_ADMIN in the root user namespace. So enable
+			// `userxattr` mount option as a workaround.
+			ctx.Infof("overlay.FilesystemType.GetFilesystem: gofer filesystem used as overlay upper layer; enabling userxattr")
+			userXattr = true
+		}
+		privateUpperRoot, err := clonePrivateMount(ctx, vfsObj, creds, upperRoot, false /* forceReadOnly */)
 		upperRoot.DecRef(ctx)
 		if err != nil {
 			ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to make private bind mount of upperdir %q: %v", upperPathname, err)
@@ -247,14 +350,19 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		delete(mopts, "lowerdir")
 		lowerPathnames := strings.Split(lowerPathnamesStr, ":")
 		for _, lowerPathname := range lowerPathnames {
-			lowerPath := fspath.Parse(lowerPathname)
-			if !lowerPath.Absolute {
-				ctx.Infof("overlay.FilesystemType.GetFilesystem: lowerdir %q must be absolute", lowerPathname)
+			if len(lowerPathname) == 0 {
+				ctx.Infof("overlay.FilesystemType.GetFilesystem: lowerdir must not contain an empty pathname")
 				return nil, nil, linuxerr.EINVAL
+			}
+			lowerPath := fspath.Parse(lowerPathname)
+			lowerStart, err := resolveStart(vfsroot, vfscwd, lowerPath)
+			if err != nil {
+				ctx.Infof("overlay.FilesystemType.GetFilesystem: lowerdir %q is relative, but the mount has no working directory", lowerPathname)
+				return nil, nil, err
 			}
 			lowerRoot, err := vfsObj.GetDentryAt(ctx, creds, &vfs.PathOperation{
 				Root:               vfsroot,
-				Start:              vfsroot,
+				Start:              lowerStart,
 				Path:               lowerPath,
 				FollowFinalSymlink: true,
 			}, &vfs.GetDentryOptions{
@@ -264,7 +372,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to resolve lowerdir %q: %v", lowerPathname, err)
 				return nil, nil, err
 			}
-			privateLowerRoot, err := clonePrivateMount(vfsObj, lowerRoot, true /* forceReadOnly */)
+			privateLowerRoot, err := clonePrivateMount(ctx, vfsObj, creds, lowerRoot, true /* forceReadOnly */)
 			lowerRoot.DecRef(ctx)
 			if err != nil {
 				ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to make private bind mount of lowerdir %q: %v", lowerPathname, err)
@@ -308,13 +416,24 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		lowerRoot.IncRef()
 	}
 
+	// Use "user.overlay.*" xattrs instead of "trusted.overlay.*" when
+	// userxattr is explicitly set, matching Linux behavior.
+	// See fs/overlayfs/params.c:ovl_parse_param().
+	xattrPrefix := linux.XATTR_TRUSTED_PREFIX + "overlay."
+	if userXattr {
+		xattrPrefix = linux.XATTR_USER_PREFIX + "overlay."
+	}
+
 	fs := &filesystem{
 		opts:           fsopts,
 		creds:          creds.Fork(),
+		xattrPrefix:    xattrPrefix,
+		xattrOpaque:    xattrPrefix + "opaque",
 		dirDevMinor:    dirDevMinor,
 		lowerDevMinors: make(map[layerDevNumber]uint32),
 		dirInoCache:    make(map[layerDevNoAndIno]uint64),
 		maxFilenameLen: linux.NAME_MAX,
+		stackDepth:     computeStackDepth(fsopts),
 	}
 	fs.vfsfs.Init(vfsObj, &fstype, fs)
 
@@ -344,31 +463,41 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		root.lowerVDs = append(root.lowerVDs, lowerRoot)
 	}
 	rootTopVD := root.topLayer()
+	rootCleanup := cleanup.Make(func() {
+		root.destroyLocked(ctx)
+		fs.vfsfs.DecRef(ctx)
+	})
+	defer rootCleanup.Clean()
 	// Get metadata from the topmost layer. See fs.lookupLocked().
 	const rootStatMask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID | linux.STATX_INO
-	rootStat, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{
+	rootPop := &vfs.PathOperation{
 		Root:  rootTopVD,
 		Start: rootTopVD,
-	}, &vfs.StatOptions{
+	}
+	rootStat, err := vfsObj.StatAt(ctx, creds, rootPop, &vfs.StatOptions{
 		Mask: rootStatMask,
 	})
 	if err != nil {
-		root.destroyLocked(ctx)
-		fs.vfsfs.DecRef(ctx)
+		return nil, nil, err
+	}
+	rootACL, err := vfsObj.GetPosixACLAt(ctx, creds, rootPop, vfs.AccessACL)
+	if err != nil {
+		return nil, nil, err
+	}
+	rootDefaultACL, err := vfsObj.GetPosixACLAt(ctx, creds, rootPop, vfs.DefaultACL)
+	if err != nil {
 		return nil, nil, err
 	}
 	if rootStat.Mask&rootStatMask != rootStatMask {
-		root.destroyLocked(ctx)
-		fs.vfsfs.DecRef(ctx)
 		return nil, nil, linuxerr.EREMOTE
 	}
 	if isWhiteout(&rootStat) {
 		ctx.Infof("overlay.FilesystemType.GetFilesystem: filesystem root is a whiteout")
-		root.destroyLocked(ctx)
-		fs.vfsfs.DecRef(ctx)
 		return nil, nil, linuxerr.EINVAL
 	}
 	root.mode = atomicbitops.FromUint32(uint32(rootStat.Mode))
+	root.accessACL.Store(rootACL)
+	root.defaultACL.Store(rootDefaultACL)
 	root.uid = atomicbitops.FromUint32(rootStat.UID)
 	root.gid = atomicbitops.FromUint32(rootStat.GID)
 	if rootStat.Mode&linux.S_IFMT == linux.S_IFDIR {
@@ -387,8 +516,6 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		rootDevMinor, err := fs.getLowerDevMinor(rootStat.DevMajor, rootStat.DevMinor)
 		if err != nil {
 			ctx.Infof("overlay.FilesystemType.GetFilesystem: failed to get device number for root: %v", err)
-			root.destroyLocked(ctx)
-			fs.vfsfs.DecRef(ctx)
 			return nil, nil, err
 		}
 		root.devMinor = atomicbitops.FromUint32(rootDevMinor)
@@ -399,7 +526,26 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		root.ino.Store(rootStat.Ino)
 	}
 
+	rootCleanup.Release()
 	return &fs.vfsfs, &root.vfsd, nil
+}
+
+// resolveStart returns the VirtualDentry that path should be resolved from.
+// Linux resolves relative pathnames in overlayfs mount options against the
+// working directory of the mounting process. Mounts that do not originate from
+// a task have no working directory, in which case relative pathnames are
+// rejected rather than silently resolved against the root.
+//
+// Preconditions: No reference is taken on the returned VirtualDentry, so the
+// caller must keep vfsroot and vfscwd alive for as long as it uses the result.
+func resolveStart(vfsroot, vfscwd vfs.VirtualDentry, path fspath.Path) (vfs.VirtualDentry, error) {
+	if path.Absolute {
+		return vfsroot, nil
+	}
+	if !vfscwd.Ok() {
+		return vfs.VirtualDentry{}, linuxerr.EINVAL
+	}
+	return vfscwd, nil
 }
 
 // clonePrivateMount creates a non-recursive bind mount rooted at vd, not
@@ -408,7 +554,10 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 // single mount, and therefore can't cross into e.g. the overlay filesystem
 // itself, risking lock recursion.) A reference is held on the returned
 // VirtualDentry.
-func clonePrivateMount(vfsObj *vfs.VirtualFilesystem, vd vfs.VirtualDentry, forceReadOnly bool) (vfs.VirtualDentry, error) {
+func clonePrivateMount(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, vd vfs.VirtualDentry, forceReadOnly bool) (vfs.VirtualDentry, error) {
+	if err := vfsObj.CheckClonePrivateMount(ctx, creds, vd); err != nil {
+		return vfs.VirtualDentry{}, err
+	}
 	oldmnt := vd.Mount()
 	opts := oldmnt.Options()
 	if forceReadOnly {
@@ -519,6 +668,8 @@ func (fs *filesystem) TarUpperLayer(ctx context.Context, outFD *os.File) error {
 //
 // +stateify savable
 type dentry struct {
+	memmap.MappableNoHugepages
+
 	vfsd vfs.Dentry
 
 	refs atomicbitops.Int64
@@ -526,13 +677,15 @@ type dentry struct {
 	// fs is the owning filesystem. fs is immutable.
 	fs *filesystem
 
-	// mode, uid, and gid are the file mode, owner, and group of the file in
-	// the topmost layer (and therefore the overlay file as well), and are used
-	// for permission checks on this dentry. These fields are protected by
-	// copyMu.
-	mode atomicbitops.Uint32
-	uid  atomicbitops.Uint32
-	gid  atomicbitops.Uint32
+	// mode, uid, gid, accessACL, and defaultACL are the file mode, owner,
+	// group, and POSIX ACLs of the file in the topmost layer (and
+	// therefore the overlay file as well), and are used for permission checks
+	// on this dentry. These fields are protected by copyMu.
+	mode       atomicbitops.Uint32
+	accessACL  atomic.Pointer[vfs.PosixACL] `state:".(*vfs.PosixACL)"`
+	defaultACL atomic.Pointer[vfs.PosixACL] `state:".(*vfs.PosixACL)"`
+	uid        atomicbitops.Uint32
+	gid        atomicbitops.Uint32
 
 	// copiedUp is 1 if this dentry has been copied-up (i.e. upperVD.Ok()) and
 	// 0 otherwise.
@@ -609,6 +762,15 @@ type dentry struct {
 
 	locks vfs.FileLocks
 
+	// writeCount tracks write access to the file represented by this dentry,
+	// and is used to prevent a file from being written while it is being
+	// executed. See vfs.WriteCount.
+	//
+	// Note that, as with watches below, hard links to the same file do not
+	// share a writeCount, because this overlay implementation has no inode
+	// structures.
+	writeCount vfs.WriteCount
+
 	// watches is the set of inotify watches on the file represented by this dentry.
 	//
 	// Note that hard links to the same file will not share the same set of
@@ -643,6 +805,9 @@ func (d *dentry) IncRef() {
 	if d.LogRefs() {
 		refs.LogIncRef(d, r)
 	}
+	if r <= 0 {
+		panic(fmt.Sprintf("Incrementing negative count %d on overlay.dentry", r))
+	}
 }
 
 // TryIncRef implements vfs.DentryImpl.TryIncRef.
@@ -668,9 +833,10 @@ func (d *dentry) DecRef(ctx context.Context) {
 		refs.LogDecRef(d, r)
 	}
 	if r == 0 {
-		d.fs.renameMu.Lock()
+		idx := d.fs.renameLockIndex()
+		d.fs.renameMu.NestedLock(idx)
 		d.checkDropLocked(ctx)
-		d.fs.renameMu.Unlock()
+		d.fs.renameMu.NestedUnlock(idx)
 	} else if r < 0 {
 		panic("overlay.dentry.DecRef() called without holding a reference")
 	}
@@ -739,11 +905,12 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 	d.watches.HandleDeletion(ctx)
 
 	if parent := d.parent.Load(); parent != nil {
-		parent.dirMu.Lock()
+		dirIdx := parent.dirLockIndex(dirLockD1)
+		parent.dirMu.NestedLock(dirIdx)
 		if !d.vfsd.IsDead() {
 			delete(parent.children, d.name)
 		}
-		parent.dirMu.Unlock()
+		parent.dirMu.NestedUnlock(dirIdx)
 		// Drop the reference held by d on its parent without recursively
 		// locking d.fs.renameMu.
 		parent.decRefLocked(ctx)
@@ -793,13 +960,37 @@ func (d *dentry) Watches() *vfs.Watches {
 	return &d.watches
 }
 
+// contextID is this package's type for context.Context.Value keys.
+type contextID int
+
+const (
+	// CtxDropList is a Context.Value key for a **[]*dentry. While fs.renameMu
+	// is held, inotify notifications are sent with this key set so that
+	// OnZeroWatches appends dentries to the list instead of locking
+	// fs.renameMu itself; the caller drops them once it unlocks.
+	CtxDropList contextID = iota
+)
+
+// withDropList returns ctx with CtxDropList set to ds.
+//
+// Preconditions: fs.renameMu must be locked.
+func withDropList(ctx context.Context, ds **[]*dentry) context.Context {
+	return context.WithValue(ctx, CtxDropList, ds)
+}
+
 // OnZeroWatches implements vfs.DentryImpl.OnZeroWatches.
 func (d *dentry) OnZeroWatches(ctx context.Context) {
-	if d.refs.Load() == 0 {
-		d.fs.renameMu.Lock()
-		d.checkDropLocked(ctx)
-		d.fs.renameMu.Unlock()
+	if d.refs.Load() != 0 {
+		return
 	}
+	if ds, ok := ctx.Value(CtxDropList).(**[]*dentry); ok {
+		*ds = appendDentry(*ds, d)
+		return
+	}
+	idx := d.fs.renameLockIndex()
+	d.fs.renameMu.NestedLock(idx)
+	d.checkDropLocked(ctx)
+	d.fs.renameMu.NestedUnlock(idx)
 }
 
 // iterLayers invokes yield on each layer comprising d, from top to bottom. If
@@ -830,22 +1021,32 @@ func (d *dentry) topLayer() vfs.VirtualDentry {
 }
 
 func (d *dentry) topLookupLayer() lookupLayer {
-	if d.upperVD.Ok() {
+	// copyMu may not be held, so read the atomic copied-up flag rather than upperVD.
+	if d.isCopiedUp() {
 		return lookupLayerUpper
 	}
 	return lookupLayerLower
 }
 
+// WriteCount implements vfs.WriteCounter.WriteCount.
+func (d *dentry) WriteCount() *vfs.WriteCount {
+	return &d.writeCount
+}
+
 func (d *dentry) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
-	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.mode.Load()), auth.KUID(d.uid.Load()), auth.KGID(d.gid.Load()))
+	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.mode.Load()), d.accessACL.Load(), auth.KUID(d.uid.Load()), auth.KGID(d.gid.Load()))
 }
 
 func (d *dentry) checkXattrPermissions(creds *auth.Credentials, name string, ats vfs.AccessTypes) error {
 	mode := linux.FileMode(d.mode.Load())
 	kuid := auth.KUID(d.uid.Load())
 	kgid := auth.KGID(d.gid.Load())
-	if err := vfs.GenericCheckPermissions(creds, ats, mode, kuid, kgid); err != nil {
-		return err
+	// Linux only skips the read permission check for reads of security.*,
+	// system.*, and trusted.* xattrs, see fs/xattr.c:xattr_permission().
+	if ats.MayWrite() || vfs.XattrReadNeedsFilePermission(name) {
+		if err := vfs.GenericCheckPermissions(creds, ats, mode, d.accessACL.Load(), kuid, kgid); err != nil {
+			return err
+		}
 	}
 	return vfs.CheckXattrPermissions(creds, ats, mode, kuid, name)
 }
@@ -872,8 +1073,23 @@ func (d *dentry) statInternalTo(ctx context.Context, opts *vfs.StatOptions, stat
 }
 
 // Preconditions: d.copyMu must be locked for writing.
+// +checklocks:d.copyMu
 func (d *dentry) updateAfterSetStatLocked(opts *vfs.SetStatOptions) {
 	if opts.Stat.Mask&linux.STATX_MODE != 0 {
+		// If the mode was changed, the underlying file's ACL may have changed,
+		// so recompute the ACL too.
+		oldACL := d.accessACL.Load()
+		if oldACL != nil {
+			newACL := oldACL.Chmod(opts.Stat.Mode)
+			mode, equiv := newACL.Mode()
+			opts.Stat.Mode = (opts.Stat.Mode &^ linux.PermissionsMask) | (mode & linux.PermissionsMask)
+			if equiv {
+				d.accessACL.Store(nil)
+			} else {
+				d.accessACL.Store(&newACL)
+			}
+		}
+
 		d.mode.Store((d.mode.RacyLoad() & linux.S_IFMT) | uint32(opts.Stat.Mode&^linux.S_IFMT))
 	}
 	if opts.Stat.Mask&linux.STATX_UID != 0 {
@@ -897,17 +1113,15 @@ func (d *dentry) mayDelete(creds *auth.Credentials, child *dentry) error {
 // credsForCreate returns the creds to use for creation operations.
 func (d *dentry) credsForCreate(creds *auth.Credentials, isSGIDSet bool) *auth.Credentials {
 	// During creation operations, Linux uses a modified version of fs.creds. It
-	// sets the fsuid/fsgid to the caller's fsuid/fsgid. Note that gVisor doesn't
-	// support fsuid/fsgid and just uses euid/egid to determine file ownership
-	// for new files. So we just update euid/egid with the caller's euid/egid.
+	// sets the fsuid/fsgid to the caller's fsuid/fsgid.
 	key := createCredsKey{
-		uid: creds.EffectiveKUID,
-		gid: creds.EffectiveKGID,
+		uid: creds.FilesystemKUID,
+		gid: creds.FilesystemKGID,
 	}
 	if isSGIDSet {
 		key.gid = auth.KGID(d.gid.Load())
 	}
-	if d.fs.creds.EffectiveKUID == key.uid && d.fs.creds.EffectiveKGID == key.gid {
+	if d.fs.creds.FilesystemKUID == key.uid && d.fs.creds.FilesystemKGID == key.gid {
 		return d.fs.creds
 	}
 	d.fs.createCredsMu.Lock()
@@ -915,8 +1129,8 @@ func (d *dentry) credsForCreate(creds *auth.Credentials, isSGIDSet bool) *auth.C
 	newCreds, ok := d.fs.createCreds[key]
 	if !ok {
 		newCreds = d.fs.creds.Fork()
-		newCreds.EffectiveKUID = key.uid
-		newCreds.EffectiveKGID = key.gid
+		newCreds.FilesystemKUID = key.uid
+		newCreds.FilesystemKGID = key.gid
 		if d.fs.createCreds == nil {
 			d.fs.createCreds = make(map[createCredsKey]*auth.Credentials)
 		}
@@ -956,15 +1170,53 @@ func (fd *fileDescription) GetXattr(ctx context.Context, opts vfs.GetXattrOption
 // SetXattr implements vfs.FileDescriptionImpl.SetXattr.
 func (fd *fileDescription) SetXattr(ctx context.Context, opts vfs.SetXattrOptions) error {
 	fs := fd.filesystem()
-	fs.renameMu.RLock()
-	defer fs.renameMu.RUnlock()
+	idx := fs.renameLockIndex()
+	fs.renameMu.NestedRLock(idx)
+	defer fs.renameMu.NestedRUnlock(idx)
 	return fs.setXattrLocked(ctx, fd.dentry(), fd.vfsfd.Mount(), auth.CredentialsFromContext(ctx), &opts)
 }
 
 // RemoveXattr implements vfs.FileDescriptionImpl.RemoveXattr.
 func (fd *fileDescription) RemoveXattr(ctx context.Context, name string) error {
 	fs := fd.filesystem()
-	fs.renameMu.RLock()
-	defer fs.renameMu.RUnlock()
+	idx := fs.renameLockIndex()
+	fs.renameMu.NestedRLock(idx)
+	defer fs.renameMu.NestedRUnlock(idx)
 	return fs.removeXattrLocked(ctx, fd.dentry(), fd.vfsfd.Mount(), auth.CredentialsFromContext(ctx), name)
+}
+
+// GetPosixACL implements vfs.FileDescriptionImpl.GetPosixACL.
+func (fd *fileDescription) GetPosixACL(ctx context.Context, t vfs.ACLType) (*vfs.PosixACL, error) {
+	fs := fd.filesystem()
+	idx := fs.renameLockIndex()
+	fs.renameMu.NestedRLock(idx)
+	defer fs.renameMu.NestedRUnlock(idx)
+	return fs.getPosixACLLocked(ctx, fd.dentry(), t)
+}
+
+// SetPosixACL implements vfs.FileDescriptionImpl.SetPosixACL.
+func (fd *fileDescription) SetPosixACL(ctx context.Context, t vfs.ACLType, acl *vfs.PosixACL, clearSGID bool) (*vfs.PosixACL, linux.FileMode, error) {
+	fs := fd.filesystem()
+	idx := fs.renameLockIndex()
+	fs.renameMu.NestedRLock(idx)
+	defer fs.renameMu.NestedRUnlock(idx)
+	return fs.setPosixACLLocked(ctx, fd.dentry(), auth.CredentialsFromContext(ctx), fd.vfsfd.Mount(), t, acl, clearSGID)
+}
+
+// IsCopiedUp returns true if the given vfs.Dentry is an overlayfs dentry that has
+// been copied up to the upper layer.
+func IsCopiedUp(d *vfs.Dentry) bool {
+	if impl, ok := d.Impl().(*dentry); ok {
+		return impl.isCopiedUp()
+	}
+	return false
+}
+
+// IsOnLower returns true if the given vfs.Dentry is an overlayfs dentry that
+// exists on the lower layer(s).
+func IsOnLower(d *vfs.Dentry) bool {
+	if impl, ok := d.Impl().(*dentry); ok {
+		return impl.isOnLower()
+	}
+	return false
 }

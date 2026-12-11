@@ -205,8 +205,13 @@ func (b *bbrController) HandleRTOExpired() {
 			s.SndUna.Size(s.SndNxt), s.ep.scoreboard.Sacked(), s.SndWnd)
 	}
 }
-func (b *bbrController) PostRecovery()             { b.recovering = false }
-func (b *bbrController) Update(int, time.Duration) {} // ack() samples delivery during recovery.
+func (b *bbrController) PostRecovery()                                  { b.recovering = false }
+func (b *bbrController) Update(int, time.Duration, tcpip.MonotonicTime) {} // ack() samples delivery during recovery.
+
+// HandleWindowRestart implements congestionControl.HandleWindowRestart. The
+// sender already clamped cwnd to the profile's restart window; the BBR model
+// is unchanged by idleness.
+func (b *bbrController) HandleWindowRestart() {}
 func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 	now := b.s.ep.stack.Clock().NowMonotonic()
 	previous := b.mode

@@ -39,6 +39,46 @@ func (fstype *FilesystemType) StateLoad(ctx context.Context, stateSourceObject s
 	stateSourceObject.Load(2, &fstype.root)
 }
 
+func (f *fileSystemOpts) StateTypeName() string {
+	return "pkg/sentry/fsimpl/devpts.fileSystemOpts"
+}
+
+func (f *fileSystemOpts) StateFields() []string {
+	return []string{
+		"mode",
+		"ptmxMode",
+		"uid",
+		"gid",
+		"setuid",
+		"setgid",
+	}
+}
+
+func (f *fileSystemOpts) beforeSave() {}
+
+// +checklocksignore
+func (f *fileSystemOpts) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.mode)
+	stateSinkObject.Save(1, &f.ptmxMode)
+	stateSinkObject.Save(2, &f.uid)
+	stateSinkObject.Save(3, &f.gid)
+	stateSinkObject.SaveBool(4, &f.setuid)
+	stateSinkObject.SaveBool(5, &f.setgid)
+}
+
+func (f *fileSystemOpts) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fileSystemOpts) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.mode)
+	stateSourceObject.Load(1, &f.ptmxMode)
+	stateSourceObject.Load(2, &f.uid)
+	stateSourceObject.Load(3, &f.gid)
+	stateSourceObject.LoadBool(4, &f.setuid)
+	stateSourceObject.LoadBool(5, &f.setgid)
+}
+
 func (fs *filesystem) StateTypeName() string {
 	return "pkg/sentry/fsimpl/devpts.filesystem"
 }
@@ -56,7 +96,7 @@ func (fs *filesystem) beforeSave() {}
 func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	fs.beforeSave()
 	stateSinkObject.Save(0, &fs.Filesystem)
-	stateSinkObject.Save(1, &fs.devMinor)
+	stateSinkObject.SaveUint32(1, &fs.devMinor)
 }
 
 func (fs *filesystem) afterLoad(context.Context) {}
@@ -64,7 +104,7 @@ func (fs *filesystem) afterLoad(context.Context) {}
 // +checklocksignore
 func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &fs.Filesystem)
-	stateSourceObject.Load(1, &fs.devMinor)
+	stateSourceObject.LoadUint32(1, &fs.devMinor)
 }
 
 func (i *rootInode) StateTypeName() string {
@@ -86,7 +126,9 @@ func (i *rootInode) StateFields() []string {
 		"rootInodeRefs",
 		"locks",
 		"master",
+		"opts",
 		"replicas",
+		"externals",
 		"nextIdx",
 	}
 }
@@ -109,8 +151,10 @@ func (i *rootInode) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(10, &i.rootInodeRefs)
 	stateSinkObject.Save(11, &i.locks)
 	stateSinkObject.Save(12, &i.master)
-	stateSinkObject.Save(13, &i.replicas)
-	stateSinkObject.Save(14, &i.nextIdx)
+	stateSinkObject.Save(13, &i.opts)
+	stateSinkObject.Save(14, &i.replicas)
+	stateSinkObject.Save(15, &i.externals)
+	stateSinkObject.SaveUint32(16, &i.nextIdx)
 }
 
 func (i *rootInode) afterLoad(context.Context) {}
@@ -130,8 +174,10 @@ func (i *rootInode) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 	stateSourceObject.Load(10, &i.rootInodeRefs)
 	stateSourceObject.Load(11, &i.locks)
 	stateSourceObject.Load(12, &i.master)
-	stateSourceObject.Load(13, &i.replicas)
-	stateSourceObject.Load(14, &i.nextIdx)
+	stateSourceObject.Load(13, &i.opts)
+	stateSourceObject.Load(14, &i.replicas)
+	stateSourceObject.Load(15, &i.externals)
+	stateSourceObject.LoadUint32(16, &i.nextIdx)
 }
 
 func (i *implStatFS) StateTypeName() string {
@@ -155,6 +201,61 @@ func (i *implStatFS) afterLoad(context.Context) {}
 func (i *implStatFS) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 }
 
+func (er *ExternalReplica) StateTypeName() string {
+	return "pkg/sentry/fsimpl/devpts.ExternalReplica"
+}
+
+func (er *ExternalReplica) StateFields() []string {
+	return []string{
+		"implStatFS",
+		"InodeAttrs",
+		"InodeNoopRefCount",
+		"InodeNotAnonymous",
+		"InodeNotDirectory",
+		"InodeNotSymlink",
+		"InodeWatches",
+		"InodeFSOwned",
+		"root",
+		"n",
+		"tty",
+	}
+}
+
+func (er *ExternalReplica) beforeSave() {}
+
+// +checklocksignore
+func (er *ExternalReplica) StateSave(stateSinkObject state.Sink) {
+	er.beforeSave()
+	stateSinkObject.Save(0, &er.implStatFS)
+	stateSinkObject.Save(1, &er.InodeAttrs)
+	stateSinkObject.Save(2, &er.InodeNoopRefCount)
+	stateSinkObject.Save(3, &er.InodeNotAnonymous)
+	stateSinkObject.Save(4, &er.InodeNotDirectory)
+	stateSinkObject.Save(5, &er.InodeNotSymlink)
+	stateSinkObject.Save(6, &er.InodeWatches)
+	stateSinkObject.Save(7, &er.InodeFSOwned)
+	stateSinkObject.Save(8, &er.root)
+	stateSinkObject.SaveUint32(9, &er.n)
+	stateSinkObject.Save(10, &er.tty)
+}
+
+func (er *ExternalReplica) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (er *ExternalReplica) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &er.implStatFS)
+	stateSourceObject.Load(1, &er.InodeAttrs)
+	stateSourceObject.Load(2, &er.InodeNoopRefCount)
+	stateSourceObject.Load(3, &er.InodeNotAnonymous)
+	stateSourceObject.Load(4, &er.InodeNotDirectory)
+	stateSourceObject.Load(5, &er.InodeNotSymlink)
+	stateSourceObject.Load(6, &er.InodeWatches)
+	stateSourceObject.Load(7, &er.InodeFSOwned)
+	stateSourceObject.Load(8, &er.root)
+	stateSourceObject.LoadUint32(9, &er.n)
+	stateSourceObject.Load(10, &er.tty)
+}
+
 func (l *lineDiscipline) StateTypeName() string {
 	return "pkg/sentry/fsimpl/devpts.lineDiscipline"
 }
@@ -171,6 +272,7 @@ func (l *lineDiscipline) StateFields() []string {
 		"replicaWaiter",
 		"terminal",
 		"packet",
+		"packetStatus",
 	}
 }
 
@@ -183,12 +285,13 @@ func (l *lineDiscipline) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(1, &l.inQueue)
 	stateSinkObject.Save(2, &l.outQueue)
 	stateSinkObject.Save(3, &l.termios)
-	stateSinkObject.Save(4, &l.column)
-	stateSinkObject.Save(5, &l.numReplicas)
+	stateSinkObject.SaveInt(4, &l.column)
+	stateSinkObject.SaveInt(5, &l.numReplicas)
 	stateSinkObject.Save(6, &l.masterWaiter)
 	stateSinkObject.Save(7, &l.replicaWaiter)
 	stateSinkObject.Save(8, &l.terminal)
-	stateSinkObject.Save(9, &l.packet)
+	stateSinkObject.SaveBool(9, &l.packet)
+	stateSinkObject.SaveUint8(10, &l.packetStatus)
 }
 
 func (l *lineDiscipline) afterLoad(context.Context) {}
@@ -199,12 +302,13 @@ func (l *lineDiscipline) StateLoad(ctx context.Context, stateSourceObject state.
 	stateSourceObject.Load(1, &l.inQueue)
 	stateSourceObject.Load(2, &l.outQueue)
 	stateSourceObject.Load(3, &l.termios)
-	stateSourceObject.Load(4, &l.column)
-	stateSourceObject.Load(5, &l.numReplicas)
+	stateSourceObject.LoadInt(4, &l.column)
+	stateSourceObject.LoadInt(5, &l.numReplicas)
 	stateSourceObject.Load(6, &l.masterWaiter)
 	stateSourceObject.Load(7, &l.replicaWaiter)
 	stateSourceObject.Load(8, &l.terminal)
-	stateSourceObject.Load(9, &l.packet)
+	stateSourceObject.LoadBool(9, &l.packet)
+	stateSourceObject.LoadUint8(10, &l.packetStatus)
 }
 
 func (o *outputQueueTransformer) StateTypeName() string {
@@ -359,8 +463,8 @@ func (q *queue) StateSave(stateSinkObject state.Sink) {
 	q.beforeSave()
 	stateSinkObject.Save(0, &q.readBuf)
 	stateSinkObject.Save(1, &q.waitBuf)
-	stateSinkObject.Save(2, &q.waitBufLen)
-	stateSinkObject.Save(3, &q.readable)
+	stateSinkObject.SaveUint64(2, &q.waitBufLen)
+	stateSinkObject.SaveBool(3, &q.readable)
 	stateSinkObject.Save(4, &q.transformer)
 }
 
@@ -370,8 +474,8 @@ func (q *queue) afterLoad(context.Context) {}
 func (q *queue) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &q.readBuf)
 	stateSourceObject.Load(1, &q.waitBuf)
-	stateSourceObject.Load(2, &q.waitBufLen)
-	stateSourceObject.Load(3, &q.readable)
+	stateSourceObject.LoadUint64(2, &q.waitBufLen)
+	stateSourceObject.LoadBool(3, &q.readable)
 	stateSourceObject.Load(4, &q.transformer)
 }
 
@@ -485,7 +589,12 @@ func (r *rootInodeRefs) StateSave(stateSinkObject state.Sink) {
 // +checklocksignore
 func (r *rootInodeRefs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.refCount)
-	stateSourceObject.AfterLoad(func() { r.afterLoad(ctx) })
+	stateSourceObject.AfterLoadTo(r)
+}
+
+// +checklocksignore
+func (r *rootInodeRefs) StateAfterLoad(ctx context.Context) {
+	r.afterLoad(ctx)
 }
 
 func (t *Terminal) StateTypeName() string {
@@ -507,7 +616,7 @@ func (t *Terminal) beforeSave() {}
 // +checklocksignore
 func (t *Terminal) StateSave(stateSinkObject state.Sink) {
 	t.beforeSave()
-	stateSinkObject.Save(0, &t.n)
+	stateSinkObject.SaveUint32(0, &t.n)
 	stateSinkObject.Save(1, &t.ld)
 	stateSinkObject.Save(2, &t.root)
 	stateSinkObject.Save(3, &t.masterKTTY)
@@ -518,7 +627,7 @@ func (t *Terminal) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (t *Terminal) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &t.n)
+	stateSourceObject.LoadUint32(0, &t.n)
 	stateSourceObject.Load(1, &t.ld)
 	stateSourceObject.Load(2, &t.root)
 	stateSourceObject.Load(3, &t.masterKTTY)
@@ -526,18 +635,20 @@ func (t *Terminal) StateLoad(ctx context.Context, stateSourceObject state.Source
 }
 
 func init() {
-	state.Register((*FilesystemType)(nil))
-	state.Register((*filesystem)(nil))
-	state.Register((*rootInode)(nil))
-	state.Register((*implStatFS)(nil))
-	state.Register((*lineDiscipline)(nil))
-	state.Register((*outputQueueTransformer)(nil))
-	state.Register((*inputQueueTransformer)(nil))
-	state.Register((*masterInode)(nil))
-	state.Register((*masterFileDescription)(nil))
-	state.Register((*queue)(nil))
-	state.Register((*replicaInode)(nil))
-	state.Register((*replicaFileDescription)(nil))
-	state.Register((*rootInodeRefs)(nil))
-	state.Register((*Terminal)(nil))
+	state.RegisterNoHooks((*FilesystemType)(nil))
+	state.RegisterNoHooks((*fileSystemOpts)(nil))
+	state.RegisterNoHooks((*filesystem)(nil))
+	state.RegisterNoHooks((*rootInode)(nil))
+	state.RegisterNoHooks((*implStatFS)(nil))
+	state.RegisterNoHooks((*ExternalReplica)(nil))
+	state.RegisterNoHooks((*lineDiscipline)(nil))
+	state.RegisterNoHooks((*outputQueueTransformer)(nil))
+	state.RegisterNoHooks((*inputQueueTransformer)(nil))
+	state.RegisterNoHooks((*masterInode)(nil))
+	state.RegisterNoHooks((*masterFileDescription)(nil))
+	state.RegisterNoHooks((*queue)(nil))
+	state.RegisterNoHooks((*replicaInode)(nil))
+	state.RegisterNoHooks((*replicaFileDescription)(nil))
+	state.RegisterStruct((*rootInodeRefs)(nil))
+	state.RegisterNoHooks((*Terminal)(nil))
 }

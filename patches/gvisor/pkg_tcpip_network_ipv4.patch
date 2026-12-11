@@ -1,8 +1,8 @@
 diff --git a/pkg/tcpip/network/ipv4/ipv4.go b/pkg/tcpip/network/ipv4/ipv4.go
-index bc650855f306e719196f2dfd715648e818b54b83..d6af54e371c199ab899811a3d42160ab02b1d41b 100644
+index 4f05463e04e73ebdc2af6e13dc99291acdc4833d..c48d6c9bc212e41ea3bb297a615b652e530f7ce2 100644
 --- a/pkg/tcpip/network/ipv4/ipv4.go
 +++ b/pkg/tcpip/network/ipv4/ipv4.go
-@@ -790,7 +790,7 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
+@@ -880,7 +880,7 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
  	}
  
  	ttl := h.TTL()
@@ -11,7 +11,7 @@ index bc650855f306e719196f2dfd715648e818b54b83..d6af54e371c199ab899811a3d42160ab
  		// As per RFC 792 page 6, Time Exceeded Message,
  		//
  		//  If the gateway processing a datagram finds the time to live field
-@@ -878,18 +878,21 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
+@@ -972,18 +972,21 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
  		stats.MalformedPacketsReceived.Increment()
  		return
  	}
@@ -24,7 +24,7 @@ index bc650855f306e719196f2dfd715648e818b54b83..d6af54e371c199ab899811a3d42160ab
 +	hView.Release()
  
  	if !e.nic.IsLoopback() {
- 		if !e.protocol.options.AllowExternalLoopbackTraffic {
+ 		if !e.protocol.allowExternalLoopbackTraffic.Load() && !e.nic.AllowExternalIPv4LoopbackTraffic() {
 -			if header.IsV4LoopbackAddress(h.SourceAddress()) {
 +			if header.IsV4LoopbackAddress(srcAddr) {
  				martianPacketLogger.Infof("Martian packet dropped with loopback source address. If your traffic is unexpectedly dropped, you may want to allow martian packets.")
@@ -37,7 +37,7 @@ index bc650855f306e719196f2dfd715648e818b54b83..d6af54e371c199ab899811a3d42160ab
  				martianPacketLogger.Infof("Martian packet dropped with loopback destination address. If your traffic is unexpectedly dropped, you may want to allow martian packets.")
  				stats.InvalidDestinationAddressesReceived.Increment()
  				return
-@@ -898,7 +901,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
+@@ -992,7 +995,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
  
  		stk := e.protocol.stack
  		if stk.HandleLocal() {
@@ -46,7 +46,7 @@ index bc650855f306e719196f2dfd715648e818b54b83..d6af54e371c199ab899811a3d42160ab
  			if addressEndpoint != nil {
  				// The source address is one of our own, so we never should have gotten
  				// a packet like this unless HandleLocal is false or our NIC is the
-@@ -927,7 +930,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
+@@ -1021,7 +1024,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
  	}
  	// CheckPrerouting can modify the backing storage of the packet, so refresh
  	// the header.

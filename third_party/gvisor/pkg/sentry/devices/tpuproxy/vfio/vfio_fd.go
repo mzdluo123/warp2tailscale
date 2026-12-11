@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/util"
+	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
@@ -45,15 +46,18 @@ type vfioFD struct {
 	vfs.FileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
+	memmap.MappableNoTrackMappings
+	memmap.MappableNoHugepages
 
 	// If hostFD is -1, this file descriptor has been restored from a save state,
 	// and should be treated as invalid. Any operations on this file descriptor
 	// will effectively be a no-op.
-	hostFD int32
+	hostFD        int32
+	containerName string
 
 	device     *vfioDevice
 	queue      waiter.Queue
-	memmapFile vfioFDMemmapFile
+	memmapFile fsutil.MmapNoInternalFile
 
 	mu sync.Mutex `state:"nosave"`
 	// +checklocks:mu
@@ -66,15 +70,15 @@ func (fd *vfioFD) isRestored() bool {
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *vfioFD) Release(context.Context) {
+	defer fd.device.tpuproxy.untrackFD(fd)
 	if fd.isRestored() {
 		return
 	}
 	fd.unpinRange(DevAddrRange{0, ^uint64(0)})
 	fdnotifier.RemoveFD(fd.hostFD)
 	fd.queue.Notify(waiter.EventHUp)
-	if err := unix.Close(int(fd.hostFD)); err != nil {
-		log.Warningf("close(%d) vfioFD failed: %v", fd.hostFD, err)
-	}
+	fd.memmapFile.Closer = &fd.memmapFile
+	fd.memmapFile.MappableRelease() // eventually closes fd.hostFD
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -177,12 +181,12 @@ func (fd *vfioFD) iommuMapDma(ctx context.Context, t *kernel.Task, arg hostarch.
 	if !ok {
 		return 0, linuxerr.EFAULT
 	}
-	if !ar.IsPageAligned() || (dmaMap.Size/hostarch.PageSize) == 0 {
+	if !ar.IsPageAligned() || (dmaMap.Size>>hostarch.PageShift) == 0 {
 		return 0, linuxerr.EINVAL
 	}
 	// See comments at pkg/sentry/devices/accel/gasket.go, line 57-60.
 	devAddr := dmaMap.IOVa
-	devAddr &^= (hostarch.PageSize - 1)
+	devAddr = hostarch.PageRoundDown(devAddr)
 
 	devar := DevAddrRange{
 		devAddr,

@@ -19,6 +19,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -63,7 +64,9 @@ type TaskConfig struct {
 	// succeeds.
 	FDTable *FDTable
 
-	// Credentials is the Credentials of the new task.
+	// Credentials is the Credentials of the new task. A reference must be held
+	// on Credentials.UserNamespace, which is transferred to TaskSet.NewTask
+	// whether or not it succeeds.
 	Credentials *auth.Credentials
 
 	// NoNewPrivs determines if the task can gain new privileges.
@@ -84,6 +87,9 @@ type TaskConfig struct {
 	// IPCNamespace is the IPCNamespace of the new task.
 	IPCNamespace *IPCNamespace
 
+	// CgroupNamespace is the CgroupNamespace of the new task.
+	CgroupNamespace *CgroupNamespace
+
 	// MountNamespace is the MountNamespace of the new task.
 	MountNamespace *vfs.MountNamespace
 
@@ -100,6 +106,11 @@ type TaskConfig struct {
 	// InitialCgroups are the cgroups the container is initialised to.
 	InitialCgroups map[Cgroup]struct{}
 
+	// InitialCgroupV2 is the cgroup2 node the new task starts in. Only
+	// consulted when the task is created from a non-task context (i.e.
+	// CreateProcess); if nil, the root cgroup is used.
+	InitialCgroupV2 Cgroup2
+
 	// UserCounters is user resource counters.
 	UserCounters *UserCounters
 
@@ -107,7 +118,20 @@ type TaskConfig struct {
 	// It may be nil.
 	SessionKeyring *auth.Key
 
+	// Personality is the personality of the parent task.
+	Personality uint32
+
+	// Origin indicates the origins of the new task.
 	Origin TaskOrigin
+
+	// used by clone(CLONE_PIDFD)
+	makePIDFD bool
+
+	// cgroupFD is the CLONE_INTO_CGROUP file descriptor. Valid only if
+	// cloneIntoCgroup is true.
+	cgroupFD uint64
+	// Set only if CLONE_INTO_CGROUP is passed to clone.
+	cloneIntoCgroup bool
 }
 
 // NewTask creates a new task defined by cfg.
@@ -116,14 +140,22 @@ type TaskConfig struct {
 //
 // If successful, NewTask transfers references held by cfg to the new task.
 // Otherwise, NewTask releases them.
+//
+// Preconditions: cfg.Kernel.tasks must be ts. cfg.ThreadGroup and any
+// non-nil cfg.Parent or cfg.InheritParent must belong to ts.
+//
+// +checklocksexclude:ts.mu
+// +checklocksexclude:cfg.ThreadGroup.signalHandlers.mu
 func (ts *TaskSet) NewTask(ctx context.Context, cfg *TaskConfig) (*Task, error) {
 	var err error
 	cleanup := func() {
 		cfg.TaskImage.release(ctx)
+		cfg.Credentials.UserNamespace.DecRef(ctx)
 		cfg.FSContext.DecRef(ctx)
 		cfg.FDTable.DecRef(ctx)
 		cfg.UTSNamespace.DecRef(ctx)
 		cfg.IPCNamespace.DecRef(ctx)
+		cfg.CgroupNamespace.DecRef(ctx)
 		cfg.NetworkNamespace.DecRef(ctx)
 		if cfg.MountNamespace != nil {
 			cfg.MountNamespace.DecRef(ctx)
@@ -144,11 +176,82 @@ func (ts *TaskSet) NewTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 
 // newTask is a helper for TaskSet.NewTask that only takes ownership of parts
 // of cfg if it succeeds.
+//
+// Preconditions: As for NewTask.
+//
+// +checklocksexclude:ts.mu
+// +checklocksexclude:cfg.ThreadGroup.signalHandlers.mu
 func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) {
 	srcT := TaskFromContext(ctx)
 	tg := cfg.ThreadGroup
 	image := cfg.TaskImage
-	t := &Task{
+
+	// inhTTY is the controlling terminal a new thread group inherits.
+	// Register the defer early so that DecRef is called after all locks are
+	// released.
+	var inhTTY *TTY
+	defer func() {
+		if inhTTY != nil {
+			inhTTY.DecRef(ctx)
+		}
+	}()
+
+	// Reserve cgroup PIDs controller charge. This is either committed when the
+	// new task enters the cgroup below, or rolled back on failure.
+	// Register the defer before cu.Clean() so rollback and DecRef run after
+	// locks in cu are released.
+	var (
+		t                  *Task
+		cg                 Cgroup
+		charged, committed bool
+	)
+	defer func() {
+		if !charged {
+			return
+		}
+		if !committed {
+			if err := cg.Charge(t, CgroupControllerPIDs, CgroupResourcePID, -1); err != nil {
+				panic(fmt.Sprintf("Failed to clean up PIDs charge on task creation failure: %v", err))
+			}
+		}
+		// Ref from ChargeFor. Note that we need to drop this outside of
+		// TaskSet.mu critical sections.
+		cg.DecRef(ctx)
+	}()
+
+	var cu cleanup.Cleanup
+	defer cu.Clean()
+
+	var cgroup2 Cgroup2      // The destination cgroup2 node.
+	var cachedKillSeq uint64 // To avoid racing with cgroup.kill.
+
+	if cfg.cloneIntoCgroup {
+		c, err := srcT.GetCgroup2NodeFromFD(cfg.cgroupFD)
+		if err != nil {
+			return nil, err
+		}
+		srcCgroupNS := srcT.CgroupNamespace()
+		// We must lock the cgroup2 tree down to avoid racing with another
+		// thread that might destroy the destination cgroup. Note that we
+		// only lock this after we have extracted the destination cgroup to
+		// respect the prevailing lock order between the kernfs's filesystem
+		// mutex and the cgroup2 tree mutex.
+		srcT.k.Cgroup2FS().RLockTree()
+		cu.Add(func() {
+			// Note how the unlock is not deferred but added to cu.
+			// This means in the happy path, when cu is Release'd, we
+			// must unlock further down in this function, just after
+			// committing the entry of the new task into the cgroup.
+			srcT.k.Cgroup2FS().RUnlockTree()
+		})
+		if err := c.CanCloneInto(ctx, srcT.Credentials(), srcCgroupNS); err != nil {
+			return nil, err
+		}
+		cgroup2 = c
+		cachedKillSeq = cgroup2.KillSeq()
+	}
+
+	t = &Task{
 		taskNode: taskNode{
 			tg:       tg,
 			parent:   cfg.Parent,
@@ -167,6 +270,7 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		niceness:        cfg.Niceness,
 		utsns:           cfg.UTSNamespace,
 		ipcns:           cfg.IPCNamespace,
+		cgroupns:        cfg.CgroupNamespace,
 		mountNamespace:  cfg.MountNamespace,
 		rseqCPU:         -1,
 		rseqAddr:        cfg.RSeqAddr,
@@ -176,9 +280,11 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		cgroups:         make(map[Cgroup]struct{}),
 		userCounters:    cfg.UserCounters,
 		sessionKeyring:  cfg.SessionKeyring,
+		personality:     atomicbitops.FromUint32(cfg.Personality),
 		Origin:          cfg.Origin,
 		onDestroyAction: make(map[TaskDestroyAction]struct{}),
 		noNewPrivs:      cfg.NoNewPrivs,
+		cgroup2:         cgroup2,
 	}
 	t.netns = cfg.NetworkNamespace
 	t.creds.Store(cfg.Credentials)
@@ -187,35 +293,9 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// We don't construct t.blockingTimer until Task.run(); see that function
 	// for justification.
 
-	var (
-		cg                 Cgroup
-		charged, committed bool
-	)
-
-	// Reserve cgroup PIDs controller charge. This is either committed when the
-	// new task enters the cgroup below, or rolled back on failure.
-	//
-	// We may also get here from a non-task context (for example, when
-	// creating the init task, or from the exec control command). In these cases
-	// we skip charging the pids controller, as non-userspace task creation
-	// bypasses pid limits.
-	if srcT != nil {
-		var err error
-		if charged, cg, err = srcT.ChargeFor(t, CgroupControllerPIDs, CgroupResourcePID, 1); err != nil {
-			return nil, err
-		}
-		if charged {
-			defer func() {
-				if !committed {
-					if err := cg.Charge(t, cg.Dentry, CgroupControllerPIDs, CgroupResourcePID, -1); err != nil {
-						panic(fmt.Sprintf("Failed to clean up PIDs charge on task creation failure: %v", err))
-					}
-				}
-				// Ref from ChargeFor. Note that we need to drop this outside of
-				// TaskSet.mu critical sections.
-				cg.DecRef(ctx)
-			}()
-		}
+	if cfg.makePIDFD {
+		t.pid = &pid{}
+		t.pid.t.Store(t)
 	}
 
 	// If the task was the first to be added to the thread group, check if
@@ -233,8 +313,79 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// the system atomically.
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+
+	// We may also get here from a non-task context (for example, when
+	// creating the init task, or from the exec control command). In these cases
+	// we skip charging the pids controller, as non-userspace task creation
+	// bypasses pid limits.
+	//
+	// Charge under TaskSet.mu so srcT cannot migrate between cgroups or have
+	// its cgroup hierarchy modified before t enters srcT's cgroups below.
+	if srcT != nil {
+		var err error
+		if charged, cg, err = srcT.ChargeFor(t, CgroupControllerPIDs, CgroupResourcePID, 1); err != nil {
+			return nil, err
+		}
+	}
+
+	// GetTTY takes the bond reference under srcT's signal mutex, so
+	// the IncRef cannot race with a final DecRef.
+	//
+	// It must be called after ts.mu.Lock: hangup/setsid/TIOCNOTTY all take
+	// TaskSet.mu, so the tty cannot be disassociated before the child
+	// commits; and before tg.signalHandlers.mu is locked below, since it
+	// acquires srcT's signal mutex, which must not nest with the child's.
+	//
+	// From srcT, not t.parent: Linux's copy_process() inherits
+	// current->signal->tty, which differs from the parent's under
+	// CLONE_PARENT.
+	if srcT != nil {
+		inhTTY = srcT.tg.GetTTY() // Takes a ref, balanced in defer, or transferred to tg.tty.
+	}
+
+	// For the standard, non-cloneIntoCgroup fork case, we have to do this
+	// after acquiring the TaskSet mutex to guard against a racing cgroup.procs
+	// write that might migrate the parent to a different cgroup. Note that
+	// task migration locks the taskset mutex for reading, and hence is mutually
+	// excluded from clone here.
+	if !cfg.cloneIntoCgroup {
+		if srcT != nil {
+			cgroup2 = srcT.Cgroup2()
+		} else if cfg.InitialCgroupV2 != nil {
+			// Container start or exec into an existing container.
+			cgroup2 = cfg.InitialCgroupV2
+		} else if cfg.CgroupNamespace != nil {
+			// Container start with dedicated cgroup namespace.
+			cgroup2 = cfg.CgroupNamespace.Root()
+		} else {
+			// Direct exec into the sandbox.
+			cgroup2 = cfg.Kernel.Cgroup2FS().RootCgroup()
+		}
+		t.cgroup2 = cgroup2 // +checklocksignore: task not visible to anything yet
+
+		// This new task should not escape from a racing cgroup.kill.
+		// If here we cache the pre-kill seq no, we will either:
+		//  - Get killed naturally when the kill finds us in the cgroup task list.
+		//  - We kill ourselves when we find an augmented seq no later in this function.
+		// If instead we see the post-kill seq no, then we will find the parent
+		// to have been killed() below.
+		cachedKillSeq = cgroup2.KillSeq()
+		if srcT != nil && srcT.killed() {
+			return nil, linuxerr.EINTR
+		}
+	}
+
+	abort, commitCgroupV2, err := cgroup2.CanEnter(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	cu.Add(abort)
+
 	tg.signalHandlers.mu.Lock()
-	defer tg.signalHandlers.mu.Unlock()
+	// N.B. unlock is not deferred for the happy path because calling
+	// commitCgroupV2() with the signals mutex held would violate lock order.
+	cu.Add(func() { tg.signalHandlers.mu.Unlock() })
+
 	if tg.exiting || tg.execing != nil {
 		// If the caller is in the same thread group, then what we return
 		// doesn't matter too much since the caller will exit before it returns
@@ -248,11 +399,14 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		// explanatory.
 		return nil, fmt.Errorf("task creation disabled after Kernel.WaitExited() may have returned")
 	}
+
 	if err := ts.assignTIDsLocked(t); err != nil {
 		return nil, err
 	}
+
 	// Below this point, newTask is expected not to fail (there is no rollback
 	// of assignTIDsLocked or any of the following).
+	cu.Release()
 
 	ts.liveTasks++
 
@@ -272,19 +426,23 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// specified cgroups. Otherwise, if srcT is not nil, the new task will
 	// be placed in the srcT's cgroups. If neither is specified, the new task
 	// will be in the root cgroups.
-	t.EnterInitialCgroups(srcT, cfg.InitialCgroups)
+	t.EnterInitialV1Cgroups(srcT, cfg.InitialCgroups)
 	committed = true
 
 	if isFirstTask = tg.leader == nil; isFirstTask {
 		// New thread group.
 		tg.leader = t
+		// The init process of a PID namespace ignores signals it does not
+		// handle, analogous to Linux's SIGNAL_UNKILLABLE.
+		tg.signalUnkillable.Store(tg.isInitInLocked(tg.pidns))
 		if parentPG := tg.parentPG(); parentPG == nil {
-			tg.createSession()
+			tg.createSession() // +checklocksforce: ts.mu is tg.pidns.owner.mu.
 		} else {
 			// Inherit the process group and terminal.
 			parentPG.incRefWithParent(parentPG)
 			tg.processGroup = parentPG
-			tg.tty = t.parent.tg.tty
+			tg.tty = inhTTY
+			inhTTY = nil // Neuter the deferred DecRef, ref transferred to tg.tty.
 		}
 
 		// If our parent is a child subreaper, or if it has a child
@@ -302,8 +460,6 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	t.stopCount = atomicbitops.FromInt32(ts.stopCount)
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	t.cpu = atomicbitops.FromInt32(assignCPU(t.allowedCPUMask, ts.Root.tids[t]))
 
 	t.startTime = t.k.RealtimeClock().Now()
@@ -311,6 +467,24 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// As a final step, initialize the platform context. This may require
 	// other pieces to be initialized as the task is used the context.
 	t.p = cfg.Kernel.Platform.NewContext(t.AsyncContext())
+	t.mu.Unlock()
+	tg.signalHandlers.mu.Unlock()
+
+	if commitCgroupV2 != nil {
+		// We can call this only after releasing the signals mutex due to lock
+		// order reasons.
+		commitCgroupV2()
+	}
+	if cfg.cloneIntoCgroup {
+		// Unlock the cgroup v2 tree mutex now that the task is in the desired cgroup.
+		t.k.Cgroup2FS().RUnlockTree()
+	}
+	// We raced with a cgroup.kill write.
+	// Kills occurring after this check will find t in the cgroup's task
+	// list and will kill the task naturally.
+	if t.Cgroup2().KillSeq() != cachedKillSeq {
+		t.SendSignalFrom(srcT, SignalInfoPriv(linux.SIGKILL))
+	}
 
 	return t, nil
 }

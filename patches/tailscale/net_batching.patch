@@ -1,85 +1,23 @@
-diff --git a/net/batching/conn_linux.go b/net/batching/conn_linux.go
-index f094f4b652588af9efb51e21c0b09f918baebe49..348a464841045da9db6676a32c9986f839021e2d 100644
---- a/net/batching/conn_linux.go
-+++ b/net/batching/conn_linux.go
-@@ -241,14 +241,14 @@ func (c *linuxBatchingConn) getSendBatch() *sendBatch {
- 	return batch
- }
- 
--func (c *linuxBatchingConn) putSendBatch(batch *sendBatch) {
--	for i := range batch.msgs {
--		// Non coalesced write paths access only batch.msgs[i].Buffers[0],
--		// but we append more during [linuxBatchingConn.coalesceMessages].
--		// Leave index zero accessible:
--		batch.msgs[i] = ipv6.Message{Buffers: batch.msgs[i].Buffers[:1], OOB: batch.msgs[i].OOB}
--	}
--	c.sendBatchPool.Put(batch)
-+// reset releases packet references in the messages submitted to sendmmsg.
-+// A GSO batch can use just one message with several scatter/gather buffers.
-+func (batch *sendBatch) reset(used int) {
-+	for i := range batch.msgs[:used] {
-+		m := &batch.msgs[i]
-+		clear(m.Buffers)
-+		*m = ipv6.Message{Buffers: m.Buffers[:1], OOB: m.OOB[:0]}
-+	}
- }
- 
- // appendSentinelTailBatchSizeThreshold represents the minimum batch size
-@@ -274,7 +274,7 @@ func (c *linuxBatchingConn) putSendBatch(batch *sendBatch) {
- 
- func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
- 	batch := c.getSendBatch()
--	defer c.putSendBatch(batch)
-+	defer c.sendBatchPool.Put(batch)
- 	if addr.Addr().Is6() {
- 		as16 := addr.Addr().As16()
- 		copy(batch.ua.IP, as16[:])
-@@ -306,10 +306,6 @@ func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, ge
- 				geneve.Encode(buffs[i])
- 			}
- 			batch.msgs[i].Buffers[0] = buffs[i][mutableOffset:]
--			// Buffers length may be > 1 (scatter-gather) if we passed through
--			// coalesceMessages during a first pass, and landed here as part of
--			// goto retry.
--			batch.msgs[i].Buffers = batch.msgs[i].Buffers[:1]
- 			batch.msgs[i].Addr = batch.ua
- 			batch.msgs[i].OOB = batch.msgs[i].OOB[:0]
- 		}
-@@ -317,6 +313,7 @@ func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, ge
- 	}
- 
- 	err := c.writeBatch(batch.msgs[:n])
-+	batch.reset(n)
- 	if err != nil && c.txOffload.Load() && neterror.ShouldDisableUDPGSO(err) {
- 		c.txOffload.Store(false)
- 		retried = true
-@@ -477,7 +474,9 @@ func (c *linuxBatchingConn) ReadBatch(msgs []ipv6.Message, flags int) (n int, er
- 		return 0, err
- 	}
- 	c.handleRXQOverflowCounter(msgs[readAt:], n, err)
--	return c.splitCoalescedMessages(msgs, readAt)
-+	// Only these n tail messages were overwritten by recvmmsg. Later slots
-+	// may still describe datagrams from a previous read.
-+	return c.splitCoalescedMessages(msgs[:readAt+n], readAt)
- }
- 
- func (c *linuxBatchingConn) LocalAddr() net.Addr {
 diff --git a/net/batching/conn_linux_test.go b/net/batching/conn_linux_test.go
-index 633e5d607a06869c3eb0755d9967ef2487260862..b83aed1ddc196be1655ecde95a29e2bb9c166305 100644
+index 91d29d39736e8e8a9cc0fff27add2f66b3bc817b..52589f5ae2d44fad62977e7d946cb09cdb88b27d 100644
 --- a/net/batching/conn_linux_test.go
 +++ b/net/batching/conn_linux_test.go
-@@ -772,3 +772,47 @@ func Test_linuxBatchingConn_handleRXQOverflowCounter(t *testing.T) {
- 	}}, 1, nil)
+@@ -855,3 +855,63 @@ func Test_linuxBatchingConn_handleRXQOverflowCounter(t *testing.T) {
+ 	}}, nil)
  	c.Assert(conn.rxqOverflowsMetric.Value(), qt.Equals, int64(1+math.MaxUint32))
  }
 +
-+func TestSendBatchReset(t *testing.T) {
++// TestPutMsgsBatchReleasesBuffers verifies that recycling a batch drops packet
++// references held by the messages submitted to sendmmsg, including the extra
++// scatter/gather buffers a GSO batch appends to a single message.
++func TestPutMsgsBatchReleasesBuffers(t *testing.T) {
 +	buffers := [][]byte{{1}, {2}, {3}}
-+	batch := sendBatch{msgs: []ipv6.Message{
++	batch := &msgsBatch{msgs: []ipv6.Message{
 +		{Buffers: buffers, OOB: make([]byte, 4), Addr: &net.UDPAddr{}, N: 3},
 +		{Buffers: make([][]byte, 1), OOB: make([]byte, 8)},
 +	}}
-+	batch.reset(1)
++	c := &linuxBatchingConn{msgsPool: sync.Pool{New: func() any { return batch }}}
++	c.putMsgsBatch(batch, 1)
 +	m := batch.msgs[0]
 +	if len(m.Buffers) != 1 || cap(m.Buffers) != len(buffers) || len(m.OOB) != 0 || cap(m.OOB) != 4 || m.Addr != nil || m.N != 0 {
 +		t.Fatalf("used message not reset for reuse: %+v", m)
@@ -94,25 +32,37 @@ index 633e5d607a06869c3eb0755d9967ef2487260862..b83aed1ddc196be1655ecde95a29e2bb
 +	}
 +}
 +
-+// oneDatagramReader leaves the unused message slots untouched, as recvmmsg does.
++// oneDatagramReader fills only the first message slot, leaving the unused
++// slots untouched as recvmmsg does.
 +type oneDatagramReader struct{ fakeBatchWriter }
 +
 +func (*oneDatagramReader) ReadBatch(msgs []ipv6.Message, _ int) (int, error) {
 +	msgs[0].N = 1
 +	msgs[0].NN = 0
++	msgs[0].Addr = &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1}
 +	msgs[0].Buffers[0][0] = 42
 +	return 1, nil
 +}
 +
 +func TestGROReadIgnoresUnusedTail(t *testing.T) {
-+	c := linuxBatchingConn{xpc: &oneDatagramReader{}, rxOffload: true}
 +	msgs := make([]ipv6.Message, 4)
 +	for i := range msgs {
-+		msgs[i].Buffers = [][]byte{make([]byte, 1)}
++		msgs[i].Buffers = make([][]byte, 1)
++		msgs[i].OOB = make([]byte, controlMessageSize)
++		// Stale state from a previous read must not be reported.
 +		msgs[i].N = 1
++		msgs[i].Addr = &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 2}
 +	}
-+	n, err := c.ReadBatch(msgs, 0)
-+	if err != nil || n != 1 || msgs[0].Buffers[0][0] != 42 {
-+		t.Fatalf("ReadBatch = %d, %v, first byte %d", n, err, msgs[0].Buffers[0][0])
++	batch := &msgsBatch{msgs: msgs, writeBatchToUDPAddr: &net.UDPAddr{IP: make([]byte, 16)}}
++	c := &linuxBatchingConn{
++		xpc:       &oneDatagramReader{},
++		rxOffload: true,
++		msgsPool:  sync.Pool{New: func() any { return batch }},
++	}
++	slab := make([]byte, 4*ReadSlabMultiple)
++	packets := make([]ReceivedPacket, 4*MinimumReadBatchSize)
++	n, err := c.ReadBatch(slab, packets)
++	if err != nil || n != 1 || slab[packets[0].Offset] != 42 || packets[0].Size != 1 {
++		t.Fatalf("ReadBatch = %d, %v, first packet %+v", n, err, packets[0])
 +	}
 +}

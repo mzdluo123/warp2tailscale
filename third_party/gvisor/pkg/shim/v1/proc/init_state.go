@@ -20,10 +20,11 @@ import (
 	"fmt"
 
 	"github.com/containerd/errdefs"
+	errgrpc "github.com/containerd/errdefs/pkg/errgrpc"
 	runc "github.com/containerd/go-runc"
 	"golang.org/x/sys/unix"
-
 	"gvisor.dev/gvisor/pkg/shim/v1/extension"
+	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
 )
 
 type stateTransition int
@@ -57,6 +58,7 @@ type initState interface {
 	Stats(context.Context, string) (*runc.Stats, error)
 	Kill(context.Context, uint32, bool) error
 	SetExited(int)
+	CheckpointSandbox(context.Context, *runsccmd.CheckpointOpts) error
 }
 
 type createdState struct {
@@ -89,8 +91,11 @@ func (s *createdState) Start(ctx context.Context, restoreConf *extension.Restore
 		// To work around that, we treat non-root container in start/restore
 		// failure state as stopped.
 		if !s.p.Sandbox {
-			s.p.io.Close()
-			s.p.setExited(internalErrorCode)
+			// p.io is nil when the process was created with a terminal.
+			if s.p.io != nil {
+				s.p.io.Close()
+			}
+			s.p.setExited(InternalErrorCode)
 			s.transition(stopped)
 		}
 		return err
@@ -121,15 +126,15 @@ func (s *createdState) Exec(ctx context.Context, path string, r *ExecConfig) (ex
 }
 
 func (s *createdState) State(ctx context.Context) (string, error) {
-	state, err := s.p.state(ctx)
-	if err == nil && state == statusStopped {
-		s.transition(stopped)
-	}
-	return state, err
+	return s.p.state(ctx)
 }
 
 func (s *createdState) Stats(ctx context.Context, id string) (*runc.Stats, error) {
 	return s.p.stats(ctx, id)
+}
+
+func (s *createdState) CheckpointSandbox(ctx context.Context, opts *runsccmd.CheckpointOpts) error {
+	return fmt.Errorf("cannot checkpoint a created container (not running)")
 }
 
 type runningState struct {
@@ -171,15 +176,15 @@ func (s *runningState) Exec(_ context.Context, path string, r *ExecConfig) (exte
 }
 
 func (s *runningState) State(ctx context.Context) (string, error) {
-	state, err := s.p.state(ctx)
-	if err == nil && state == "stopped" {
-		s.transition(stopped)
-	}
-	return state, err
+	return s.p.state(ctx)
 }
 
 func (s *runningState) Stats(ctx context.Context, id string) (*runc.Stats, error) {
 	return s.p.stats(ctx, id)
+}
+
+func (s *runningState) CheckpointSandbox(ctx context.Context, opts *runsccmd.CheckpointOpts) error {
+	return s.p.checkpointSandbox(ctx, opts)
 }
 
 type stoppedState struct {
@@ -231,6 +236,10 @@ func (s *stoppedState) Stats(context.Context, string) (*runc.Stats, error) {
 	return nil, fmt.Errorf("cannot stat a stopped container")
 }
 
+func (s *stoppedState) CheckpointSandbox(ctx context.Context, opts *runsccmd.CheckpointOpts) error {
+	return fmt.Errorf("cannot checkpoint a stopped container")
+}
+
 func handleStoppedKill(signal uint32) error {
 	switch unix.Signal(signal) {
 	case unix.SIGTERM, unix.SIGKILL:
@@ -238,6 +247,6 @@ func handleStoppedKill(signal uint32) error {
 		// already been killed.
 		return nil
 	default:
-		return errdefs.ToGRPCf(errdefs.ErrNotFound, "process not found")
+		return errgrpc.ToGRPCf(errdefs.ErrNotFound, "process not found")
 	}
 }

@@ -21,10 +21,14 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/overlay"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
+	"gvisor.dev/gvisor/pkg/sentry/seccheck"
+	ppb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 // Brk implements linux syscall brk(2).
@@ -42,6 +46,7 @@ func Mmap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 	flags := args[3].Int()
 	fd := args[4].Int()
 	fixed := flags&linux.MAP_FIXED != 0
+	noReplace := flags&linux.MAP_FIXED_NOREPLACE != 0
 	private := flags&linux.MAP_PRIVATE != 0
 	shared := flags&linux.MAP_SHARED != 0
 	anon := flags&linux.MAP_ANONYMOUS != 0
@@ -53,13 +58,14 @@ func Mmap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 	}
 
 	opts := memmap.MMapOpts{
-		Length:   args[1].Uint64(),
-		Offset:   args[5].Uint64(),
-		Addr:     args[0].Pointer(),
-		Fixed:    fixed,
-		Unmap:    fixed,
-		Map32Bit: map32bit,
-		Private:  private,
+		Length:    args[1].Uint64(),
+		Offset:    args[5].Uint64(),
+		Addr:      args[0].Pointer(),
+		Fixed:     fixed || noReplace,
+		Unmap:     fixed && !noReplace,
+		NoReplace: noReplace,
+		Map32Bit:  map32bit,
+		Private:   private,
 		Perms: hostarch.AccessType{
 			Read:    linux.PROT_READ&prot != 0,
 			Write:   linux.PROT_WRITE&prot != 0,
@@ -81,6 +87,7 @@ func Mmap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 		}
 	}()
 
+	var mappedFile *vfs.FileDescription
 	if !anon {
 		// Convert the passed FD to a file reference.
 		file := t.GetFile(fd)
@@ -98,6 +105,18 @@ func Mmap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 			opts.MaxPerms.Write = false
 		}
 
+		if shared {
+			// Check for any seal violations.
+			if seals, err := tmpfs.GetSeals(file); err == nil && seals&linux.F_SEAL_WRITE != 0 {
+				if opts.Perms.Write {
+					// Writable shared mapping on write-sealed file is not allowed.
+					return 0, nil, linuxerr.EPERM
+				}
+				// Read-only shared mapping. Prevent it from being upgraded to writable.
+				opts.MaxPerms.Write = false
+			}
+		}
+
 		// mmap requires volume NO_EXEC be false if request has PROT_EXEC flag.
 		if file.Mount().MountFlags()&linux.ST_NOEXEC != 0 {
 			if opts.Perms.Execute {
@@ -110,6 +129,7 @@ func Mmap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 		if err := file.ConfigureMMap(t, &opts); err != nil {
 			return 0, nil, err
 		}
+		mappedFile = file
 	} else if shared {
 		// Back shared anonymous mappings with an anonymous tmpfs file.
 		opts.Offset = 0
@@ -121,8 +141,15 @@ func Mmap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 		if err := file.ConfigureMMap(t, &opts); err != nil {
 			return 0, nil, err
 		}
+		mappedFile = file
 	} else {
 		opts.NameMut = memmap.NameMutAnon
+	}
+
+	if opts.Perms.Execute && seccheck.Global.Enabled(seccheck.PointMmap) {
+		if err := traceMmap(t, mappedFile); err != nil {
+			return 0, nil, err
+		}
 	}
 
 	rv, err := t.MemoryManager().MMap(t, opts)
@@ -245,7 +272,7 @@ func Mincore(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	if mapped != uint64(la) {
 		return 0, nil, linuxerr.ENOMEM
 	}
-	resident := bytes.Repeat([]byte{1}, int(mapped/hostarch.PageSize))
+	resident := bytes.Repeat([]byte{1}, int(mapped>>hostarch.PageShift))
 	_, err := t.CopyOutBytes(vec, resident)
 	return 0, nil, err
 }
@@ -335,5 +362,59 @@ func Munlockall(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uint
 		Current: true,
 		Future:  true,
 		Mode:    memmap.MLockNone,
+	})
+}
+
+func traceMmap(t *kernel.Task, file *vfs.FileDescription) error {
+	fields := seccheck.Global.GetFieldSet(seccheck.PointMmap)
+	info := &ppb.MmapInfo{}
+	if file != nil {
+		info.MappedPath = file.MappedName(t)
+		// Note that despite the method name IsCopiedUp, this returns true for any file located on the
+		// upper layer, including files created or downloaded directly on the upper layer that were
+		// never copied up from a lower layer.
+		info.OverlayfsUpper = overlay.IsCopiedUp(file.Dentry())
+		info.OverlayfsLower = overlay.IsOnLower(file.Dentry())
+		statOpts := vfs.StatOptions{
+			Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID | linux.STATX_INO | linux.STATX_CTIME,
+		}
+		if stat, err := file.Stat(t, statOpts); err == nil {
+			if stat.Mask&(linux.STATX_TYPE|linux.STATX_MODE) == (linux.STATX_TYPE | linux.STATX_MODE) {
+				info.MappedMode = uint32(stat.Mode)
+			}
+			if stat.Mask&linux.STATX_UID != 0 {
+				info.MappedUid = stat.UID
+			}
+			if stat.Mask&linux.STATX_GID != 0 {
+				info.MappedGid = stat.GID
+			}
+			if stat.Mask&linux.STATX_INO != 0 {
+				info.MappedIno = stat.Ino
+			}
+			if stat.Mask&linux.STATX_CTIME != 0 {
+				info.MappedCtime = &ppb.Timespec{
+					Sec:  stat.Ctime.Sec,
+					Nsec: int64(stat.Ctime.Nsec),
+				}
+			}
+		}
+	}
+	if exe := t.MemoryManager().Executable(); exe != nil {
+		if exe == file {
+			info.IsInitialMmap = true
+		} else {
+			statOpts := vfs.StatOptions{Mask: linux.STATX_INO}
+			if exeStat, err := exe.Stat(t, statOpts); err == nil && info.MappedIno != 0 && exeStat.Ino == info.MappedIno {
+				info.IsInitialMmap = true
+			}
+		}
+		exe.DecRef(t)
+	}
+	if !fields.Context.Empty() {
+		info.ContextData = &ppb.ContextData{}
+		kernel.LoadSeccheckData(t, fields.Context, info.ContextData)
+	}
+	return seccheck.Global.SentToSinks(func(c seccheck.Sink) error {
+		return c.Mmap(t, fields, info)
 	})
 }

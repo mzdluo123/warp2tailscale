@@ -18,6 +18,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux/errno"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
@@ -49,6 +50,10 @@ type TaskImage struct {
 
 	// st is the task's syscall table.
 	st *SyscallTable `state:".(syscallTableInfo)"`
+
+	// NotDumpable is true if the task must be made non-dumpable, see
+	// fs/exec.c:would_dump().
+	NotDumpable bool
 }
 
 // release releases all resources held by the TaskImage. release is called by
@@ -70,9 +75,10 @@ func (image *TaskImage) release(ctx context.Context) {
 // of the original's.
 func (image *TaskImage) Fork(ctx context.Context, k *Kernel, shareAddressSpace bool) (*TaskImage, error) {
 	newImage := &TaskImage{
-		Name: image.Name,
-		Arch: image.Arch.Fork(),
-		st:   image.st,
+		Name:        image.Name,
+		Arch:        image.Arch.Fork(),
+		st:          image.st,
+		NotDumpable: image.NotDumpable,
 	}
 	if shareAddressSpace {
 		newImage.MemoryManager = image.MemoryManager
@@ -141,10 +147,12 @@ func (k *Kernel) LoadTaskImage(ctx context.Context, args loader.LoadArgs) (*Task
 	// Prepare a new user address space to load into.
 	m, merr := mm.NewMemoryManager(k, k.mf)
 	if merr != nil {
-		return nil, nil, false, syserr.FromError(merr)
+		log.Warningf("Failed to create new memory manager: %v", merr)
+		return nil, nil, false, syserr.ErrNoMemory
 	}
 	defer m.DecUsers(ctx)
 	args.MemoryManager = m
+	args.StartupTimeline.Reached("memory manager created")
 
 	info, creds, secureExec, err := loader.Load(ctx, args, k.extraAuxv, k.vdso)
 	if err != nil {
@@ -159,6 +167,14 @@ func (k *Kernel) LoadTaskImage(ctx context.Context, args loader.LoadArgs) (*Task
 		return nil, nil, false, errNoSyscalls
 	}
 
+	// Apply non-dumpability here as well as in execve (which recomputes
+	// dumpability from the old and new creds): this is the only place it can
+	// be applied for directly created processes.
+	if info.NotDumpable {
+		m.SetDumpability(mm.NotDumpable)
+	}
+	m.SetUserNamespace(info.UserNamespace)
+
 	if !m.IncUsers() {
 		panic("Failed to increment users count on new MM")
 	}
@@ -168,5 +184,6 @@ func (k *Kernel) LoadTaskImage(ctx context.Context, args loader.LoadArgs) (*Task
 		MemoryManager: m,
 		fu:            k.futexes.Fork(),
 		st:            st,
+		NotDumpable:   info.NotDumpable,
 	}, creds, secureExec, nil
 }

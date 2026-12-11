@@ -45,10 +45,12 @@ const (
 	memoryLimitCgroup = "memory.max"
 	cpuLimitCgroup    = "cpu.max"
 	maxLimitStr       = "max"
-
-	// https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html
-	defaultPeriod = 100000
 )
+
+// DefaultCPUPeriod is the CFS period used when the OCI spec sets none, in
+// microseconds.
+// https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html
+const DefaultCPUPeriod = 100000
 
 var (
 	ErrInvalidFormat    = errors.New("cgroup: parsing file with invalid format failed")
@@ -142,6 +144,13 @@ func (c *cgroupV2) Install(res *specs.LinuxResources) error {
 		if err := c.Update(res); err != nil {
 			return err
 		}
+	} else {
+		// Kubernetes can pre-create the pod cgroup and pass the swap limit
+		// through the OCI spec. Preserve the existing resource ownership
+		// contract for pre-created cgroups, but still honor memory.swap.max.
+		if err := setMemorySwap(res, c.MakePath("")); err != nil {
+			return err
+		}
 	}
 
 	clean.Release()
@@ -175,6 +184,34 @@ func (c *cgroupV2) Update(res *specs.LinuxResources) error {
 			}
 		} else {
 			return fmt.Errorf("mandatory cgroup controller %q is missing for %q", controllerName, path)
+		}
+	}
+	// Override any values set above with the unified resource, if set.
+	if res != nil {
+		for k, v := range res.Unified {
+			if strings.Contains(k, "/") {
+				return fmt.Errorf("unified resource %q must be a file name (no slashes)", k)
+			}
+			if err := setValue(path, k, v); err != nil {
+				if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) {
+					controller, _, ok := strings.Cut(k, ".")
+					if !ok {
+						return fmt.Errorf("unified resource %q must be in the form CONTROLLER.PARAMETER", k)
+					}
+					// Try providing a helpful message if the controller is unknown.
+					found := false
+					for _, knownController := range c.Controllers {
+						if controller == knownController {
+							found = true
+							break
+						}
+					}
+					if !found && controller != "cgroup" {
+						return fmt.Errorf("unified resource %q can't be set: controller %q not available", k, controller)
+					}
+				}
+				return fmt.Errorf("unable to set unified resource %q: %w", k, err)
+			}
 		}
 	}
 	return nil
@@ -242,57 +279,96 @@ func (c *cgroupV2) Join() (func(), error) {
 	return cu.Release(), nil
 }
 
-func getCPUQuota(path string) (float64, error) {
-	cpuMax, err := getValue(path, cpuLimitCgroup)
-	if err != nil {
-		return -1, err
+// CloneIntoCgroup implements Cgroup.CloneIntoCgroup.
+func (c *cgroupV2) CloneIntoCgroup() (*os.File, error) {
+	if reason := cannotCloneIntoCgroupReason(); reason != "" {
+		return nil, fmt.Errorf("clone3(CLONE_INTO_CGROUP) is unavailable: %s", reason)
 	}
-	return parseCPUQuota(cpuMax)
+	return os.OpenFile(c.MakePath(""), unix.O_DIRECTORY|os.O_RDONLY, 0)
 }
 
-// CPUQuota returns the CFS CPU quota.
-func (c *cgroupV2) CPUQuota() (float64, error) {
-	cpuQuota, err := getCPUQuota(c.MakePath(""))
+// readCPUQuotaAndPeriod reads and parses cpu.max from the given path.
+func readCPUQuotaAndPeriod(path string) (int64, int64, error) {
+	cpuMax, err := getValue(path, cpuLimitCgroup)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return -1, -1, nil
+		}
+		return -1, -1, err
+	}
+	return ParseCPUMax(cpuMax)
+}
+
+// CPUQuota returns the raw CFS CPU quota in microseconds.
+// A value of -1 means unlimited.
+func (c *cgroupV2) CPUQuota() (int64, error) {
+	quota, _, err := readCPUQuotaAndPeriod(c.MakePath(""))
 	if err != nil {
 		return -1, err
 	}
 	// In cgroupv2+systemd, limits are set in the parent slice rather
 	// than the leaf node. Check the parent to see if this is the case.
-	if cpuQuota == -1 {
-		cpuQuota, err = getCPUQuota(filepath.Dir(c.MakePath("")))
-		if err != nil && errors.Is(err, os.ErrNotExist) {
-			err = nil
+	if quota == -1 {
+		parentQuota, _, parentErr := readCPUQuotaAndPeriod(filepath.Dir(c.MakePath("")))
+		if parentErr != nil && !errors.Is(parentErr, os.ErrNotExist) {
+			return -1, parentErr
+		}
+		if parentErr == nil && parentQuota != -1 {
+			quota = parentQuota
 		}
 	}
-	return cpuQuota, nil
+	return quota, nil
 }
 
-func parseCPUQuota(cpuMax string) (float64, error) {
-	data := strings.SplitN(strings.TrimSpace(cpuMax), " ", 2)
-	if len(data) != 2 {
-		return -1, fmt.Errorf("invalid cpu.max data %q", cpuMax)
-	}
-
-	// no cpu limit if quota is max
-	if data[0] == maxLimitStr {
-		return -1, nil
-	}
-
-	quota, err := strconv.ParseInt(data[0], 10, 64)
+// CPUPeriod returns the raw CFS CPU period in microseconds.
+func (c *cgroupV2) CPUPeriod() (int64, error) {
+	quota, period, err := readCPUQuotaAndPeriod(c.MakePath(""))
 	if err != nil {
 		return -1, err
+	}
+	// In cgroupv2+systemd, limits are set in the parent slice rather
+	// than the leaf node. Check the parent to see if this is the case.
+	if quota == -1 {
+		_, parentPeriod, parentErr := readCPUQuotaAndPeriod(filepath.Dir(c.MakePath("")))
+		if parentErr != nil && !errors.Is(parentErr, os.ErrNotExist) {
+			return -1, parentErr
+		}
+		if parentErr == nil && parentPeriod != -1 {
+			period = parentPeriod
+		}
+	}
+	return period, nil
+}
+
+// ParseCPUMax parses a cpu.max value into its quota and period.
+// The quota is -1 for "max".
+func ParseCPUMax(cpuMax string) (int64, int64, error) {
+	data := strings.SplitN(strings.TrimSpace(cpuMax), " ", 2)
+	if len(data) != 2 {
+		return -1, -1, fmt.Errorf("invalid cpu.max data %q", cpuMax)
 	}
 
 	period, err := strconv.ParseInt(data[1], 10, 64)
 	if err != nil {
-		return -1, err
+		return -1, -1, err
+	}
+	if period <= 0 {
+		return -1, -1, fmt.Errorf("invalid cpu.max data %q", cpuMax)
 	}
 
-	if quota <= 0 || period <= 0 {
-		return -1, err
+	// no cpu limit if quota is max
+	if data[0] == maxLimitStr {
+		return -1, period, nil
 	}
-	return float64(quota) / float64(period), nil
 
+	quota, err := strconv.ParseInt(data[0], 10, 64)
+	if err != nil {
+		return -1, -1, err
+	}
+	if quota <= 0 {
+		return -1, -1, fmt.Errorf("invalid cpu.max data %q", cpuMax)
+	}
+	return quota, period, nil
 }
 
 // CPUUsage returns the total CPU usage of the cgroup in nanoseconds.
@@ -401,7 +477,7 @@ func (*cpu2) generateProperties(spec *specs.LinuxResources) ([]dbus.Property, er
 		if quota > 0 {
 			if period == 0 {
 				// Assume the default.
-				period = defaultPeriod
+				period = DefaultCPUPeriod
 			}
 			// systemd converts CPUQuotaPerSecUSec (microseconds per CPU second) to
 			// CPUQuota (integer percentage of CPU) internally. This means that if a
@@ -442,7 +518,7 @@ func (*cpu2) set(spec *specs.LinuxResources, path string) error {
 		if spec.CPU.Period != nil && *spec.CPU.Period != 0 {
 			period = *spec.CPU.Period
 		} else {
-			period = defaultPeriod
+			period = DefaultCPUPeriod
 		}
 
 		v += " " + strconv.FormatUint(period, 10)
@@ -540,29 +616,8 @@ func (*memory2) set(spec *specs.LinuxResources, path string) error {
 		return nil
 	}
 
-	if spec.Memory.Swap != nil {
-		// in cgroup v2, we set memory and swap separately, but the spec specifies
-		// Swap field as memory+swap, so we need memory limit here to be set in
-		// order to get the correct swap value.
-		if spec.Memory.Limit == nil {
-			return errors.New("cgroup: Memory.Swap is set without Memory.Limit")
-		}
-
-		swap, err := convertMemorySwapToCgroupV2Value(*spec.Memory.Swap, *spec.Memory.Limit)
-		if err != nil {
-			return err
-		}
-		swapStr := numToStr(swap)
-		// memory and memorySwap set to the same value -- disable swap
-		if swapStr == "" && swap == 0 && *spec.Memory.Swap > 0 {
-			swapStr = "0"
-		}
-		// never write empty string to `memory.swap.max`, it means set to 0.
-		if swapStr != "" {
-			if err := setValue(path, "memory.swap.max", swapStr); err != nil {
-				return err
-			}
-		}
+	if err := setMemorySwap(spec, path); err != nil {
+		return err
 	}
 
 	if spec.Memory.Limit != nil {
@@ -581,6 +636,35 @@ func (*memory2) set(spec *specs.LinuxResources, path string) error {
 		}
 	}
 
+	return nil
+}
+
+func setMemorySwap(spec *specs.LinuxResources, path string) error {
+	if spec == nil || spec.Memory == nil || spec.Memory.Swap == nil {
+		return nil
+	}
+
+	// In cgroup v2, memory and swap are set separately, but the OCI spec's Swap
+	// field is memory+swap, so the memory limit is needed to derive swap.max.
+	if spec.Memory.Limit == nil {
+		return errors.New("cgroup: Memory.Swap is set without Memory.Limit")
+	}
+
+	swap, err := convertMemorySwapToCgroupV2Value(*spec.Memory.Swap, *spec.Memory.Limit)
+	if err != nil {
+		return err
+	}
+	swapStr := numToStr(swap)
+	// memory and memorySwap set to the same value -- disable swap
+	if swapStr == "" && swap == 0 && *spec.Memory.Swap > 0 {
+		swapStr = "0"
+	}
+	// never write empty string to `memory.swap.max`, it means set to 0.
+	if swapStr != "" {
+		if err := setValue(path, "memory.swap.max", swapStr); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -611,27 +695,12 @@ type io2 struct {
 	mandatory
 }
 
-func (*io2) generateProperties(spec *specs.LinuxResources) ([]dbus.Property, error) {
-	props := []dbus.Property{}
-	if spec == nil || spec.BlockIO == nil {
-		return props, nil
-	}
-	io := spec.BlockIO
-	if io != nil {
-		if io.Weight != nil && *io.Weight != 0 {
-			ioWeight := convertBlkIOToIOWeightValue(*io.Weight)
-			props = append(props, newProp("IOWeight", ioWeight))
-		}
-		for _, dev := range io.WeightDevice {
-			val := fmt.Sprintf("%d:%d %d", dev.Major, dev.Minor, *dev.Weight)
-			props = append(props, newProp("IODeviceWeight", val))
-		}
-		props = addIOProps(props, "IOReadBandwidthMax", io.ThrottleReadBpsDevice)
-		props = addIOProps(props, "IOWriteBandwidthMax", io.ThrottleWriteBpsDevice)
-		props = addIOProps(props, "IOReadIOPSMax", io.ThrottleReadIOPSDevice)
-		props = addIOProps(props, "IOWriteIOPSMax", io.ThrottleWriteIOPSDevice)
-	}
-	return props, nil
+func (*io2) generateProperties(*specs.LinuxResources) ([]dbus.Property, error) {
+	// Systemd's IOWeight-to-BFQ mapping differs from our cgroupfs mapping:
+	// https://github.com/systemd/systemd/blob/b3d8fc43e/src/basic/cgroup-util.h#L100-L112
+	// Apply I/O resources directly after creating or updating the scope, using
+	// the same filesystem translation as other cgroup v2 users.
+	return nil, nil
 }
 
 func (*io2) set(spec *specs.LinuxResources, path string) error {
@@ -647,7 +716,7 @@ func (*io2) set(spec *specs.LinuxResources, path string) error {
 
 	// If BFQ IO scheduler is available, use it.
 	if blkio.Weight != nil || len(blkio.WeightDevice) > 0 {
-		bfq, err = os.Open(filepath.Join(path, "io.bfq.weight"))
+		bfq, err = os.OpenFile(filepath.Join(path, "io.bfq.weight"), os.O_RDWR, 0)
 		if err == nil {
 			defer bfq.Close()
 		} else if !os.IsNotExist(err) {
@@ -801,10 +870,10 @@ func convertBlkIOToIOWeightValue(blkIoWeight uint16) uint64 {
 // The value of -1 is converted to "max" for cgroupv1 compatibility
 // (which used to write -1 to remove the limit).
 func numToStr(value int64) (ret string) {
-	switch {
-	case value == 0:
+	switch value {
+	case 0:
 		ret = ""
-	case value == -1:
+	case -1:
 		ret = maxLimitStr
 	default:
 		ret = strconv.FormatInt(value, 10)
@@ -824,12 +893,13 @@ func bfqDeviceWeightSupported(bfq *os.File) bool {
 	}
 
 	buf := make([]byte, 32)
-	if _, err := bfq.Read(buf); err != nil {
+	n, err := bfq.Read(buf)
+	if err != nil {
 		return false
 	}
-	// If only a single number (default weight) if read back, we have older
+	// If only a single number (default weight) is read back, we have an older
 	// kernel.
-	_, err := strconv.ParseInt(string(bytes.TrimSpace(buf)), 10, 64)
+	_, err = strconv.ParseInt(string(bytes.TrimSpace(buf[:n])), 10, 64)
 	return err != nil
 }
 
@@ -916,6 +986,15 @@ func RangeToBits(str string) ([]byte, error) {
 	if len(ret) == 0 {
 		// do not allow empty values
 		return nil, errors.New("empty value")
+	}
+
+	// systemd's AllowedCPUs/AllowedMemoryNodes properties use little-endian byte
+	// ordering: byte 0 describes IDs 0-7, byte 1 describes IDs 8-15, and so on.
+	// big.Int.Bytes returns a minimal big-endian representation, which shifts
+	// multi-byte masks to the wrong CPU/node IDs. Reverse the bytes so the D-Bus
+	// property matches systemd's expected mask layout.
+	for l, r := 0, len(ret)-1; l < r; l, r = l+1, r-1 {
+		ret[l], ret[r] = ret[r], ret[l]
 	}
 	return ret, nil
 }

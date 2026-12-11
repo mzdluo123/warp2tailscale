@@ -176,6 +176,13 @@ const (
 	// ConnectWithCreds is analogous to connect(2) but it asks the server
 	// to connect with the provided effective uid/gid.
 	ConnectWithCreds MID = 32
+
+	// RenameAt2 is loosely analogous to renameat2(2).
+	RenameAt2 MID = 33
+
+	// ConnectWithGroups is analogous to connect(2) but it asks the server to
+	// connect with the provided effective uid/gid and supplementary groups.
+	ConnectWithGroups MID = 34
 )
 
 const (
@@ -187,13 +194,13 @@ const (
 )
 
 // MaxMessageSize is the recommended max message size that can be used by
-// connections. Server implementations may choose to use other values.
+// connections. Connections may choose to use other values.
 func MaxMessageSize() uint32 {
 	// Return HugePageSize - PageSize so that when flipcall packet window is
 	// created with MaxMessageSize() + flipcall header size + channel header
 	// size, HugePageSize is allocated and can be backed by a single huge page
 	// if supported by the underlying memfd.
-	return uint32(hostarch.HugePageSize - os.Getpagesize())
+	return uint32(int(hostarch.HugePageSize) - os.Getpagesize())
 }
 
 // UID represents a user ID.
@@ -208,7 +215,7 @@ func (uid UID) Ok() bool {
 
 // GID represents a group ID.
 //
-// +marshal
+// +marshal slice:GIDSlice
 type GID uint32
 
 // Ok returns true if gid is not NoGID.
@@ -330,7 +337,7 @@ func (s *StringArray) CheckedUnmarshal(src []byte) ([]byte, bool) {
 // +marshal slice:InodeSlice
 type Inode struct {
 	ControlFD FDID
-	Stat      linux.Statx
+	Stat      Statx
 }
 
 func (i *Inode) String() string {
@@ -545,7 +552,9 @@ func walkStatusToString(ws WalkStatus) string {
 	case WalkComponentSymlink:
 		return "ComponentSymlink"
 	default:
-		panic(fmt.Sprintf("Unknown WalkStatus: %d", ws))
+		// ws may come from an untrusted server. Do not panic, since this is used
+		// to log responses before they are validated.
+		return fmt.Sprintf("Unknown(%d)", ws)
 	}
 }
 
@@ -612,7 +621,7 @@ func (w *WalkResp) CheckedUnmarshal(src []byte) ([]byte, bool) {
 // WalkStatResp is used to communicate stat results for WalkStat. In memory,
 // the array data is preceded by a uint16 denoting the array length.
 type WalkStatResp struct {
-	Stats []linux.Statx
+	Stats []Statx
 }
 
 // String implements fmt.Stringer.String.
@@ -631,7 +640,7 @@ func (w *WalkStatResp) String() string {
 
 // SizeBytes implements marshal.Marshallable.SizeBytes.
 func (w *WalkStatResp) SizeBytes() int {
-	return (*primitive.Uint16)(nil).SizeBytes() + (len(w.Stats) * linux.SizeOfStatx)
+	return (*primitive.Uint16)(nil).SizeBytes() + (len(w.Stats) * SizeOfStatx)
 }
 
 // MarshalBytes implements marshal.Marshallable.MarshalBytes.
@@ -639,7 +648,7 @@ func (w *WalkStatResp) MarshalBytes(dst []byte) []byte {
 	numStats := primitive.Uint16(len(w.Stats))
 	dst = numStats.MarshalUnsafe(dst)
 
-	return linux.MarshalUnsafeStatxSlice(w.Stats, dst)
+	return MarshalUnsafeStatxSlice(w.Stats, dst)
 }
 
 // CheckedUnmarshal implements marshal.CheckedMarshallable.CheckedUnmarshal.
@@ -651,15 +660,15 @@ func (w *WalkStatResp) CheckedUnmarshal(src []byte) ([]byte, bool) {
 	var numStats primitive.Uint16
 	srcRemain := numStats.UnmarshalUnsafe(src)
 
-	if int(numStats)*linux.SizeOfStatx > len(srcRemain) {
+	if int(numStats)*SizeOfStatx > len(srcRemain) {
 		return src, false
 	}
 	if cap(w.Stats) < int(numStats) {
-		w.Stats = make([]linux.Statx, numStats)
+		w.Stats = make([]Statx, numStats)
 	} else {
 		w.Stats = w.Stats[:numStats]
 	}
-	return linux.UnmarshalUnsafeStatxSlice(w.Stats, srcRemain), true
+	return UnmarshalUnsafeStatxSlice(w.Stats, srcRemain), true
 }
 
 // OpenAtReq is used to open existing FDs with the specified flags.
@@ -765,7 +774,7 @@ func (f *FdArray) String() string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(fmt.Sprintf("%d", fd))
+		fmt.Fprintf(&b, "%d", fd)
 	}
 	b.WriteString("]")
 	return b.String()
@@ -908,7 +917,7 @@ func (r *PReadResp) MarshalBytes(dst []byte) []byte {
 // CheckedUnmarshal implements marshal.CheckedMarshallable.CheckedUnmarshal.
 func (r *PReadResp) CheckedUnmarshal(src []byte) ([]byte, bool) {
 	srcRemain, ok := r.NumBytes.CheckedUnmarshal(src)
-	if !ok || uint32(r.NumBytes) > uint32(len(srcRemain)) || uint32(r.NumBytes) > uint32(len(r.Buf)) {
+	if !ok || uint64(r.NumBytes) > uint64(len(srcRemain)) || uint64(r.NumBytes) > uint64(len(r.Buf)) {
 		return src, false
 	}
 
@@ -1337,6 +1346,92 @@ func (c *ConnectWithCredsReq) String() string {
 	return fmt.Sprintf("ConnectWithCredsReq{FD: %d, SockType: %d, UID: %d, GID: %d}", c.FD, c.SockType, c.UID, c.GID)
 }
 
+// GIDArray represents an array of GIDs in memory. The marshalled array data is
+// preceded by a uint32 signifying the array length, since a process may hold
+// up to NGROUPS_MAX (65536) supplementary groups.
+type GIDArray []GID
+
+// String implements fmt.Stringer.String.
+func (g *GIDArray) String() string {
+	var b strings.Builder
+	b.WriteString("[")
+	for i, gid := range *g {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%d", gid)
+	}
+	b.WriteString("]")
+	return b.String()
+}
+
+// SizeBytes implements marshal.Marshallable.SizeBytes.
+func (g *GIDArray) SizeBytes() int {
+	return (*primitive.Uint32)(nil).SizeBytes() + (len(*g) * (*GID)(nil).SizeBytes())
+}
+
+// MarshalBytes implements marshal.Marshallable.MarshalBytes.
+func (g *GIDArray) MarshalBytes(dst []byte) []byte {
+	arrLen := primitive.Uint32(len(*g))
+	dst = arrLen.MarshalUnsafe(dst)
+	return MarshalUnsafeGIDSlice(*g, dst)
+}
+
+// CheckedUnmarshal implements marshal.CheckedMarshallable.CheckedUnmarshal.
+func (g *GIDArray) CheckedUnmarshal(src []byte) ([]byte, bool) {
+	*g = (*g)[:0]
+	if g.SizeBytes() > len(src) {
+		return src, false
+	}
+	var arrLen primitive.Uint32
+	srcRemain := arrLen.UnmarshalUnsafe(src)
+	if int(arrLen)*(*GID)(nil).SizeBytes() > len(srcRemain) {
+		return src, false
+	}
+	if cap(*g) < int(arrLen) {
+		*g = make(GIDArray, arrLen)
+	} else {
+		*g = (*g)[:arrLen]
+	}
+	return UnmarshalUnsafeGIDSlice(*g, srcRemain), true
+}
+
+// ConnectWithGroupsReq is used to make a ConnectWithGroups request. The response is also ConnectResp.
+type ConnectWithGroupsReq struct {
+	ConnectWithCredsReq
+	// Groups are the supplementary groups to connect with.
+	Groups GIDArray
+}
+
+// String implements fmt.Stringer.String.
+func (c *ConnectWithGroupsReq) String() string {
+	return fmt.Sprintf("ConnectWithGroupsReq{FD: %d, SockType: %d, UID: %d, GID: %d, Groups: %s}", c.FD, c.SockType, c.UID, c.GID, c.Groups.String())
+}
+
+// SizeBytes implements marshal.Marshallable.SizeBytes.
+func (c *ConnectWithGroupsReq) SizeBytes() int {
+	return c.ConnectWithCredsReq.SizeBytes() + c.Groups.SizeBytes()
+}
+
+// MarshalBytes implements marshal.Marshallable.MarshalBytes.
+func (c *ConnectWithGroupsReq) MarshalBytes(dst []byte) []byte {
+	dst = c.ConnectWithCredsReq.MarshalUnsafe(dst)
+	return c.Groups.MarshalBytes(dst)
+}
+
+// CheckedUnmarshal implements marshal.CheckedMarshallable.CheckedUnmarshal.
+func (c *ConnectWithGroupsReq) CheckedUnmarshal(src []byte) ([]byte, bool) {
+	c.Groups = c.Groups[:0]
+	if c.SizeBytes() > len(src) {
+		return src, false
+	}
+	srcRemain := c.ConnectWithCredsReq.UnmarshalUnsafe(src)
+	if srcRemain, ok := c.Groups.CheckedUnmarshal(srcRemain); ok {
+		return srcRemain, true
+	}
+	return src, false
+}
+
 // BindAtReq is used to make BindAt requests.
 type BindAtReq struct {
 	createCommon
@@ -1539,7 +1634,42 @@ func (r *RenameAtReq) CheckedUnmarshal(src []byte) ([]byte, bool) {
 	return srcRemain, true
 }
 
-// RenameAtResp is an empty response to RenameAtReq.
+// RenameAt2Req is used to make RenameAt2 requests. Note that the request takes in
+// the to-be-renamed file's FD instead of oldDir and oldName like renameat(2).
+type RenameAt2Req struct {
+	RenameAtReq
+	Flags primitive.Uint32
+}
+
+// String implements fmt.Stringer.String.
+func (r *RenameAt2Req) String() string {
+	return fmt.Sprintf("RenameAt2Req{OldDir: %d, NewDir: %d, OldName: %s, NewName: %s, Flags: %#x}", r.OldDir, r.NewDir, r.OldName, r.NewName, r.Flags)
+}
+
+// SizeBytes implements marshal.Marshallable.SizeBytes.
+func (r *RenameAt2Req) SizeBytes() int {
+	return r.RenameAtReq.SizeBytes() + r.Flags.SizeBytes()
+}
+
+// MarshalBytes implements marshal.Marshallable.MarshalBytes.
+func (r *RenameAt2Req) MarshalBytes(dst []byte) []byte {
+	dst = r.RenameAtReq.MarshalBytes(dst)
+	return r.Flags.MarshalBytes(dst)
+}
+
+// CheckedUnmarshal implements marshal.CheckedMarshallable.CheckedUnmarshal.
+func (r *RenameAt2Req) CheckedUnmarshal(src []byte) ([]byte, bool) {
+	if r.SizeBytes() > len(src) {
+		return src, false
+	}
+	srcRemain, ok := r.RenameAtReq.CheckedUnmarshal(src)
+	if !ok {
+		return src, false
+	}
+	return r.Flags.CheckedUnmarshal(srcRemain)
+}
+
+// RenameAtResp is an empty response to RenameAtReq and RenameAt2Req.
 type RenameAtResp struct{ EmptyMessage }
 
 // String implements fmt.Stringer.String.
@@ -1565,7 +1695,9 @@ func (g *Getdents64Req) String() string {
 	return fmt.Sprintf("Getdents64Req{DirFD: %d, Count: %d}", g.DirFD, g.Count)
 }
 
-// Dirent64 is analogous to struct linux_dirent64.
+// Dirent64 is analogous to struct linux_dirent64. DevMinor and DevMajor are
+// the device numbers of the entry's file, or zero if the server does not
+// report them.
 type Dirent64 struct {
 	Ino      primitive.Uint64
 	DevMinor primitive.Uint32

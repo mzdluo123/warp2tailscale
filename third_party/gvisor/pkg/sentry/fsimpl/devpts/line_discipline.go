@@ -85,11 +85,12 @@ const (
 //
 // +stateify savable
 type lineDiscipline struct {
-	// sizeMu protects size.
 	sizeMu sync.Mutex `state:"nosave"`
 
 	// size is the terminal size (width and height).
-	size linux.WindowSize
+	//
+	// +checklocks:sizeMu
+	size linux.Winsize
 
 	// inQueue is the input queue of the terminal.
 	inQueue queue
@@ -101,13 +102,19 @@ type lineDiscipline struct {
 	termiosMu sync.RWMutex `state:"nosave"`
 
 	// termios is the terminal configuration used by the lineDiscipline.
+	//
+	// +checklocks:termiosMu
 	termios linux.KernelTermios
 
 	// column is the location in a row of the cursor. This is important for
 	// handling certain special characters like backspace.
+	//
+	// +checklocks:outQueue.mu
 	column int
 
 	// numReplicas is the number of replica file descriptors.
+	//
+	// +checklocks:termiosMu
 	numReplicas int
 
 	// masterWaiter is used to wait on the master end of the TTY.
@@ -120,7 +127,18 @@ type lineDiscipline struct {
 	terminal *Terminal
 
 	// packet indicates the master is in packet mode.
+	//
+	// +checklocks:termiosMu
 	packet bool
+
+	// packetStatus contains pending TIOCPKT_* status bits for the next master
+	// read while packet mode is enabled.
+	//
+	// Currently only TIOCPKT_FLUSHREAD and TIOCPKT_FLUSHWRITE are emitted
+	// through packetStatus.
+	//
+	// +checklocks:termiosMu
+	packetStatus uint8
 }
 
 func newLineDiscipline(termios linux.KernelTermios, terminal *Terminal) *lineDiscipline {
@@ -133,7 +151,16 @@ func newLineDiscipline(termios linux.KernelTermios, terminal *Terminal) *lineDis
 	return &ld
 }
 
+type ptyEndpoint int
+
+const (
+	masterEndpoint ptyEndpoint = iota
+	replicaEndpoint
+)
+
 // getTermios gets the linux.Termios for the tty.
+//
+// +checklocksexclude:l.termiosMu
 func (l *lineDiscipline) getTermios(task *kernel.Task, args arch.SyscallArguments) (uintptr, error) {
 	l.termiosMu.RLock()
 	defer l.termiosMu.RUnlock()
@@ -143,13 +170,76 @@ func (l *lineDiscipline) getTermios(task *kernel.Task, args arch.SyscallArgument
 	return 0, err
 }
 
-// setTermios sets a linux.Termios for the tty.
-func (l *lineDiscipline) setTermios(task *kernel.Task, args arch.SyscallArguments) (uintptr, error) {
+// getTermios2 gets the linux.KernelTermios for the tty.
+//
+// +checklocksexclude:l.termiosMu
+func (l *lineDiscipline) getTermios2(task *kernel.Task, args arch.SyscallArguments) (uintptr, error) {
+	l.termiosMu.RLock()
+	defer l.termiosMu.RUnlock()
+	_, err := l.termios.CopyOut(task, args[2].Pointer())
+	return 0, err
+}
+
+// setTermios2 sets a linux.KernelTermios for the tty.
+//
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.outQueue.mu
+// +checklocksexclude:l.masterWaiter.mu
+// +checklocksexclude:l.replicaWaiter.mu
+func (l *lineDiscipline) setTermios2(task *kernel.Task, args arch.SyscallArguments, flushInput bool) (uintptr, error) {
+	var t linux.KernelTermios
+	if _, err := t.CopyIn(task, args[2].Pointer()); err != nil {
+		return 0, err
+	}
+	if flushInput {
+		if err := l.tcFlush(replicaEndpoint, linux.TCIFLUSH); err != nil {
+			return 0, err
+		}
+	}
+
 	l.termiosMu.Lock()
 	oldCanonEnabled := l.termios.LEnabled(linux.ICANON)
+	l.termios = t
+
+	// If canonical mode is turned off, move bytes from inQueue's wait
+	// buffer to its read buffer. Anything already in the read buffer is
+	// now readable.
+	if oldCanonEnabled && !l.termios.LEnabled(linux.ICANON) {
+		l.inQueue.mu.Lock()
+		l.inQueue.pushWaitBufLocked(l)
+		l.inQueue.readable = len(l.inQueue.readBuf) > 0
+		l.inQueue.mu.Unlock()
+		l.termiosMu.Unlock()
+		l.replicaWaiter.Notify(waiter.ReadableEvents)
+	} else {
+		l.termiosMu.Unlock()
+	}
+
+	return 0, nil
+}
+
+// setTermios sets a linux.Termios for the tty.
+//
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.outQueue.mu
+// +checklocksexclude:l.masterWaiter.mu
+// +checklocksexclude:l.replicaWaiter.mu
+func (l *lineDiscipline) setTermios(task *kernel.Task, args arch.SyscallArguments, flushInput bool) (uintptr, error) {
 	// We must copy a Termios struct, not KernelTermios.
 	var t linux.Termios
-	_, err := t.CopyIn(task, args[2].Pointer())
+	if _, err := t.CopyIn(task, args[2].Pointer()); err != nil {
+		return 0, err
+	}
+	if flushInput {
+		if err := l.tcFlush(replicaEndpoint, linux.TCIFLUSH); err != nil {
+			return 0, err
+		}
+	}
+
+	l.termiosMu.Lock()
+	oldCanonEnabled := l.termios.LEnabled(linux.ICANON)
 	l.termios.FromTermios(t)
 
 	// If canonical mode is turned off, move bytes from inQueue's wait
@@ -166,9 +256,10 @@ func (l *lineDiscipline) setTermios(task *kernel.Task, args arch.SyscallArgument
 		l.termiosMu.Unlock()
 	}
 
-	return 0, err
+	return 0, nil
 }
 
+// +checklocksexclude:l.sizeMu
 func (l *lineDiscipline) windowSize(t *kernel.Task, args arch.SyscallArguments) error {
 	l.sizeMu.Lock()
 	defer l.sizeMu.Unlock()
@@ -176,17 +267,31 @@ func (l *lineDiscipline) windowSize(t *kernel.Task, args arch.SyscallArguments) 
 	return err
 }
 
+// +checklocksexclude:l.sizeMu
 func (l *lineDiscipline) setWindowSize(t *kernel.Task, args arch.SyscallArguments) error {
 	l.sizeMu.Lock()
 	defer l.sizeMu.Unlock()
+	oldSize := l.size
 	_, err := l.size.CopyIn(t, args[2].Pointer())
-	return err
+	if err != nil {
+		return err
+	}
+	if oldSize != l.size {
+		l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(linux.SIGWINCH))
+	}
+	return nil
 }
 
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.outQueue.mu
 func (l *lineDiscipline) masterReadiness() waiter.EventMask {
 	// The master termios is immutable so termiosMu is not needed.
 	res := l.inQueue.writeReadiness(&linux.MasterTermios) | l.outQueue.readReadiness(&linux.MasterTermios)
 	l.termiosMu.RLock()
+	if l.packet && l.packetStatus != 0 {
+		res |= waiter.EventPri | waiter.ReadableEvents
+	}
 	if l.numReplicas == 0 {
 		res |= waiter.EventHUp
 	}
@@ -194,16 +299,25 @@ func (l *lineDiscipline) masterReadiness() waiter.EventMask {
 	return res
 }
 
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.outQueue.mu
 func (l *lineDiscipline) replicaReadiness() waiter.EventMask {
 	l.termiosMu.RLock()
 	defer l.termiosMu.RUnlock()
 	return l.outQueue.writeReadiness(&l.termios) | l.inQueue.readReadiness(&l.termios)
 }
 
+// +checklocksexclude:l.inQueue.mu
 func (l *lineDiscipline) inputQueueReadSize(t *kernel.Task, io usermem.IO, args arch.SyscallArguments) error {
 	return l.inQueue.readableSize(t, io, args)
 }
 
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.outQueue.mu
+// +checklocksexclude:l.masterWaiter.mu
+// +checklocksexclude:l.replicaWaiter.mu
 func (l *lineDiscipline) inputQueueRead(ctx context.Context, dst usermem.IOSequence) (int64, error) {
 	l.termiosMu.RLock()
 	// Replica never reads in packet mode.
@@ -234,7 +348,17 @@ func (l *lineDiscipline) inputQueueRead(ctx context.Context, dst usermem.IOSeque
 	return 0, linuxerr.ErrWouldBlock
 }
 
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.outQueue.mu
+// +checklocksexclude:l.masterWaiter.mu
+// +checklocksexclude:l.replicaWaiter.mu
 func (l *lineDiscipline) inputQueueWrite(ctx context.Context, src usermem.IOSequence) (int64, error) {
+	// Writing nothing always copies 0 bytes, which below is
+	// indistinguishable from a full input queue and would block forever.
+	if src.NumBytes() == 0 {
+		return 0, nil
+	}
 	l.termiosMu.RLock()
 	n, notifyEcho, err := l.inQueue.write(ctx, src, l)
 	l.termiosMu.RUnlock()
@@ -251,11 +375,23 @@ func (l *lineDiscipline) inputQueueWrite(ctx context.Context, src usermem.IOSequ
 	return 0, linuxerr.ErrWouldBlock
 }
 
+// +checklocksexclude:l.outQueue.mu
 func (l *lineDiscipline) outputQueueReadSize(t *kernel.Task, io usermem.IO, args arch.SyscallArguments) error {
 	return l.outQueue.readableSize(t, io, args)
 }
 
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.outQueue.mu
+// +checklocksexclude:l.masterWaiter.mu
+// +checklocksexclude:l.replicaWaiter.mu
 func (l *lineDiscipline) outputQueueRead(ctx context.Context, dst usermem.IOSequence) (int64, error) {
+	if dst.NumBytes() == 0 {
+		return 0, nil
+	}
+	if status, ok := l.consumePacketStatus(); ok {
+		n, err := dst.CopyOut(ctx, []byte{status})
+		return int64(n), err
+	}
 	l.termiosMu.RLock()
 	// Ignore notifyEcho, as it cannot happen when reading from the output queue.
 	n, pushed, _, err := l.outQueue.read(ctx, dst, l, l.packet)
@@ -273,6 +409,9 @@ func (l *lineDiscipline) outputQueueRead(ctx context.Context, dst usermem.IOSequ
 	return 0, linuxerr.ErrWouldBlock
 }
 
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.outQueue.mu
+// +checklocksexclude:l.masterWaiter.mu
 func (l *lineDiscipline) outputQueueWrite(ctx context.Context, src usermem.IOSequence) (int64, error) {
 	l.termiosMu.RLock()
 	// Ignore notifyEcho, as it cannot happen when writing to the output queue.
@@ -286,6 +425,8 @@ func (l *lineDiscipline) outputQueueWrite(ctx context.Context, src usermem.IOSeq
 }
 
 // replicaOpen is called when a replica file descriptor is opened.
+//
+// +checklocksexclude:l.termiosMu
 func (l *lineDiscipline) replicaOpen() {
 	l.termiosMu.Lock()
 	defer l.termiosMu.Unlock()
@@ -293,6 +434,9 @@ func (l *lineDiscipline) replicaOpen() {
 }
 
 // replicaClose is called when a replica file descriptor is closed.
+//
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.masterWaiter.mu
 func (l *lineDiscipline) replicaClose() {
 	l.termiosMu.Lock()
 	l.numReplicas--
@@ -305,8 +449,12 @@ func (l *lineDiscipline) replicaClose() {
 
 // transformer is a helper interface to make it easier to stateify queue.
 type transformer interface {
-	// transform functions require queue's mutex to be held.
-	// The boolean indicates whether there was any echoed bytes.
+	// transform requires the line discipline's termiosMu to be held for reading
+	// and the queue's mu to be held. checklocks does not propagate these lock
+	// contracts through this interface.
+	//
+	// The boolean indicates whether to notify master readers of possible echo
+	// output.
 	transform(*lineDiscipline, *queue, []byte) (int, bool)
 }
 
@@ -319,9 +467,12 @@ type outputQueueTransformer struct{}
 // transform does output processing for one end of the pty. See
 // drivers/tty/n_tty.c:do_output_char for an analogous kernel function.
 //
-// Preconditions:
-//   - l.termiosMu must be held for reading.
-//   - q.mu must be held.
+// q must be &l.outQueue. checklocks does not infer that identity from the
+// queue's transformer, so both mutex paths are annotated below.
+//
+// +checklocksread:l.termiosMu
+// +checklocks:q.mu
+// +checklocks:l.outQueue.mu
 func (*outputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte) (int, bool) {
 	// transformOutput is effectively always in noncanonical mode, as the
 	// master termios never has ICANON set.
@@ -416,12 +567,15 @@ type inputQueueTransformer struct{}
 // transformed according to flags set in the termios struct. See
 // drivers/tty/n_tty.c:n_tty_receive_char_special for an analogous kernel
 // function.
-// It returns an extra boolean indicating whether any characters need to be
-// echoed, in which case we need to notify readers.
 //
-// Preconditions:
-//   - l.termiosMu must be held for reading.
-//   - q.mu must be held.
+// It returns an extra boolean indicating whether to notify master readers of
+// possible echo output.
+//
+// q must be &l.inQueue; echo processing acquires l.outQueue.mu separately.
+//
+// +checklocksread:l.termiosMu
+// +checklocks:q.mu
+// +checklocksexclude:l.outQueue.mu
 func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte) (int, bool) {
 	// If there's a line waiting to be read in canonical mode, don't write
 	// anything else to the read buffer.
@@ -455,15 +609,28 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 				cBytes[0] = '\r'
 			}
 		case l.termios.ControlCharacters[linux.VINTR]: // ctrl-c
-			// The input queue is reading from the master TTY and
-			// writing to the replica TTY which is connected to the
-			// interactive program (like bash). We want to send the
-			// signal the process connected to the replica TTY.
-			l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(linux.SIGINT))
+			if l.termios.LEnabled(linux.ISIG) {
+				l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(linux.SIGINT))
+				// In Linux, signal characters are consumed and not passed to
+				// the reading process. See n_tty.c:n_tty_receive_signal_char().
+				buf = buf[size:]
+				ret += size
+				continue
+			}
 		case l.termios.ControlCharacters[linux.VSUSP]: // ctrl-z
-			l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(linux.SIGTSTP))
+			if l.termios.LEnabled(linux.ISIG) {
+				l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(linux.SIGTSTP))
+				buf = buf[size:]
+				ret += size
+				continue
+			}
 		case l.termios.ControlCharacters[linux.VQUIT]: // ctrl-\
-			l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(linux.SIGQUIT))
+			if l.termios.LEnabled(linux.ISIG) {
+				l.terminal.replicaKTTY.SignalForegroundProcessGroup(kernel.SignalInfoPriv(linux.SIGQUIT))
+				buf = buf[size:]
+				ret += size
+				continue
+			}
 
 		// In canonical mode, some characters need to be handled specially; for example, backspace.
 		// This roughly aligns with n_tty.c:n_tty_receive_char_canon and n_tty.c:eraser
@@ -602,15 +769,16 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 // too many bytes are enqueued, we keep reading input and discarding it until
 // we find a terminating character. Signal/echo processing still occurs.
 //
-// Precondition:
-//   - l.termiosMu must be held for reading.
-//   - q.mu must be held.
+// +checklocksread:l.termiosMu
+// +checklocks:q.mu
 func (l *lineDiscipline) shouldDiscard(q *queue, cBytes []byte) bool {
 	return l.termios.LEnabled(linux.ICANON) && len(q.readBuf)+len(cBytes) >= canonMaxBytes && !l.termios.IsTerminating(cBytes)
 }
 
 // peek returns the size in bytes of the next character to process. As long as
 // b isn't empty, peek returns a value of at least 1.
+//
+// +checklocksread:l.termiosMu
 func (l *lineDiscipline) peek(b []byte) int {
 	size := 1
 	// If UTF-8 support is enabled, runes might be multiple bytes.
@@ -620,16 +788,21 @@ func (l *lineDiscipline) peek(b []byte) int {
 	return size
 }
 
+// +checklocksexclude:l.termiosMu
 func (l *lineDiscipline) setPacketMode(mode int) {
 	l.termiosMu.Lock()
 	defer l.termiosMu.Unlock()
 	if mode == 0 {
 		l.packet = false
-	} else {
-		l.packet = true
+		return
 	}
+	if !l.packet {
+		l.packetStatus = 0
+	}
+	l.packet = true
 }
 
+// +checklocksexclude:l.termiosMu
 func (l *lineDiscipline) getPacketMode() int {
 	l.termiosMu.RLock()
 	defer l.termiosMu.RUnlock()
@@ -637,4 +810,105 @@ func (l *lineDiscipline) getPacketMode() int {
 		return 1
 	}
 	return 0
+}
+
+// +checklocksexclude:l.termiosMu
+func (l *lineDiscipline) consumePacketStatus() (byte, bool) {
+	l.termiosMu.Lock()
+	defer l.termiosMu.Unlock()
+	if !l.packet || l.packetStatus == 0 {
+		return 0, false
+	}
+	status := l.packetStatus
+	l.packetStatus = 0
+	return status, true
+}
+
+func (l *lineDiscipline) packetStatusForFlush(endpoint ptyEndpoint, arg uint32) uint8 {
+	if endpoint != replicaEndpoint {
+		return 0
+	}
+	switch arg {
+	case linux.TCIFLUSH:
+		return linux.TIOCPKT_FLUSHREAD
+	case linux.TCOFLUSH:
+		return linux.TIOCPKT_FLUSHWRITE
+	case linux.TCIOFLUSH:
+		return linux.TIOCPKT_FLUSHREAD | linux.TIOCPKT_FLUSHWRITE
+	default:
+		return 0
+	}
+}
+
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.masterWaiter.mu
+func (l *lineDiscipline) notifyPacketStatus(status uint8) {
+	if status == 0 {
+		return
+	}
+	l.termiosMu.Lock()
+	if !l.packet {
+		l.termiosMu.Unlock()
+		return
+	}
+	l.packetStatus |= status
+	l.termiosMu.Unlock()
+	l.masterWaiter.Notify(waiter.EventPri | waiter.ReadableEvents)
+}
+
+func (l *lineDiscipline) inputQueueForEndpoint(endpoint ptyEndpoint) *queue {
+	if endpoint == masterEndpoint {
+		return &l.outQueue
+	}
+	return &l.inQueue
+}
+
+func (l *lineDiscipline) outputQueueForEndpoint(endpoint ptyEndpoint) *queue {
+	if endpoint == masterEndpoint {
+		return &l.inQueue
+	}
+	return &l.outQueue
+}
+
+// +checklocksexclude:l.masterWaiter.mu
+// +checklocksexclude:l.replicaWaiter.mu
+func (l *lineDiscipline) notifyWritableForFlushedQueue(q *queue) {
+	switch q {
+	case &l.inQueue:
+		l.masterWaiter.Notify(waiter.WritableEvents)
+	case &l.outQueue:
+		l.replicaWaiter.Notify(waiter.WritableEvents)
+	}
+}
+
+// tcFlush handles the TCFLSH ioctl from the perspective of the calling PTY
+// endpoint. Linux interprets TCIFLUSH/TCOFLUSH relative to the fd that issued
+// the ioctl, not relative to the internal queue names.
+//
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.outQueue.mu
+// +checklocksexclude:l.masterWaiter.mu
+// +checklocksexclude:l.replicaWaiter.mu
+func (l *lineDiscipline) tcFlush(endpoint ptyEndpoint, arg uint32) error {
+	inputQueue := l.inputQueueForEndpoint(endpoint)
+	outputQueue := l.outputQueueForEndpoint(endpoint)
+	flushAndNotify := func(q *queue) {
+		q.flush()
+		l.notifyWritableForFlushedQueue(q)
+	}
+
+	switch arg {
+	case linux.TCIFLUSH:
+		flushAndNotify(inputQueue)
+	case linux.TCOFLUSH:
+		flushAndNotify(outputQueue)
+	case linux.TCIOFLUSH:
+		flushAndNotify(inputQueue)
+		flushAndNotify(outputQueue)
+	default:
+		return linuxerr.EINVAL
+	}
+	l.notifyPacketStatus(l.packetStatusForFlush(endpoint, arg))
+	return nil
 }

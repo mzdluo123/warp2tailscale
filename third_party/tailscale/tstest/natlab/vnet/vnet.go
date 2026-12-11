@@ -34,6 +34,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -64,6 +65,7 @@ import (
 	"tailscale.com/net/stun"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tstest/acmetest"
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -77,7 +79,7 @@ const nicID = 1
 
 const (
 	stunPort = 3478
-	pcpPort  = 5351
+	pxpPort  = 5351
 	ssdpPort = 1900
 )
 
@@ -149,12 +151,43 @@ func (n *network) initStack() error {
 			icmp.NewProtocol4,
 		},
 	})
-	sackEnabledOpt := tcpip.TCPSACKEnabled(true) // TCP SACK is disabled by default
-	tcpipErr := n.ns.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
-	if tcpipErr != nil {
-		return fmt.Errorf("SetTransportProtocolOption SACK: %v", tcpipErr)
+	// Cubic is the default congestion control on Linux and matches
+	// wgengine/netstack's configuration; gVisor defaults to reno.
+	cubicOpt := tcpip.CongestionControlOption("cubic")
+	if err := n.ns.SetTransportProtocolOption(tcp.ProtocolNumber, &cubicOpt); err != nil {
+		return fmt.Errorf("SetTransportProtocolOption cubic: %v", err)
 	}
-	n.linkEP = channel.New(512, 1500, tcpip.LinkAddress(n.mac.HWAddr()))
+	// Raise the TCP buffer limits (defaults: 1 MB send, 1 MB receive)
+	// so that netstack-terminated connections (the fake control plane,
+	// DERP, log catcher, file servers) can keep a large window's worth
+	// of data in flight. In slow environments (oversubscribed CI
+	// runners) the effective RTT of the userspace data path reaches
+	// tens or hundreds of milliseconds, and throughput is capped at
+	// window/RTT.
+	//
+	// The send buffer default deliberately stays at 1 MB: the send
+	// buffer caps how much un-ACKed data one connection can burst into
+	// the QEMU socket and the guest's virtio RX ring. Bursting more
+	// than the downstream path can buffer mass-drops segments, and
+	// netstack's loss recovery handles wide holes so poorly (one or two
+	// segments per 200 ms RTO, for minutes) that transfers effectively
+	// wedge. 1 MB of in-flight data fits within the socket buffer plus
+	// the (enlarged, see qemu.go) virtio ring, and still allows 10 MB/s
+	// at a 100 ms effective RTT.
+	sndBufOpt := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: 1 << 20, Max: 4 << 20}
+	if err := n.ns.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBufOpt); err != nil {
+		return fmt.Errorf("SetTransportProtocolOption send buf: %v", err)
+	}
+	rcvBufOpt := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: 4 << 20, Max: 16 << 20}
+	if err := n.ns.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBufOpt); err != nil {
+		return fmt.Errorf("SetTransportProtocolOption recv buf: %v", err)
+	}
+	// The queue is sized to hold a full TCP send buffer's worth of
+	// 1500-byte frames (see the send buffer sizing above) so that a
+	// burst from one netstack connection can't overflow it; overflow
+	// here is silent packet loss. It's a channel of pointers, so the
+	// memory cost of the headroom is trivial.
+	n.linkEP = channel.New(4096, 1500, tcpip.LinkAddress(n.mac.HWAddr()))
 	if tcpipProblem := n.ns.CreateNIC(nicID, n.linkEP); tcpipProblem != nil {
 		return fmt.Errorf("CreateNIC: %v", tcpipProblem)
 	}
@@ -256,9 +289,12 @@ func (n *network) handleIPPacketFromGvisor(ipRaw []byte) {
 		n.logf("no node for netstack dest IP %v", flow.dst)
 		return
 	}
+	// Use the MAC address for this specific network (important for multi-NIC nodes
+	// where the primary MAC may be on a different network).
+	mac := node.macForNet(n)
 	eth := &layers.Ethernet{
 		SrcMAC: n.mac.HWAddr(),
-		DstMAC: node.mac.HWAddr(),
+		DstMAC: mac.HWAddr(),
 	}
 	sls := []gopacket.SerializableLayer{
 		eth,
@@ -276,11 +312,13 @@ func (n *network) handleIPPacketFromGvisor(ipRaw []byte) {
 		n.logf("gvisor: serialize error: %v", err)
 		return
 	}
-	// Use the MAC address for this specific network (important for multi-NIC nodes
-	// where the primary MAC may be on a different network).
-	mac := node.macForNet(n)
 	if nw, ok := n.writers.Load(mac); ok {
-		nw.write(resPkt)
+		// conditionedWrite (rather than nw.write) so that the network's
+		// simulated latency and packet loss also apply to traffic
+		// originating from the router's own netstack (the fake control
+		// plane, DERP, DNS, file servers, etc), not just to forwarded
+		// node-to-node traffic.
+		n.conditionedWrite(nw, resPkt)
 	} else {
 		n.logf("gvisor write: no writeFunc for %v (node %v on net %v)", mac, node, n.mac)
 	}
@@ -294,6 +332,32 @@ func netaddrIPFromNetstackIP(s tcpip.Address) netip.Addr {
 		return netip.AddrFrom16(s.As16()).Unmap()
 	}
 	return netip.Addr{}
+}
+
+// debugSampleTCPInfo periodically logs the TCP sender state (cwnd, RTO,
+// RTT, congestion state) of ep plus stack-wide TCP counters, for
+// debugging vnet throughput. Enabled by VNET_TCP_DEBUG=1. It returns
+// when the endpoint leaves the established state.
+func (n *network) debugSampleTCPInfo(ep tcpip.Endpoint) {
+	st := n.ns.Stats().TCP
+	for {
+		time.Sleep(500 * time.Millisecond)
+		var info tcpip.TCPInfoOption
+		if err := ep.GetSockOpt(&info); err != nil {
+			log.Printf("tcpdebug: GetSockOpt: %v", err)
+			return
+		}
+		log.Printf("tcpdebug: state=%v cc=%v cwnd=%v ssthresh=%v rtt=%v rttvar=%v rto=%v reorderSeen=%v | stack: retrans=%v rtoTimeouts=%v fastRetrans=%v fastRecovery=%v sackRecovery=%v spuriousRecovery=%v sendErrs=%v qDrops=%v",
+			info.State, info.CcState, info.SndCwnd, info.SndSsthresh,
+			info.RTT.Round(time.Microsecond), info.RTTVar.Round(time.Microsecond), info.RTO,
+			info.ReorderSeen,
+			st.Retransmits.Value(), st.Timeouts.Value(), st.FastRetransmit.Value(),
+			st.FastRecovery.Value(), st.SACKRecovery.Value(), st.SpuriousRecovery.Value(),
+			st.SegmentSendErrors.Value(), n.ns.Stats().DroppedPackets.Value())
+		if info.State != tcpip.EndpointState(tcp.StateEstablished) {
+			return
+		}
+	}
 }
 
 func stringifyTEI(tei stack.TransportEndpointID) string {
@@ -369,18 +433,27 @@ func (n *network) acceptTCP(r *tcp.ForwarderRequest) {
 		}
 		r.Complete(false)
 		tc := gonet.NewTCPConn(&wq, ep)
-		ac := &agentConn{node, tc}
+		ac := &agentConn{node, tc, ep}
 		n.s.addIdleAgentConn(ac)
 		return
 	}
 
-	if destPort == 80 && fakeControl.Match(destIP) {
+	if fakeControl.Match(destIP) && (destPort == 80 || destPort == 443) {
 		r.Complete(false)
 		tc := gonet.NewTCPConn(&wq, ep)
 		context.AfterFunc(n.s.shutdownCtx, func() { tc.SetDeadline(time.Now()) })
+		// The control client's noise dialer forces an HTTPS (port 443) dial when
+		// it made a noise dial recently — e.g. an immediate re-login or profile
+		// switch; see controlhttp.Dialer.forceNoise443. Serve the test control
+		// over TLS on 443 too so that path reaches it. (The cert isn't
+		// validated: noise dials authenticate via the Noise handshake.)
+		var ln net.Listener = netutil.NewOneConnListener(tc, nil)
+		if destPort == 443 {
+			ln = netutil.NewOneConnListener(tls.Server(tc, n.s.controlTLS), nil)
+		}
 		hs := &http.Server{Handler: n.s.control}
 		n.s.wg.Go(func() {
-			hs.Serve(netutil.NewOneConnListener(tc, nil))
+			hs.Serve(ln)
 		})
 		return
 	}
@@ -413,12 +486,12 @@ func (n *network) acceptTCP(r *tcp.ForwarderRequest) {
 			return
 		}
 	}
-	if destPort == 443 && fakeLogCatcher.Match(destIP) {
+	if (destPort == 443 || destPort == 80) && fakeLogCatcher.Match(destIP) {
 		r.Complete(false)
 		tc := gonet.NewTCPConn(&wq, ep)
 		context.AfterFunc(n.s.shutdownCtx, func() { tc.SetDeadline(time.Now()) })
 		n.s.wg.Go(func() {
-			n.serveLogCatcherConn(clientRemoteIP, tc)
+			n.serveLogCatcherConn(clientRemoteIP, tc, destPort == 443)
 		})
 		return
 	}
@@ -438,7 +511,32 @@ func (n *network) acceptTCP(r *tcp.ForwarderRequest) {
 		r.Complete(false)
 		tc := gonet.NewTCPConn(&wq, ep)
 		context.AfterFunc(n.s.shutdownCtx, func() { tc.SetDeadline(time.Now()) })
+		if os.Getenv("VNET_TCP_DEBUG") == "1" {
+			go n.debugSampleTCPInfo(ep)
+		}
 		hs := &http.Server{Handler: n.s.fileServerHandler()}
+		n.s.wg.Go(func() {
+			hs.Serve(netutil.NewOneConnListener(tc, nil))
+		})
+		return
+	}
+
+	if destPort == 80 && fakeACME.Match(destIP) && n.s.fakeACME != nil {
+		r.Complete(false)
+		tc := gonet.NewTCPConn(&wq, ep)
+		context.AfterFunc(n.s.shutdownCtx, func() { tc.SetDeadline(time.Now()) })
+		hs := &http.Server{Handler: n.s.fakeACME}
+		n.s.wg.Go(func() {
+			hs.Serve(netutil.NewOneConnListener(tc, nil))
+		})
+		return
+	}
+
+	if destPort == upnpHTTPPort && destIP == n.lanIP4.Addr() && n.svcs.Contains(UPnP) {
+		r.Complete(false)
+		tc := gonet.NewTCPConn(&wq, ep)
+		context.AfterFunc(n.s.shutdownCtx, func() { tc.Close() })
+		hs := &http.Server{Handler: n.upnpHandler()}
 		n.s.wg.Go(func() {
 			hs.Serve(netutil.NewOneConnListener(tc, nil))
 		})
@@ -471,15 +569,18 @@ func (n *network) acceptTCP(r *tcp.ForwarderRequest) {
 	}
 }
 
-// serveLogCatchConn serves a TCP connection to "log.tailscale.com", speaking the
-// logtail/logcatcher protocol.
+// serveLogCatcherConn serves a TCP connection to "log.tailscale.com", speaking
+// the logtail/logcatcher protocol.
 //
-// We terminate TLS with an arbitrary cert; the client is configured to not
-// validate TLS certs for this hostname when running under these integration
-// tests.
-func (n *network) serveLogCatcherConn(clientRemoteIP netip.Addr, c net.Conn) {
-	tlsConfig := n.s.derps[0].tlsConfig // self-signed (stealing DERP's); test client configure to not check
-	tlsConn := tls.Server(c, tlsConfig)
+// With useTLS, it terminates TLS with an arbitrary cert; gokrazy guests are
+// built to not validate TLS certs for this hostname. Other guests cannot
+// trust that cert, so they are pointed at the plain-HTTP port instead via
+// TS_LOG_TARGET.
+func (n *network) serveLogCatcherConn(clientRemoteIP netip.Addr, c net.Conn, useTLS bool) {
+	if useTLS {
+		tlsConfig := n.s.derps[0].tlsConfig // self-signed (stealing DERP's)
+		c = tls.Server(c, tlsConfig)
+	}
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		all, _ := io.ReadAll(r.Body)
 		if r.Header.Get("Content-Encoding") == "zstd" {
@@ -508,12 +609,12 @@ func (n *network) serveLogCatcherConn(clientRemoteIP netip.Addr, c net.Conn) {
 			node.logCatcherWrites++
 			for _, lg := range logs {
 				tStr := lg.Logtail.Client_Time.Round(time.Millisecond).Format(time.RFC3339Nano)
-				fmt.Fprintf(&node.logBuf, "[%v] %s\n", tStr, lg.Text)
+				fmt.Fprintf(&node.logBuf, "[%v] %s\n", tStr, strings.TrimSuffix(lg.Text, "\n"))
 			}
 		}
 	})
 	hs := &http.Server{Handler: handler}
-	hs.Serve(netutil.NewOneConnListener(tlsConn, nil))
+	hs.Serve(netutil.NewOneConnListener(c, nil))
 }
 
 type EthernetPacket struct {
@@ -552,13 +653,9 @@ func (m MAC) HWAddr() net.HardwareAddr {
 	return net.HardwareAddr(m[:])
 }
 
+// String returns the mac address as "xx:xx:xx:xx:xx:xx".
 func (m MAC) String() string {
 	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5])
-}
-
-type portMapping struct {
-	dst    netip.AddrPort // LAN IP:port
-	expiry time.Time
 }
 
 // writerFunc is a function that writes an Ethernet frame to a connected client.
@@ -581,9 +678,9 @@ func (nw networkWriter) write(b []byte) {
 
 type network struct {
 	s                *Server
-	num              int // 1-based
-	mac              MAC // of router
-	portmap          bool
+	num              int                     // 1-based
+	mac              MAC                     // of router
+	svcs             set.Set[NetworkService] // services the router offers (NAT-PMP, PCP, ...)
 	lanInterfaceID   int
 	wanInterfaceID   int
 	v4               bool                 // network supports IPv4
@@ -595,6 +692,7 @@ type network struct {
 	blackholeControl bool                 // blackhole control connectivity
 	latency          time.Duration        // latency applied to interface writes
 	lossRate         float64              // probability of dropping a packet (0.0 to 1.0)
+	portMapLifetime  time.Duration        // max NAT-PMP/PCP mapping lifetime, if non-zero
 	nodesByIP4       map[netip.Addr]*node // by LAN IPv4
 	nodesByMAC       map[MAC]*node
 	logf             func(format string, args ...any)
@@ -605,7 +703,7 @@ type network struct {
 	natStyle    syncs.AtomicValue[NAT]
 	natMu       sync.Mutex // held while using + changing natTable
 	natTable    NATTable
-	portMap     map[netip.AddrPort]portMapping    // WAN ip:port -> LAN ip:port
+	portMap     map[netip.AddrPort]PortMapping    // WAN ip:port -> LAN ip:port
 	portMapFlow map[portmapFlowKey]netip.AddrPort // (lanAP, peerWANAP) -> portmapped wanAP
 
 	macMu     sync.Mutex
@@ -617,6 +715,12 @@ type network struct {
 
 	blackholeMu  sync.Mutex
 	blackholeMap map[netip.Addr]netip.Addr // blackholeMap contains address pairs for dropping traffic (in either direction)
+
+	// raStopMu guards raStopped and serializes with the unsolicited RA
+	// goroutine's send so that StopUnsolicitedRAsForTest can deterministically
+	// silence the background traffic.
+	raStopMu  sync.Mutex
+	raStopped bool
 }
 
 // registerWriter registers a client address with a MAC address.
@@ -765,7 +869,7 @@ type derpServer struct {
 // want to exercise sha256-raw cert pinning can read the certSHA256Hex via
 // [Server.DERPCertSHA256Hex].
 func newDERPServer(hostname string) *derpServer {
-	tlsConfig, certHex := selfSignedDERPCert(hostname)
+	tlsConfig, certHex := selfSignedCert(hostname)
 	ds := &derpServer{
 		srv:           derpserver.New(key.NewNode(), logger.Discard),
 		tlsConfig:     tlsConfig,
@@ -779,10 +883,10 @@ func newDERPServer(hostname string) *derpServer {
 	return ds
 }
 
-// selfSignedDERPCert builds a self-signed ECDSA P-256 cert valid for hostname
-// and returns a *tls.Config that serves it, along with the SHA-256 hex digest
-// of the cert's DER bytes.
-func selfSignedDERPCert(hostname string) (*tls.Config, string) {
+// selfSignedCert builds a self-signed ECDSA P-256 cert valid for hostname and
+// returns a *tls.Config that serves it, along with the SHA-256 hex digest of
+// the cert's DER bytes (used by DERP for sha256-raw cert pinning).
+func selfSignedCert(hostname string) (*tls.Config, string) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
 	if err != nil {
 		panic(fmt.Sprintf("vnet: generating DERP cert key: %v", err))
@@ -829,13 +933,23 @@ type Server struct {
 	networks     set.Set[*network]
 	networkByWAN *bart.Table[*network]
 
-	control    *testcontrol.Server
+	control *testcontrol.Server
+	// controlTLS is a self-signed cert for serving the test control over HTTPS
+	// (port 443) in addition to plaintext HTTP. The control client does not
+	// validate this cert (noise dials authenticate via the Noise handshake, not
+	// the outer TLS); it exists only so the forced-443 dial path has a TLS peer.
+	controlTLS *tls.Config
 	derps      []*derpServer
+	fakeACME   *acmetest.Server
 	pcapWriter *pcapWriter
 
-	// writeMu serializes all writes to VM clients.
-	writeMu sync.Mutex
-	scratch []byte
+	// vmWriteState holds per-VM-connection write state, serializing
+	// writes of length-prefixed frames so concurrent writers can't
+	// interleave them mid-frame. It is deliberately per-connection
+	// rather than one global lock: a VM that is slow to drain its
+	// socket (common on contended CI hosts) must not stall writes to
+	// every other VM on the server.
+	vmWriteState syncs.Map[*net.UnixConn, *vmWriteState]
 
 	mu              sync.Mutex
 	agentConnWaiter map[*node]chan<- struct{} // signaled after added to set
@@ -845,6 +959,7 @@ type Server struct {
 
 	cloudInitData map[int]*CloudInitData // node num → cloud-init config
 	fileContents  map[string][]byte      // filename → file bytes
+	dnsTXTRecords map[string][]string
 
 	// onDHCPEvent, if non-nil, is called when DHCP messages are processed.
 	// Parameters are: source MAC, node number, DHCP message type, assigned IP.
@@ -875,8 +990,11 @@ func (s *Server) SetDHCPCallback(fn func(MAC, int, layers.DHCPMsgType, netip.Add
 // hostname verification succeeds for tests that pin via sha256-raw.
 var derpHostnames = []string{"derp1.tailscale", "derp2.tailscale"}
 
+// controlHostname is the hostname the fake control server is reached at.
+const controlHostname = "control.tailscale"
+
 var derpMap = &tailcfg.DERPMap{
-	Regions: map[int]*tailcfg.DERPRegion{
+	Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 		1: {
 			RegionID:   1,
 			RegionCode: "atlantis",
@@ -919,17 +1037,29 @@ func New(c *Config) (*Server, error) {
 		shutdownCancel: cancel,
 
 		control: &testcontrol.Server{
-			DERPMap:         derpMap,
-			ExplicitBaseURL: "http://control.tailscale",
+			DERPMap:             derpMap,
+			ExplicitBaseURL:     "http://" + controlHostname,
+			OverrideDisableUPnP: true,
 		},
+		fakeACME: acmetest.New("http://acme.example"),
 
 		blendReality: c.blendReality,
 		derpIPs:      set.Of[netip.Addr](),
 
-		nodeByMAC:    map[MAC]*node{},
-		networkByWAN: &bart.Table[*network]{},
-		networks:     set.Of[*network](),
+		nodeByMAC:     map[MAC]*node{},
+		networkByWAN:  &bart.Table[*network]{},
+		networks:      set.Of[*network](),
+		dnsTXTRecords: map[string][]string{},
 	}
+	s.control.OnSetDNS = func(req *tailcfg.SetDNSRequest) error {
+		s.setDNSRecord(req.Name, req.Value)
+		return nil
+	}
+	s.fakeACME.LookupTXT = s.lookupTXT
+	// Keep issuance pending long enough for `tailscale cert` to print the
+	// cert-pending health warning the ACME vmtest watches for.
+	s.fakeACME.ValidationDelay = 3 * time.Second
+	s.controlTLS, _ = selfSignedCert(controlHostname)
 	for _, host := range derpHostnames {
 		s.derps = append(s.derps, newDERPServer(host))
 	}
@@ -966,6 +1096,28 @@ func (s *Server) DERPHostname(idx int) string {
 // "sha256-raw:<hex>". idx must be 0 or 1.
 func (s *Server) DERPCertSHA256Hex(idx int) string {
 	return s.derps[idx].certSHA256Hex
+}
+
+// FakeACMEDirectoryURL returns the directory URL for vnet's in-process ACME CA.
+func (s *Server) FakeACMEDirectoryURL() string {
+	return s.fakeACME.DirectoryURL()
+}
+
+// FakeACMERootPEM returns the PEM-encoded root certificate for vnet's fake ACME CA.
+func (s *Server) FakeACMERootPEM() []byte {
+	return s.fakeACME.RootPEM()
+}
+
+func (s *Server) setDNSRecord(name, value string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dnsTXTRecords[name] = append(s.dnsTXTRecords[name], value)
+}
+
+func (s *Server) lookupTXT(name string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.dnsTXTRecords[name]...)
 }
 
 // CloudInitData holds the cloud-init configuration for a node.
@@ -1059,6 +1211,10 @@ func (s *Server) Close() {
 		s.pcapWriter.Close()
 	}
 	s.wg.Wait()
+
+	for n := range s.networks {
+		n.ns.Close()
+	}
 }
 
 // AwaitFirstPacket waits until the first ethernet frame is received from the
@@ -1080,6 +1236,18 @@ func (s *Server) AwaitFirstPacket(ctx context.Context, mac MAC) error {
 // MACs returns the MAC addresses of the configured nodes.
 func (s *Server) MACs() iter.Seq[MAC] {
 	return maps.Keys(s.nodeByMAC)
+}
+
+// StopUnsolicitedRAsForTest stops all networks from sending periodic
+// unsolicited IPv6 Router Advertisements. It blocks until any in-progress
+// send has finished, so callers may safely register sinks afterwards
+// without races against background RA traffic.
+func (s *Server) StopUnsolicitedRAsForTest() {
+	for n := range s.networks {
+		n.raStopMu.Lock()
+		n.raStopped = true
+		n.raStopMu.Unlock()
+	}
 }
 
 func (s *Server) RegisterSinkForTest(mac MAC, fn func(eth []byte)) {
@@ -1106,22 +1274,31 @@ const (
 	ProtocolUnixDGRAM // for macOS Virtualization.Framework and VZFileHandleNetworkDeviceAttachment
 )
 
-func (s *Server) writeEthernetFrameToVM(c vmClient, ethPkt []byte, interfaceID int) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+// vmWriteState is a VM connection's write serialization state.
+// See the Server.vmWriteState field comment.
+type vmWriteState struct {
+	mu      sync.Mutex
+	scratch []byte // length-prefixed frame being written; owned by mu
+}
 
+func (s *Server) writeEthernetFrameToVM(c vmClient, ethPkt []byte, interfaceID int) {
 	if ethPkt == nil {
 		return
 	}
 	switch c.proto() {
 	case ProtocolQEMU:
-		s.scratch = binary.BigEndian.AppendUint32(s.scratch[:0], uint32(len(ethPkt)))
-		s.scratch = append(s.scratch, ethPkt...)
-		if _, err := c.uc.Write(s.scratch); err != nil {
+		ws, _ := s.vmWriteState.LoadOrInit(c.uc, func() *vmWriteState { return new(vmWriteState) })
+		ws.mu.Lock()
+		ws.scratch = binary.BigEndian.AppendUint32(ws.scratch[:0], uint32(len(ethPkt)))
+		ws.scratch = append(ws.scratch, ethPkt...)
+		_, err := c.uc.Write(ws.scratch)
+		ws.mu.Unlock()
+		if err != nil {
 			s.logf("Write pkt: %v", err)
 		}
 
 	case ProtocolUnixDGRAM:
+		// Datagram writes are atomic; no locking needed.
 		if _, err := c.uc.WriteToUnix(ethPkt, c.raddr); err != nil {
 			s.logf("Write pkt : %v", err)
 			return
@@ -1178,6 +1355,15 @@ func (s *Server) ServeUnixConn(uc *net.UnixConn, proto Protocol) {
 	})
 	s.logf("Got conn %T %p", uc, uc)
 	defer uc.Close()
+
+	// Enlarge the socket buffers (best effort; the kernel caps these at
+	// net.core.{w,r}mem_max). The write buffer sits between vnet and a
+	// QEMU process that may be slow to drain on a contended host; the
+	// deeper it is, the more of a TCP flow's in-flight data queues here
+	// (lossless backpressure) instead of overrunning the guest's virtio
+	// RX ring and getting dropped.
+	uc.SetWriteBuffer(4 << 20)
+	uc.SetReadBuffer(4 << 20)
 
 	buf := make([]byte, 16<<10)
 	didReg := map[MAC]bool{}
@@ -1710,8 +1896,8 @@ func (n *network) HandleEthernetPacketForRouter(ep EthernetPacket) {
 		return
 	}
 
-	if toForward && n.s.shouldInterceptTCP(packet) {
-		if (flow.dst.Is4() && n.breakWAN4) ||
+	if n.shouldInterceptTCP(packet) {
+		if (toForward && flow.dst.Is4() && n.breakWAN4) ||
 			(n.blackholeControl && fakeControl.Match(flow.dst)) {
 			// Blackhole the packet.
 			return
@@ -1869,8 +2055,8 @@ func (n *network) handleUDPPacketForRouter(ep EthernetPacket, udp *layers.UDP, t
 		return
 	}
 
-	if dstIP == n.lanIP4.Addr() && isNATPMP(udp) {
-		n.handleNATPMPRequest(UDPPacket{
+	if dstIP == n.lanIP4.Addr() && udp.DstPort == pxpPort && len(udp.Payload) >= 2 { // TODO(fmarier): support IPv6 PCP
+		n.handlePxPRequest(UDPPacket{
 			Src:     netip.AddrPortFrom(srcIP, uint16(udp.SrcPort)),
 			Dst:     netip.AddrPortFrom(dstIP, uint16(udp.DstPort)),
 			Payload: udp.Payload,
@@ -1929,10 +2115,12 @@ func (n *network) handleUDPPacketForRouter(ep EthernetPacket, udp *layers.UDP, t
 		return
 	}
 
-	if udp.DstPort == pcpPort || udp.DstPort == ssdpPort {
-		// We handle NAT-PMP, but not these yet.
-		// TODO(bradfitz): handle? marginal utility so far.
-		// Don't log about them being unknown.
+	if dstIP == n.lanIP4.Addr() && udp.DstPort == ssdpPort {
+		n.handleSSDPRequest(UDPPacket{
+			Src:     netip.AddrPortFrom(srcIP, uint16(udp.SrcPort)),
+			Dst:     netip.AddrPortFrom(dstIP, uint16(udp.DstPort)),
+			Payload: udp.Payload,
+		})
 		return
 	}
 
@@ -2015,6 +2203,15 @@ func (n *network) handleIPv6RouterSolicitation(ep EthernetPacket, _ *layers.ICMP
 func (n *network) startUnsolicitedRAs() {
 	n.s.wg.Go(func() {
 		send := func() {
+			// Hold raStopMu across the writeEth so that
+			// StopUnsolicitedRAsForTest can synchronize with any
+			// in-progress send: once StopUnsolicitedRAsForTest returns,
+			// no further unsolicited RAs will be delivered to writers.
+			n.raStopMu.Lock()
+			defer n.raStopMu.Unlock()
+			if n.raStopped {
+				return
+			}
 			pkt, err := n.buildIPv6RouterAdvertisement(macAllNodes, ipv6AllNodes)
 			if err != nil {
 				n.logf("building unsolicited RA: %v", err)
@@ -2251,7 +2448,7 @@ func isMDNSQuery(pkt gopacket.Packet) bool {
 	return ok && udp.SrcPort == 5353 && udp.DstPort == 5353
 }
 
-func (s *Server) shouldInterceptTCP(pkt gopacket.Packet) bool {
+func (n *network) shouldInterceptTCP(pkt gopacket.Packet) bool {
 	tcp, ok := pkt.Layer(layers.LayerTypeTCP).(*layers.TCP)
 	if !ok {
 		return false
@@ -2270,20 +2467,23 @@ func (s *Server) shouldInterceptTCP(pkt gopacket.Packet) bool {
 	}
 
 	if tcp.DstPort == 80 || tcp.DstPort == 443 {
-		for _, v := range []virtualIP{fakeControl, fakeDERP1, fakeDERP2, fakeLogCatcher, fakeCloudInit, fakeFiles} {
+		for _, v := range []virtualIP{fakeControl, fakeDERP1, fakeDERP2, fakeLogCatcher, fakeCloudInit, fakeFiles, fakeACME} {
 			if v.Match(flow.dst) {
 				return true
 			}
 		}
 		if fakeProxyControlplane.Match(flow.dst) {
-			return s.blendReality
+			return n.s.blendReality
 		}
-		if s.derpIPs.Contains(flow.dst) {
+		if n.s.derpIPs.Contains(flow.dst) {
 			return true
 		}
 	}
 	if tcp.DstPort == TestDriverPort && fakeTestAgent.Match(flow.dst) {
 		// Connection from cmd/tta.
+		return true
+	}
+	if tcp.DstPort == upnpHTTPPort && flow.dst == n.lanIP4.Addr() {
 		return true
 	}
 	return false
@@ -2318,16 +2518,12 @@ func isDNSRequest(pkt gopacket.Packet) bool {
 	if !ok {
 		return false
 	}
-	if !fakeDNS.Match(f.dst) {
+	if !fakeDNS.Match(f.dst) && !fakeSplitDNS.Match(f.dst) {
 		// TODO(bradfitz): maybe support configs where DNS is local in the LAN
 		return false
 	}
 	dns, ok := pkt.Layer(layers.LayerTypeDNS).(*layers.DNS)
 	return ok && dns.QR == false && len(dns.Questions) > 0
-}
-
-func isNATPMP(udp *layers.UDP) bool {
-	return udp.DstPort == 5351 && len(udp.Payload) > 0 && udp.Payload[0] == 0 // version 0, not 2 for PCP
 }
 
 func makeSTUNReply(req UDPPacket) (res UDPPacket, ok bool) {
@@ -2367,6 +2563,10 @@ func (s *Server) createDNSResponse(pkt gopacket.Packet) ([]byte, error) {
 		ResponseCode: layers.DNSResponseCodeNoErr,
 	}
 
+	// Which of the two fake DNS servers was addressed; they serve disjoint
+	// name sets. See [splitDNSZone].
+	toSplitDNS := fakeSplitDNS.Match(flow.dst)
+
 	var names []string
 	for _, q := range dnsLayer.Questions {
 		response.QDCount++
@@ -2384,6 +2584,25 @@ func (s *Server) createDNSResponse(pkt gopacket.Packet) ([]byte, error) {
 			continue
 		}
 
+		if toSplitDNS {
+			if string(q.Name) == SplitDNSRefusedName {
+				response.ResponseCode = layers.DNSResponseCodeRefused
+				continue
+			}
+			// The secondary server serves only its own zone, and only A records.
+			if addr, ok := splitDNSZone[string(q.Name)]; ok && q.Type == layers.DNSTypeA {
+				response.ANCount++
+				response.Answers = append(response.Answers, layers.DNSResourceRecord{
+					Name:  q.Name,
+					Type:  q.Type,
+					Class: q.Class,
+					IP:    addr.AsSlice(),
+					TTL:   60,
+				})
+			}
+			continue
+		}
+
 		if q.Type == layers.DNSTypeA || q.Type == layers.DNSTypeAAAA {
 			if v, ok := vips[string(q.Name)]; ok {
 				ip := v.v4
@@ -2396,6 +2615,17 @@ func (s *Server) createDNSResponse(pkt gopacket.Packet) ([]byte, error) {
 					Type:  q.Type,
 					Class: q.Class,
 					IP:    ip.AsSlice(),
+					TTL:   60,
+				})
+			}
+		} else if q.Type == layers.DNSTypeTXT {
+			for _, txt := range s.lookupTXT(string(q.Name)) {
+				response.ANCount++
+				response.Answers = append(response.Answers, layers.DNSResourceRecord{
+					Name:  q.Name,
+					Type:  q.Type,
+					Class: q.Class,
+					TXTs:  [][]byte{[]byte(txt)},
 					TTL:   60,
 				})
 			}
@@ -2479,7 +2709,7 @@ func (n *network) doNATIn(src, dst netip.AddrPort) (newDst netip.AddrPort) {
 
 	// First see if there's a port mapping, before doing NAT.
 	if lanAP, ok := n.portMap[dst]; ok {
-		if now.Before(lanAP.expiry) {
+		if now.Before(lanAP.ExpiresAt) {
 			mak.Set(&n.portMapFlow, portmapFlowKey{
 				peerWAN: src,
 				lanAP:   lanAP.dst,
@@ -2502,51 +2732,6 @@ func (n *network) doNATIn(src, dst netip.AddrPort) (newDst netip.AddrPort) {
 func (n *network) IsPublicPortUsed(ap netip.AddrPort) bool {
 	_, ok := n.portMap[ap]
 	return ok
-}
-
-func (n *network) doPortMap(src netip.Addr, dstLANPort, wantExtPort uint16, sec int) (gotPort uint16, ok bool) {
-	n.natMu.Lock()
-	defer n.natMu.Unlock()
-
-	if !n.portmap {
-		return 0, false
-	}
-
-	wanAP := netip.AddrPortFrom(n.wanIP4, wantExtPort)
-	dst := netip.AddrPortFrom(src, dstLANPort)
-
-	if sec == 0 {
-		lanAP, ok := n.portMap[wanAP]
-		if ok && lanAP.dst.Addr() == src {
-			delete(n.portMap, wanAP)
-		}
-		return 0, false
-	}
-
-	// See if they already have a mapping and extend expiry if so.
-	for k, v := range n.portMap {
-		if v.dst == dst {
-			n.portMap[k] = portMapping{
-				dst:    dst,
-				expiry: time.Now().Add(time.Duration(sec) * time.Second),
-			}
-			return k.Port(), true
-		}
-	}
-
-	for range 20_000 {
-		if wanAP.Port() > 0 && !n.natTable.IsPublicPortUsed(wanAP) {
-			mak.Set(&n.portMap, wanAP, portMapping{
-				dst:    dst,
-				expiry: time.Now().Add(time.Duration(sec) * time.Second),
-			})
-			n.logf("vnet: allocated NAT mapping from %v to %v", wanAP, dst)
-			return wanAP.Port(), true
-		}
-		wantExtPort = rand.N(uint16(32<<10)) + 32<<10
-		wanAP = netip.AddrPortFrom(n.wanIP4, wantExtPort)
-	}
-	return 0, false
 }
 
 func (n *network) createARPResponse(pkt gopacket.Packet) ([]byte, error) {
@@ -2598,69 +2783,6 @@ func (n *network) createARPResponse(pkt gopacket.Packet) ([]byte, error) {
 	return buffer.Bytes(), nil
 }
 
-func (n *network) handleNATPMPRequest(req UDPPacket) {
-	if !n.portmap {
-		return
-	}
-	if string(req.Payload) == "\x00\x00" {
-		// https://www.rfc-editor.org/rfc/rfc6886#section-3.2
-
-		res := make([]byte, 0, 12)
-		res = append(res,
-			0,    // version 0 (NAT-PMP)
-			128,  // response to op 0 (128+0)
-			0, 0, // result code success
-		)
-		res = binary.BigEndian.AppendUint32(res, uint32(time.Now().Unix()))
-		wan4 := n.wanIP4.As4()
-		res = append(res, wan4[:]...)
-		n.WriteUDPPacketNoNAT(UDPPacket{
-			Src:     req.Dst,
-			Dst:     req.Src,
-			Payload: res,
-		})
-		return
-	}
-
-	// Map UDP request
-	if len(req.Payload) == 12 && req.Payload[0] == 0 && req.Payload[1] == 1 {
-		// https://www.rfc-editor.org/rfc/rfc6886#section-3.3
-		// "00 01 00 00 ed 40 00 00 00 00 1c 20" =>
-		//   00 ver
-		//   01 op=map UDP
-		//   00 00 reserved  (0 in request; in response, this is the result code)
-		//   ed 40 internal port 60736
-		//   00 00 suggested external port
-		//   00 00 1c 20 suggested lifetime in seconds (7200 sec = 2 hours)
-		internalPort := binary.BigEndian.Uint16(req.Payload[4:6])
-		wantExtPort := binary.BigEndian.Uint16(req.Payload[6:8])
-		lifetimeSec := binary.BigEndian.Uint32(req.Payload[8:12])
-		gotPort, ok := n.doPortMap(req.Src.Addr(), internalPort, wantExtPort, int(lifetimeSec))
-		if !ok {
-			n.logf("NAT-PMP map request for %v:%d failed", req.Src.Addr(), internalPort)
-			return
-		}
-		res := make([]byte, 0, 16)
-		res = append(res,
-			0,     // version 0 (NAT-PMP)
-			1+128, // response to op 1
-			0, 0,  // result code success
-		)
-		res = binary.BigEndian.AppendUint32(res, uint32(time.Now().Unix()))
-		res = binary.BigEndian.AppendUint16(res, internalPort)
-		res = binary.BigEndian.AppendUint16(res, gotPort)
-		res = binary.BigEndian.AppendUint32(res, lifetimeSec)
-		n.WriteUDPPacketNoNAT(UDPPacket{
-			Src:     req.Dst,
-			Dst:     req.Src,
-			Payload: res,
-		})
-		return
-	}
-
-	n.logf("TODO: handle NAT-PMP packet % 02x", req.Payload)
-}
-
 // UDPPacket is a UDP packet.
 //
 // For the purposes of this project, a UDP packet
@@ -2694,6 +2816,7 @@ func (s *Server) WriteStartingBanner(w io.Writer) {
 type agentConn struct {
 	node *node
 	tc   *gonet.TCPConn
+	ep   tcpip.Endpoint
 }
 
 func (s *Server) addIdleAgentConn(ac *agentConn) {
@@ -2712,7 +2835,7 @@ func (s *Server) addIdleAgentConn(ac *agentConn) {
 	}
 }
 
-func (s *Server) takeAgentConn(ctx context.Context, n *node) (_ *agentConn, ok bool) {
+func (s *Server) takeAgentConn(ctx context.Context, n *node) (*agentConn, error) {
 	const debug = false
 	// stuckThreshold is how long we wait before deciding the agent is slow
 	// enough to warrant a log line. Below this we stay quiet because, in
@@ -2727,7 +2850,7 @@ func (s *Server) takeAgentConn(ctx context.Context, n *node) (_ *agentConn, ok b
 			if debug {
 				log.Printf("takeAgentConn: got agent conn for %v", n.mac)
 			}
-			return ac, true
+			return ac, nil
 		}
 		if debug && miss > 0 {
 			log.Printf("takeAgentConnOne: missed %d times for %v", miss, n.mac)
@@ -2746,7 +2869,9 @@ func (s *Server) takeAgentConn(ctx context.Context, n *node) (_ *agentConn, ok b
 		}
 		select {
 		case <-ctx.Done():
-			return nil, false
+			return nil, ctx.Err()
+		case <-s.shutdownCtx.Done():
+			return nil, errors.New("takeAgentConn: server shut down while waiting for agent conn")
 		case <-ready:
 		case <-time.After(time.Second):
 			// Try again regularly anyway, in case we have multiple clients
@@ -2764,18 +2889,25 @@ func (s *Server) takeAgentConnOne(n *node) (ac *agentConn, miss int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for ac := range s.agentConns {
-		if ac.node == n {
-			s.agentConns.Delete(ac)
-			return ac, 0
+		if ac.node != n {
+			miss++
+			continue
 		}
-		miss++
+		s.agentConns.Delete(ac)
+		if st := tcp.EndpointState(ac.ep.State()); st != tcp.StateEstablished {
+			log.Printf("takeAgentConn: discarding idle agent conn for %v that the agent already closed (state %v)", n.mac, st)
+			ac.tc.Close()
+			continue
+		}
+		return ac, 0
 	}
 	return nil, miss
 }
 
 type NodeAgentClient struct {
 	*local.Client
-	HTTPClient *http.Client
+	HTTPClient     *http.Client
+	localTransport *http.Transport // transport backing local.Client
 }
 
 func (s *Server) NodeAgentDialer(n *Node) netx.DialFunc {
@@ -2786,9 +2918,9 @@ func (s *Server) NodeAgentDialer(n *Node) netx.DialFunc {
 		return d
 	}
 	d := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		ac, ok := s.takeAgentConn(ctx, n.n)
-		if !ok {
-			return nil, ctx.Err()
+		ac, err := s.takeAgentConn(ctx, n.n)
+		if err != nil {
+			return nil, err
 		}
 		return ac.tc, nil
 	}
@@ -2796,19 +2928,44 @@ func (s *Server) NodeAgentDialer(n *Node) netx.DialFunc {
 	return d
 }
 
+// NodeLogs returns the tailscaled log lines that node n has uploaded so far
+// to the fake log.tailscale.com log catcher, one line per entry, each
+// prefixed with the client's timestamp. It returns the empty string if the
+// node has not been started under this server or has uploaded nothing.
+func (s *Server) NodeLogs(n *Node) string {
+	if n == nil || n.n == nil {
+		return ""
+	}
+	n.n.logMu.Lock()
+	defer n.n.logMu.Unlock()
+	return n.n.logBuf.String()
+}
+
 func (s *Server) NodeAgentClient(n *Node) *NodeAgentClient {
 	d := s.NodeAgentDialer(n)
+	localTransport := &http.Transport{DialContext: d}
 	return &NodeAgentClient{
 		Client: &local.Client{
 			UseSocketOnly: true,
 			OmitAuth:      true,
 			Dial:          d,
+			Transport:     localTransport,
 		},
 		HTTPClient: &http.Client{
 			Transport: &http.Transport{
 				DialContext: d,
 			},
 		},
+		localTransport: localTransport,
+	}
+}
+
+// CloseIdleConnections closes idle connections in both the local.Client and
+// HTTPClient transports. This helps facilitate cases where a link has changed
+// in a test.
+func (c *NodeAgentClient) CloseIdleConnections() {
+	if c.localTransport != nil {
+		c.localTransport.CloseIdleConnections()
 	}
 }
 

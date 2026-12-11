@@ -8,33 +8,38 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"go.uber.org/zap"
-	"golang.org/x/time/rate"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"tailscale.com/client/tailscale/v2"
 
 	"tailscale.com/ipn"
 	tsoperator "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler/proxyclass"
+	"tailscale.com/k8s-operator/reconciler/staticendpoints"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/k8s-proxy/conf"
 	"tailscale.com/kube/kubetypes"
@@ -610,8 +615,8 @@ func TestProxyGroupWithStaticEndpoints(t *testing.T) {
 					Conditions: []metav1.Condition{{
 						Type:               string(tsapi.ProxyClassReady),
 						Status:             metav1.ConditionTrue,
-						Reason:             reasonProxyClassValid,
-						Message:            reasonProxyClassValid,
+						Reason:             proxyclass.ReasonProxyClassValid,
+						Message:            proxyclass.ReasonProxyClassValid,
 						LastTransitionTime: metav1.Time{Time: cl.Now().Truncate(time.Second)},
 					}},
 				},
@@ -641,12 +646,11 @@ func TestProxyGroupWithStaticEndpoints(t *testing.T) {
 				tsFirewallMode:    "auto",
 				defaultProxyClass: "default-pc",
 
-				Client:            fc,
-				clients:           tsclient.NewProvider(tsClient),
-				recorder:          fr,
-				clock:             cl,
-				authKeyRateLimits: make(map[string]*rate.Limiter),
-				authKeyReissuing:  make(map[string]bool),
+				Client:   fc,
+				clients:  tsclient.NewProvider(tsClient),
+				recorder: fr,
+				clock:    cl,
+				reissuer: tailscaled.NewReissuer(),
 			}
 
 			for i, r := range tt.reconciles {
@@ -719,8 +723,8 @@ func TestProxyGroupWithStaticEndpoints(t *testing.T) {
 								t.Fatalf("could not unmarshal config from secret data for replica %d", j)
 							}
 
-							if len(config.StaticEndpoints) > staticEndpointsMaxAddrs {
-								t.Fatalf("expected %d StaticEndpoints in config Secret, but got %d for replica %d. Found Static Endpoints: %v", staticEndpointsMaxAddrs, len(config.StaticEndpoints), j, config.StaticEndpoints)
+							if len(config.StaticEndpoints) > staticendpoints.MaxAddrs {
+								t.Fatalf("expected %d StaticEndpoints in config Secret, but got %d for replica %d. Found Static Endpoints: %v", staticendpoints.MaxAddrs, len(config.StaticEndpoints), j, config.StaticEndpoints)
 							}
 
 							for _, e := range config.StaticEndpoints {
@@ -786,13 +790,12 @@ func TestProxyGroupWithStaticEndpoints(t *testing.T) {
 					tsFirewallMode:    "auto",
 					defaultProxyClass: "default-pc",
 
-					Client:            fc,
-					clients:           tsclient.NewProvider(tsClient),
-					recorder:          fr,
-					log:               zl.Sugar().With("TestName", tt.name).With("Reconcile", "cleanup"),
-					clock:             cl,
-					authKeyRateLimits: make(map[string]*rate.Limiter),
-					authKeyReissuing:  make(map[string]bool),
+					Client:   fc,
+					clients:  tsclient.NewProvider(tsClient),
+					recorder: fr,
+					log:      zl.Sugar().With("TestName", tt.name).With("Reconcile", "cleanup"),
+					clock:    cl,
+					reissuer: tailscaled.NewReissuer(),
 				}
 
 				if err := fc.Delete(t.Context(), pg); err != nil {
@@ -811,7 +814,7 @@ func TestProxyGroupWithStaticEndpoints(t *testing.T) {
 	}
 }
 
-// TestFindStaticEndpointsStableOrder verifies that findStaticEndpoints returns
+// TestFindStaticEndpointsStableOrder verifies that staticendpoints.FindEndpoints returns
 // the existing endpoint order from the config Secret when the resulting set of
 // addresses is unchanged. nodes.Items from r.List is not order-stable across
 // calls, so without this guarantee the slice can permute on each reconcile,
@@ -838,7 +841,7 @@ func TestFindStaticEndpointsStableOrder(t *testing.T) {
 
 	// Existing config Secret already pins the order [B, A]. The fake client
 	// lists nodes in name order ([node-a, node-b]) so without the stable-order
-	// guard findStaticEndpoints would return [A, B], differing from currAddrs
+	// guard FindEndpoints would return [A, B], differing from currAddrs
 	// and causing a spurious Secret rewrite.
 	currAddrs := []netip.AddrPort{
 		netip.MustParseAddrPort(addrB + ":30001"),
@@ -875,23 +878,22 @@ func TestFindStaticEndpointsStableOrder(t *testing.T) {
 		Build()
 
 	zl, _ := zap.NewDevelopment()
-	r := &ProxyGroupReconciler{Client: fc}
 
-	got, err := r.findStaticEndpoints(t.Context(), existingSecret, pc, port, zl.Sugar())
+	got, err := staticendpoints.FindEndpoints(t.Context(), fc, staticEndpointsFromConfigSecret(existingSecret, zl.Sugar()), pc, port, zl.Sugar())
 	if err != nil {
-		t.Fatalf("findStaticEndpoints: %v", err)
+		t.Fatalf("FindEndpoints: %v", err)
 	}
 	if !slices.Equal(got, currAddrs) {
-		t.Errorf("findStaticEndpoints returned %v, want %v (order must match currAddrs to avoid reconcile churn)", got, currAddrs)
+		t.Errorf("FindEndpoints returned %v, want %v (order must match currAddrs to avoid reconcile churn)", got, currAddrs)
 	}
 
 	// Repeat to confirm the result is stable across calls.
-	got2, err := r.findStaticEndpoints(t.Context(), existingSecret, pc, port, zl.Sugar())
+	got2, err := staticendpoints.FindEndpoints(t.Context(), fc, staticEndpointsFromConfigSecret(existingSecret, zl.Sugar()), pc, port, zl.Sugar())
 	if err != nil {
-		t.Fatalf("findStaticEndpoints (2nd call): %v", err)
+		t.Fatalf("FindEndpoints (2nd call): %v", err)
 	}
 	if !slices.Equal(got, got2) {
-		t.Errorf("findStaticEndpoints not stable across calls: first=%v second=%v", got, got2)
+		t.Errorf("FindEndpoints not stable across calls: first=%v second=%v", got, got2)
 	}
 }
 
@@ -933,16 +935,15 @@ func TestProxyGroup(t *testing.T) {
 		tsFirewallMode:    "auto",
 		defaultProxyClass: "default-pc",
 
-		Client:            fc,
-		clients:           tsclient.NewProvider(tsClient),
-		recorder:          fr,
-		log:               zl.Sugar(),
-		clock:             cl,
-		authKeyRateLimits: make(map[string]*rate.Limiter),
-		authKeyReissuing:  make(map[string]bool),
+		Client:   fc,
+		clients:  tsclient.NewProvider(tsClient),
+		recorder: fr,
+		log:      zl.Sugar(),
+		clock:    cl,
+		reissuer: tailscaled.NewReissuer(),
 	}
 
-	crd := &apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: serviceMonitorCRD}}
+	crd := &apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: tailscaled.ServiceMonitorCRD}}
 	opts := configOpts{
 		proxyType:          "proxygroup",
 		stsName:            pg.Name,
@@ -968,8 +969,8 @@ func TestProxyGroup(t *testing.T) {
 			Conditions: []metav1.Condition{{
 				Type:               string(tsapi.ProxyClassReady),
 				Status:             metav1.ConditionTrue,
-				Reason:             reasonProxyClassValid,
-				Message:            reasonProxyClassValid,
+				Reason:             proxyclass.ReasonProxyClassValid,
+				Message:            proxyclass.ReasonProxyClassValid,
 				LastTransitionTime: metav1.Time{Time: cl.Now().Truncate(time.Second)},
 			}},
 		}
@@ -1055,6 +1056,7 @@ func TestProxyGroup(t *testing.T) {
 	})
 
 	t.Run("scale_down_to_1", func(t *testing.T) {
+		setUnreportedDevice(t, fc, tsClient, pgStateSecretName(pg.Name, 2), "unreported-2")
 		pg.Spec.Replicas = new(int32(1))
 		mustUpdate(t, fc, "", pg.Name, func(p *tsapi.ProxyGroup) {
 			p.Spec = pg.Spec
@@ -1090,6 +1092,7 @@ func TestProxyGroup(t *testing.T) {
 	})
 
 	t.Run("delete_and_cleanup", func(t *testing.T) {
+		setUnreportedDevice(t, fc, tsClient, pgStateSecretName(pg.Name, 0), "unreported-0")
 		if err := fc.Delete(t.Context(), pg); err != nil {
 			t.Fatal(err)
 		}
@@ -1102,13 +1105,364 @@ func TestProxyGroup(t *testing.T) {
 		}
 		// 2 nodes should get deleted as part of the scale down, and then finally
 		// the first node gets deleted with the ProxyGroup cleanup.
-		if diff := cmp.Diff(tsClient.deleted, []string{"nodeid-1", "nodeid-2", "nodeid-0"}); diff != "" {
+		if diff := cmp.Diff(tsClient.deleted, []string{"nodeid-1", "unreported-2", "unreported-0"}); diff != "" {
 			t.Fatalf("unexpected deleted devices (-got +want):\n%s", diff)
 		}
-		expectMissing[corev1.Service](t, reconciler, "tailscale", metricsResourceName(pg.Name))
+		expectMissing[corev1.Service](t, reconciler, "tailscale", tailscaled.MetricsResourceName(pg.Name))
 		// The fake client does not clean up objects whose owner has been
 		// deleted, so we can't test for the owned resources getting deleted.
 	})
+}
+
+// TestProxyGroupDeleteStateSecrets checks that the state Secrets have no owner
+// reference, also when an older operator created them, and that the ProxyGroup
+// cleanup deletes them.
+func TestProxyGroupDeleteStateSecrets(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pgType     tsapi.ProxyGroupType
+		proxyClass string
+	}{
+		{
+			name:   "egress",
+			pgType: tsapi.ProxyGroupTypeEgress,
+		},
+		{
+			name:   "kube_apiserver",
+			pgType: tsapi.ProxyGroupTypeKubernetesAPIServer,
+		},
+		{
+			// The reconcile stops at the missing ProxyClass, but it
+			// must still remove the old owner reference.
+			name:       "proxyclass_missing",
+			pgType:     tsapi.ProxyGroupTypeEgress,
+			proxyClass: "missing",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pg := &tsapi.ProxyGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test",
+					UID:        "test-uid",
+					Finalizers: []string{FinalizerName},
+				},
+				Spec: tsapi.ProxyGroupSpec{
+					Type:       tc.pgType,
+					Replicas:   new(int32(2)),
+					ProxyClass: tc.proxyClass,
+				},
+			}
+			if tc.pgType == tsapi.ProxyGroupTypeKubernetesAPIServer {
+				pg.Spec.KubeAPIServer = &tsapi.KubeAPIServerConfig{
+					Mode: new(tsapi.APIServerProxyModeNoAuth),
+				}
+			}
+			// A state Secret created by an older version of the operator,
+			// with an owner reference.
+			oldStateSecret := pgStateSecrets(pg, tsNamespace)[0]
+			oldStateSecret.OwnerReferences = pgOwnerReference(pg)
+
+			fc := fake.NewClientBuilder().
+				WithScheme(tsapi.GlobalScheme).
+				WithObjects(pg, oldStateSecret).
+				WithStatusSubresource(pg).
+				Build()
+			tsClient := &fakeTSClient{}
+			zl, _ := zap.NewDevelopment()
+			reconciler := &ProxyGroupReconciler{
+				tsNamespace:    tsNamespace,
+				tsProxyImage:   testProxyImage,
+				k8sProxyImage:  "tailscale/k8s-proxy:test",
+				defaultTags:    []string{"tag:test-tag"},
+				tsFirewallMode: "auto",
+
+				Client:   fc,
+				clients:  tsclient.NewProvider(tsClient),
+				recorder: record.NewFakeRecorder(10),
+				log:      zl.Sugar(),
+				clock:    tstest.NewClock(tstest.ClockOpts{}),
+				reissuer: tailscaled.NewReissuer(),
+			}
+
+			expectReconciled(t, reconciler, "", pg.Name)
+			var secrets corev1.SecretList
+			if err := fc.List(t.Context(), &secrets, client.InNamespace(tsNamespace), client.MatchingLabels(pgSecretLabels(pg.Name, kubetypes.LabelSecretTypeState))); err != nil {
+				t.Fatal(err)
+			}
+			if len(secrets.Items) != 2 {
+				t.Fatalf("got %d state Secrets, want 2", len(secrets.Items))
+			}
+			for _, s := range secrets.Items {
+				if len(s.OwnerReferences) != 0 {
+					t.Errorf("state Secret %s has owner references %v, want none", s.Name, s.OwnerReferences)
+				}
+			}
+
+			addNodeIDToStateSecrets(t, fc, pg)
+			if err := fc.Delete(t.Context(), pg); err != nil {
+				t.Fatal(err)
+			}
+
+			expectReconciled(t, reconciler, "", pg.Name)
+			expectMissing[tsapi.ProxyGroup](t, fc, "", pg.Name)
+			if diff := cmp.Diff(tsClient.deleted, []string{"nodeid-0", "nodeid-1"}); diff != "" {
+				t.Fatalf("unexpected deleted devices (-got +want):\n%s", diff)
+			}
+			// The config Secrets have an owner reference, and the fake
+			// client does not garbage collect them.
+			var wantSecrets []string
+			if tc.proxyClass == "" {
+				wantSecrets = []string{"test-0-config", "test-1-config"}
+			}
+			expectSecrets(t, fc, wantSecrets)
+		})
+	}
+}
+
+func TestProxyGroupRoleRules(t *testing.T) {
+	secretsRule := func(names ...string) rbacv1.PolicyRule {
+		return rbacv1.PolicyRule{
+			APIGroups:     []string{""},
+			Resources:     []string{"secrets"},
+			Verbs:         []string{"get", "patch", "update", "watch"},
+			ResourceNames: names,
+		}
+	}
+	eventsRule := rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"events"},
+		Verbs:     []string{"create", "patch", "get"},
+	}
+
+	tests := []struct {
+		name             string
+		pgType           tsapi.ProxyGroupType
+		replicas         int32
+		shareACMEAccount bool
+		want             []rbacv1.PolicyRule
+	}{
+		{
+			name:     "egress",
+			pgType:   tsapi.ProxyGroupTypeEgress,
+			replicas: 2,
+			want:     []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0", "test-1-config", "test-1"), eventsRule},
+		},
+		{
+			name:             "ingress_shared_acme_account",
+			pgType:           tsapi.ProxyGroupTypeIngress,
+			replicas:         1,
+			shareACMEAccount: true,
+			want:             []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0", kubetypes.ACMEAccountsSecretName), eventsRule},
+		},
+		{
+			name:             "egress_ignores_shared_acme_account",
+			pgType:           tsapi.ProxyGroupTypeEgress,
+			replicas:         1,
+			shareACMEAccount: true,
+			want:             []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0"), eventsRule},
+		},
+		{
+			name:     "kube_apiserver",
+			pgType:   tsapi.ProxyGroupTypeKubernetesAPIServer,
+			replicas: 1,
+			want:     []rbacv1.PolicyRule{secretsRule("test-0-config", "test-0"), eventsRule},
+		},
+		{
+			name:   "no_replicas_grants_no_secrets",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			want:   []rbacv1.PolicyRule{eventsRule},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pg := &tsapi.ProxyGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "test"},
+				Spec: tsapi.ProxyGroupSpec{
+					Type:     tt.pgType,
+					Replicas: new(tt.replicas),
+				},
+			}
+			got := pgRole(pg, tsNamespace, tt.shareACMEAccount).Rules
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("pgRole() rules mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestProxyGroupServiceAccountImagePullSecrets checks that every type of ProxyGroup gets the imagePullSecrets that
+// the Helm chart sets on the proxies ServiceAccount.
+func TestProxyGroupServiceAccount(t *testing.T) {
+	regcred := []corev1.LocalObjectReference{{Name: "regcred"}}
+	serviceAccount := func(name string, pullSecrets []corev1.LocalObjectReference) *corev1.ServiceAccount {
+		return &corev1.ServiceAccount{
+			ObjectMeta:       metav1.ObjectMeta{Name: name, Namespace: tsNamespace},
+			ImagePullSecrets: pullSecrets,
+		}
+	}
+
+	tests := []struct {
+		name            string
+		pgType          tsapi.ProxyGroupType
+		apiServerMode   tsapi.APIServerProxyMode
+		existing        []client.Object
+		interceptors    interceptor.Funcs
+		wantErr         bool
+		wantEvents      []string
+		wantPullSecrets []corev1.LocalObjectReference
+		wantAnnotations map[string]string
+	}{
+		{
+			name:            "egress",
+			pgType:          tsapi.ProxyGroupTypeEgress,
+			existing:        []client.Object{serviceAccount("proxies", regcred)},
+			wantPullSecrets: regcred,
+		},
+		{
+			name:            "ingress",
+			pgType:          tsapi.ProxyGroupTypeIngress,
+			existing:        []client.Object{serviceAccount("proxies", regcred)},
+			wantPullSecrets: regcred,
+		},
+		{
+			name:            "kube_apiserver_noauth",
+			pgType:          tsapi.ProxyGroupTypeKubernetesAPIServer,
+			apiServerMode:   tsapi.APIServerProxyModeNoAuth,
+			existing:        []client.Object{serviceAccount("proxies", regcred)},
+			wantPullSecrets: regcred,
+		},
+		{
+			// The Helm chart sets imagePullSecrets on the static ServiceAccount itself.
+			name:          "kube_apiserver_auth_leaves_static_service_account",
+			pgType:        tsapi.ProxyGroupTypeKubernetesAPIServer,
+			apiServerMode: tsapi.APIServerProxyModeAuth,
+			existing: []client.Object{
+				serviceAccount("proxies", []corev1.LocalObjectReference{{Name: "other"}}),
+				serviceAccount(authAPIServerProxySAName, regcred),
+			},
+			wantPullSecrets: regcred,
+		},
+		{
+			name:   "no_proxies_service_account",
+			pgType: tsapi.ProxyGroupTypeEgress,
+		},
+		{
+			// OpenShift adds a pull secret to every ServiceAccount.
+			name:   "keeps_pull_secrets_added_by_others",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			existing: []client.Object{
+				serviceAccount("proxies", regcred),
+				serviceAccount("test", []corev1.LocalObjectReference{{Name: "test-dockercfg-abcde"}}),
+			},
+			wantPullSecrets: []corev1.LocalObjectReference{{Name: "test-dockercfg-abcde"}, {Name: "regcred"}},
+		},
+		{
+			name:   "keeps_pull_secrets_added_by_others_when_proxies_service_account_has_none",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			existing: []client.Object{
+				serviceAccount("proxies", nil),
+				serviceAccount("test", []corev1.LocalObjectReference{{Name: "test-dockercfg-abcde"}}),
+			},
+			wantPullSecrets: []corev1.LocalObjectReference{{Name: "test-dockercfg-abcde"}},
+		},
+		{
+			name:   "does_not_duplicate_pull_secrets",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			existing: []client.Object{
+				serviceAccount("proxies", regcred),
+				serviceAccount("test", regcred),
+			},
+			wantPullSecrets: regcred,
+		},
+		{
+			// OpenShift 4.16 and later adds an annotation to every ServiceAccount.
+			name:   "keeps_annotations_added_by_others",
+			pgType: tsapi.ProxyGroupTypeEgress,
+			existing: []client.Object{
+				serviceAccount("proxies", regcred),
+				&corev1.ServiceAccount{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "test",
+						Namespace:   tsNamespace,
+						Annotations: map[string]string{"openshift.io/internal-registry-pull-secret-ref": "test-dockercfg-abcde"},
+					},
+				},
+			},
+			wantPullSecrets: regcred,
+			wantAnnotations: map[string]string{"openshift.io/internal-registry-pull-secret-ref": "test-dockercfg-abcde"},
+		},
+		{
+			name:     "fails_when_proxies_service_account_get_fails",
+			pgType:   tsapi.ProxyGroupTypeEgress,
+			existing: []client.Object{serviceAccount("proxies", regcred)},
+			interceptors: interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if key.Name == "proxies" {
+						return errors.New("internal error")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			},
+			wantErr:    true,
+			wantEvents: []string{`Warning ProxyGroupCreationFailed error provisioning ServiceAccount: failed to get ServiceAccount "proxies": internal error`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pg := &tsapi.ProxyGroup{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test",
+					Finalizers: []string{FinalizerName},
+					Generation: 1,
+				},
+				Spec: tsapi.ProxyGroupSpec{
+					Type:     tt.pgType,
+					Replicas: new(int32(1)),
+				},
+			}
+			if tt.apiServerMode != "" {
+				pg.Spec.KubeAPIServer = &tsapi.KubeAPIServerConfig{Mode: new(tt.apiServerMode)}
+			}
+			fc := fake.NewClientBuilder().
+				WithScheme(tsapi.GlobalScheme).
+				WithObjects(append(tt.existing, pg)...).
+				WithStatusSubresource(pg).
+				WithInterceptorFuncs(tt.interceptors).
+				Build()
+			fr := record.NewFakeRecorder(10)
+			r := &ProxyGroupReconciler{
+				tsNamespace:  tsNamespace,
+				tsProxyImage: testProxyImage,
+				Client:       fc,
+				recorder:     fr,
+				log:          zap.NewNop().Sugar(),
+				clients:      tsclient.NewProvider(&fakeTSClient{}),
+				clock:        tstest.NewClock(tstest.ClockOpts{}),
+				reissuer:     tailscaled.NewReissuer(),
+			}
+
+			if tt.wantErr {
+				expectError(t, r, "", pg.Name)
+				expectEvents(t, fr, tt.wantEvents)
+				expectMissing[corev1.ServiceAccount](t, fc, tsNamespace, pg.Name)
+				return
+			}
+			expectReconciled(t, r, "", pg.Name)
+
+			sa := new(corev1.ServiceAccount)
+			if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pgServiceAccountName(pg)}, sa); err != nil {
+				t.Fatalf("failed to get ServiceAccount: %v", err)
+			}
+			if diff := cmp.Diff(tt.wantPullSecrets, sa.ImagePullSecrets); diff != "" {
+				t.Errorf("ServiceAccount imagePullSecrets mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.wantAnnotations, sa.Annotations); diff != "" {
+				t.Errorf("ServiceAccount annotations mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestProxyGroupTypes(t *testing.T) {
@@ -1136,14 +1490,14 @@ func TestProxyGroupTypes(t *testing.T) {
 
 	zl, _ := zap.NewDevelopment()
 	reconciler := &ProxyGroupReconciler{
-		tsNamespace:       tsNamespace,
-		tsProxyImage:      testProxyImage,
-		Client:            fc,
-		log:               zl.Sugar(),
-		clients:           tsclient.NewProvider(&fakeTSClient{}),
-		clock:             tstest.NewClock(tstest.ClockOpts{}),
-		authKeyRateLimits: make(map[string]*rate.Limiter),
-		authKeyReissuing:  make(map[string]bool),
+		tsNamespace:          tsNamespace,
+		tsProxyImage:         testProxyImage,
+		Client:               fc,
+		log:                  zl.Sugar(),
+		clients:              tsclient.NewProvider(&fakeTSClient{}),
+		clock:                tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:             tailscaled.NewReissuer(),
+		sharedACMEAccountKey: true,
 	}
 
 	t.Run("egress_type", func(t *testing.T) {
@@ -1220,6 +1574,36 @@ func TestProxyGroupTypes(t *testing.T) {
 		if *sts.Spec.Template.DeletionGracePeriodSeconds != deletionGracePeriodSeconds {
 			t.Errorf("unexpected deletion grace period seconds %d, want %d", *sts.Spec.Template.DeletionGracePeriodSeconds, deletionGracePeriodSeconds)
 		}
+		if !slices.ContainsFunc(sts.Spec.Template.Spec.ReadinessGates, func(r corev1.PodReadinessGate) bool {
+			return r.ConditionType == tsEgressReadinessGate
+		}) {
+			t.Errorf("expected egress readiness gate %q to be set, got %v", tsEgressReadinessGate, sts.Spec.Template.Spec.ReadinessGates)
+		}
+
+		// Unlike legacy egress proxies, egress ProxyGroups only DNAT their mapped ports, so they get probes.
+		mustUpdate(t, fc, "", pc.Name, func(p *tsapi.ProxyClass) {
+			p.Spec.StatefulSet = &tsapi.StatefulSet{
+				Pod: &tsapi.Pod{
+					TailscaleContainer: &tsapi.Container{
+						LivenessProbe:  &tsapi.Probe{},
+						ReadinessProbe: &tsapi.Probe{},
+					},
+				},
+			}
+		})
+		mustUpdate(t, fc, "", pg.Name, func(p *tsapi.ProxyGroup) {
+			p.Spec.ProxyClass = pc.Name
+		})
+		expectReconciled(t, reconciler, "", pg.Name)
+		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, sts); err != nil {
+			t.Fatalf("failed to get StatefulSet: %v", err)
+		}
+		if diff := cmp.Diff(httpProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
+			t.Errorf("unexpected liveness probe (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(httpProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
+			t.Errorf("unexpected readiness probe (-want +got):\n%s", diff)
+		}
 	})
 	t.Run("egress_type_no_lifecycle_hook_when_local_addr_port_set", func(t *testing.T) {
 		pg := &tsapi.ProxyGroup{
@@ -1256,6 +1640,11 @@ func TestProxyGroupTypes(t *testing.T) {
 		if sts.Spec.Template.Spec.Containers[0].Lifecycle != nil {
 			t.Error("lifecycle hook was set when TS_LOCAL_ADDR_PORT was configured via ProxyClass")
 		}
+		if slices.ContainsFunc(sts.Spec.Template.Spec.ReadinessGates, func(r corev1.PodReadinessGate) bool {
+			return r.ConditionType == tsEgressReadinessGate
+		}) {
+			t.Error("egress readiness gate was set when TS_LOCAL_ADDR_PORT was configured via ProxyClass")
+		}
 	})
 
 	t.Run("ingress_type", func(t *testing.T) {
@@ -1263,6 +1652,9 @@ func TestProxyGroupTypes(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "test-ingress",
 				UID:  "test-ingress-uid",
+				Annotations: map[string]string{
+					AnnotationShareACMEAccount: "true",
+				},
 			},
 			Spec: tsapi.ProxyGroupSpec{
 				Type:     tsapi.ProxyGroupTypeIngress,
@@ -1283,6 +1675,44 @@ func TestProxyGroupTypes(t *testing.T) {
 		verifyEnvVar(t, sts, "TS_INTERNAL_APP", kubetypes.AppProxyGroupIngress)
 		verifyEnvVar(t, sts, "TS_SERVE_CONFIG", "/etc/proxies/serve-config.json")
 		verifyEnvVar(t, sts, "TS_EXPERIMENTAL_CERT_SHARE", "true")
+		verifyEnvVar(t, sts, "TS_ACME_ACCOUNT_SECRET_NAME", kubetypes.ACMEAccountsSecretName)
+		// pg.Spec.Tailnet is empty here so the default tailnet field is used.
+		verifyEnvVar(t, sts, "TS_ACME_ACCOUNT_FIELD", kubetypes.ACMEAccountDefaultKey+kubetypes.ACMEAccountKeySuffix)
+		// TS_DEBUG_ACME_FORCE_RENEWAL must NOT be set when the PG is
+		// opted in to the shared ACME account.
+		for _, e := range sts.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "TS_DEBUG_ACME_FORCE_RENEWAL" {
+				t.Errorf("TS_DEBUG_ACME_FORCE_RENEWAL must not be set on ingress ProxyGroup pods that share an ACME account")
+			}
+		}
+
+		// Verify the shared ACME accounts Secret exists and has the
+		// deletion finalizer (see tailscale/tailscale#18251).
+		acmeSecret := &corev1.Secret{}
+		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: kubetypes.ACMEAccountsSecretName}, acmeSecret); err != nil {
+			t.Errorf("failed to get shared ACME accounts Secret: %v", err)
+		}
+		if !slices.Contains(acmeSecret.Finalizers, kubetypes.ACMEAccountsFinalizer) {
+			t.Errorf("shared ACME accounts Secret missing finalizer %q (got %v)", kubetypes.ACMEAccountsFinalizer, acmeSecret.Finalizers)
+		}
+
+		// Verify the per-ProxyGroup Role grants access to the shared
+		// ACME accounts Secret (write replicas need it to read/write the
+		// per-tailnet account key).
+		role := &rbacv1.Role{}
+		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, role); err != nil {
+			t.Fatalf("failed to get ProxyGroup Role: %v", err)
+		}
+		var sawACMEAccess bool
+		for _, rule := range role.Rules {
+			if slices.Contains(rule.Verbs, "patch") && slices.Contains(rule.ResourceNames, kubetypes.ACMEAccountsSecretName) {
+				sawACMEAccess = true
+				break
+			}
+		}
+		if !sawACMEAccess {
+			t.Errorf("ProxyGroup Role does not grant patch access to %q", kubetypes.ACMEAccountsSecretName)
+		}
 
 		// Verify ConfigMap volume mount
 		cmName := fmt.Sprintf("%s-ingress-config", pg.Name)
@@ -1312,15 +1742,96 @@ func TestProxyGroupTypes(t *testing.T) {
 		}
 	})
 
+	t.Run("ingress_type_shared_acme_opt_out", func(t *testing.T) {
+		// The reconciler has sharedACMEAccountKey=true, so ingress PGs
+		// default to shared. Explicit tailscale.com/share-acme-account=false
+		// must opt this PG out: no shared-Secret env vars, no Role
+		// access to the shared Secret, and TS_DEBUG_ACME_FORCE_RENEWAL
+		// must still be set so ARI "replaces" doesn't silently fail.
+		pg := &tsapi.ProxyGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "test-ingress-optout",
+				UID:  "test-ingress-optout-uid",
+				Annotations: map[string]string{
+					AnnotationShareACMEAccount: "false",
+				},
+			},
+			Spec: tsapi.ProxyGroupSpec{
+				Type:     tsapi.ProxyGroupTypeIngress,
+				Replicas: new(int32(0)),
+			},
+		}
+		if err := fc.Create(t.Context(), pg); err != nil {
+			t.Fatal(err)
+		}
+		expectReconciled(t, reconciler, "", pg.Name)
+
+		sts := &appsv1.StatefulSet{}
+		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, sts); err != nil {
+			t.Fatalf("failed to get StatefulSet: %v", err)
+		}
+		for _, e := range sts.Spec.Template.Spec.Containers[0].Env {
+			switch e.Name {
+			case "TS_ACME_ACCOUNT_SECRET_NAME", "TS_ACME_ACCOUNT_FIELD":
+				t.Errorf("env %q unexpectedly present on opt-out PG", e.Name)
+			}
+		}
+		var sawForceRenewal bool
+		for _, e := range sts.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "TS_DEBUG_ACME_FORCE_RENEWAL" {
+				sawForceRenewal = true
+			}
+		}
+		if !sawForceRenewal {
+			t.Errorf("TS_DEBUG_ACME_FORCE_RENEWAL must be set on opt-out PG (avoids silent ARI \"replaces\" rejection)")
+		}
+		role := &rbacv1.Role{}
+		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, role); err != nil {
+			t.Fatalf("failed to get ProxyGroup Role: %v", err)
+		}
+		for _, rule := range role.Rules {
+			if slices.Contains(rule.ResourceNames, kubetypes.ACMEAccountsSecretName) {
+				t.Errorf("opt-out PG Role must not grant access to %q", kubetypes.ACMEAccountsSecretName)
+			}
+		}
+	})
+
 	t.Run("kubernetes_api_server_type", func(t *testing.T) {
+		healthzPC := &tsapi.ProxyClass{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "test-healthz",
+				Generation: 1,
+			},
+			Spec: tsapi.ProxyClassSpec{
+				StatefulSet: &tsapi.StatefulSet{
+					Pod: &tsapi.Pod{
+						TailscaleContainer: &tsapi.Container{
+							// k8s-proxy ignores this, so the probes must stay on defaultLocalAddrPort.
+							Env:            []tsapi.Env{{Name: "TS_LOCAL_ADDR_PORT", Value: "0.0.0.0:8080"}},
+							LivenessProbe:  &tsapi.Probe{},
+							ReadinessProbe: &tsapi.Probe{},
+						},
+					},
+				},
+			},
+		}
+		mustCreate(t, fc, healthzPC)
+		mustUpdateStatus(t, fc, "", healthzPC.Name, func(p *tsapi.ProxyClass) {
+			p.Status.Conditions = []metav1.Condition{{
+				Type:               string(tsapi.ProxyClassReady),
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: 1,
+			}}
+		})
 		pg := &tsapi.ProxyGroup{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "test-k8s-apiserver",
 				UID:  "test-k8s-apiserver-uid",
 			},
 			Spec: tsapi.ProxyGroupSpec{
-				Type:     tsapi.ProxyGroupTypeKubernetesAPIServer,
-				Replicas: new(int32(2)),
+				Type:       tsapi.ProxyGroupTypeKubernetesAPIServer,
+				Replicas:   new(int32(2)),
+				ProxyClass: healthzPC.Name,
 				KubeAPIServer: &tsapi.KubeAPIServerConfig{
 					Mode: new(tsapi.APIServerProxyModeNoAuth),
 				},
@@ -1331,7 +1842,7 @@ func TestProxyGroupTypes(t *testing.T) {
 		}
 
 		expectReconciled(t, reconciler, "", pg.Name)
-		verifyProxyGroupCounts(t, reconciler, 1, 2, 1)
+		verifyProxyGroupCounts(t, reconciler, 2, 2, 1)
 
 		sts := &appsv1.StatefulSet{}
 		if err := fc.Get(t.Context(), client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}, sts); err != nil {
@@ -1347,6 +1858,18 @@ func TestProxyGroupTypes(t *testing.T) {
 		}
 		if sts.Spec.Template.Spec.Containers[0].Ports[0].Name != "k8s-proxy" {
 			t.Errorf("unexpected port name %s, want k8s-proxy", sts.Spec.Template.Spec.Containers[0].Ports[0].Name)
+		}
+		if sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
+			t.Errorf("unexpected PodManagementPolicy %q, want %q", sts.Spec.PodManagementPolicy, appsv1.ParallelPodManagement)
+		}
+		if diff := cmp.Diff(httpProbe("/livez", defaultLocalAddrPort, &tsapi.Probe{}, 5), sts.Spec.Template.Spec.Containers[0].LivenessProbe); diff != "" {
+			t.Errorf("unexpected liveness probe (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(httpProbe("/readyz", defaultLocalAddrPort, &tsapi.Probe{}, 1), sts.Spec.Template.Spec.Containers[0].ReadinessProbe); diff != "" {
+			t.Errorf("unexpected readiness probe (-want +got):\n%s", diff)
+		}
+		if _, ok := lookupEnv(sts.Spec.Template.Spec.Containers[0].Env, "TS_ENABLE_HEALTH_CHECK"); ok {
+			t.Errorf("TS_ENABLE_HEALTH_CHECK set on k8s-proxy container, which doesn't read it")
 		}
 	})
 }
@@ -1378,14 +1901,13 @@ func TestKubeAPIServerStatusConditionFlow(t *testing.T) {
 		WithStatusSubresource(pg).
 		Build()
 	r := &ProxyGroupReconciler{
-		tsNamespace:       tsNamespace,
-		tsProxyImage:      testProxyImage,
-		Client:            fc,
-		log:               zap.Must(zap.NewDevelopment()).Sugar(),
-		clients:           tsclient.NewProvider(&fakeTSClient{}),
-		clock:             tstest.NewClock(tstest.ClockOpts{}),
-		authKeyRateLimits: make(map[string]*rate.Limiter),
-		authKeyReissuing:  make(map[string]bool),
+		tsNamespace:  tsNamespace,
+		tsProxyImage: testProxyImage,
+		Client:       fc,
+		log:          zap.Must(zap.NewDevelopment()).Sugar(),
+		clients:      tsclient.NewProvider(&fakeTSClient{}),
+		clock:        tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:     tailscaled.NewReissuer(),
 	}
 
 	expectReconciled(t, r, "", pg.Name)
@@ -1426,6 +1948,64 @@ func TestKubeAPIServerStatusConditionFlow(t *testing.T) {
 	expectEqual(t, fc, pg, omitPGStatusConditionMessages)
 }
 
+func TestProxyGroupReplacesStatefulSetForPodManagementPolicy(t *testing.T) {
+	pg := &tsapi.ProxyGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "test",
+			Finalizers: []string{FinalizerName},
+			Generation: 1,
+		},
+		Spec: tsapi.ProxyGroupSpec{
+			Type:     tsapi.ProxyGroupTypeEgress,
+			Replicas: new(int32(1)),
+		},
+	}
+	fc := fake.NewClientBuilder().
+		WithScheme(tsapi.GlobalScheme).
+		WithObjects(pg).
+		WithStatusSubresource(pg).
+		Build()
+	r := &ProxyGroupReconciler{
+		tsNamespace:  tsNamespace,
+		tsProxyImage: testProxyImage,
+		Client:       fc,
+		log:          zap.Must(zap.NewDevelopment()).Sugar(),
+		clients:      tsclient.NewProvider(&fakeTSClient{}),
+		clock:        tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:     tailscaled.NewReissuer(),
+	}
+	key := client.ObjectKey{Namespace: tsNamespace, Name: pg.Name}
+	getPolicy := func() (appsv1.PodManagementPolicyType, bool) {
+		t.Helper()
+		ss := new(appsv1.StatefulSet)
+		if err := fc.Get(t.Context(), key, ss); apierrors.IsNotFound(err) {
+			return "", false
+		} else if err != nil {
+			t.Fatalf("getting StatefulSet: %v", err)
+		}
+		return ss.Spec.PodManagementPolicy, true
+	}
+
+	expectReconciled(t, r, "", pg.Name)
+	if got, _ := getPolicy(); got != appsv1.ParallelPodManagement {
+		t.Fatalf("PodManagementPolicy = %q, want %q", got, appsv1.ParallelPodManagement)
+	}
+
+	// Simulate a StatefulSet created by an older operator version.
+	mustUpdate(t, fc, tsNamespace, pg.Name, func(ss *appsv1.StatefulSet) {
+		ss.Spec.PodManagementPolicy = appsv1.OrderedReadyPodManagement
+	})
+	expectReconciled(t, r, "", pg.Name)
+	if _, ok := getPolicy(); ok {
+		t.Fatal("StatefulSet with OrderedReady policy not deleted")
+	}
+
+	expectReconciled(t, r, "", pg.Name)
+	if got, _ := getPolicy(); got != appsv1.ParallelPodManagement {
+		t.Fatalf("PodManagementPolicy after replacement = %q, want %q", got, appsv1.ParallelPodManagement)
+	}
+}
+
 func TestKubeAPIServerType_DoesNotOverwriteServicesConfig(t *testing.T) {
 	fc := fake.NewClientBuilder().
 		WithScheme(tsapi.GlobalScheme).
@@ -1433,14 +2013,13 @@ func TestKubeAPIServerType_DoesNotOverwriteServicesConfig(t *testing.T) {
 		Build()
 
 	reconciler := &ProxyGroupReconciler{
-		tsNamespace:       tsNamespace,
-		tsProxyImage:      testProxyImage,
-		Client:            fc,
-		log:               zap.Must(zap.NewDevelopment()).Sugar(),
-		clients:           tsclient.NewProvider(&fakeTSClient{}),
-		clock:             tstest.NewClock(tstest.ClockOpts{}),
-		authKeyRateLimits: make(map[string]*rate.Limiter),
-		authKeyReissuing:  make(map[string]bool),
+		tsNamespace:  tsNamespace,
+		tsProxyImage: testProxyImage,
+		Client:       fc,
+		log:          zap.Must(zap.NewDevelopment()).Sugar(),
+		clients:      tsclient.NewProvider(&fakeTSClient{}),
+		clock:        tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:     tailscaled.NewReissuer(),
 	}
 
 	pg := &tsapi.ProxyGroup{
@@ -1467,7 +2046,7 @@ func TestKubeAPIServerType_DoesNotOverwriteServicesConfig(t *testing.T) {
 			AuthKey:  new("new-authkey"),
 			State:    new(fmt.Sprintf("kube:%s", pgPodName(pg.Name, 0))),
 			App:      new(kubetypes.AppProxyGroupKubeAPIServer),
-			LogLevel: new("debug"),
+			LogLevel: new("info"), // not the reconciler logger's debug
 
 			Hostname: new("test-k8s-apiserver-0"),
 			APIServerProxy: &conf.APIServerProxyConfig{
@@ -1520,14 +2099,13 @@ func TestIngressAdvertiseServicesConfigPreserved(t *testing.T) {
 		WithStatusSubresource(&tsapi.ProxyGroup{}).
 		Build()
 	reconciler := &ProxyGroupReconciler{
-		tsNamespace:       tsNamespace,
-		tsProxyImage:      testProxyImage,
-		Client:            fc,
-		log:               zap.Must(zap.NewDevelopment()).Sugar(),
-		clients:           tsclient.NewProvider(&fakeTSClient{}),
-		clock:             tstest.NewClock(tstest.ClockOpts{}),
-		authKeyRateLimits: make(map[string]*rate.Limiter),
-		authKeyReissuing:  make(map[string]bool),
+		tsNamespace:  tsNamespace,
+		tsProxyImage: testProxyImage,
+		Client:       fc,
+		log:          zap.Must(zap.NewDevelopment()).Sugar(),
+		clients:      tsclient.NewProvider(&fakeTSClient{}),
+		clock:        tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:     tailscaled.NewReissuer(),
 	}
 
 	existingServices := []string{"svc1", "svc2"}
@@ -1595,6 +2173,8 @@ func TestValidateProxyGroup(t *testing.T) {
 		image          string
 		noauth         bool
 		initContainer  bool
+		probes         bool
+		env            []tsapi.Env
 		staticSAExists bool
 		expectedErrs   int
 	}
@@ -1673,6 +2253,35 @@ func TestValidateProxyGroup(t *testing.T) {
 			typ:           tsapi.ProxyGroupTypeEgress,
 			initContainer: true,
 		},
+		"probes_for_ingress_pg": {
+			typ:    tsapi.ProxyGroupTypeIngress,
+			probes: true,
+			env:    []tsapi.Env{{Name: "TS_LOCAL_ADDR_PORT", Value: "$(POD_IP):9010"}},
+		},
+		"probes_with_loopback_local_addr_port": {
+			typ:          tsapi.ProxyGroupTypeIngress,
+			probes:       true,
+			env:          []tsapi.Env{{Name: "TS_LOCAL_ADDR_PORT", Value: "127.0.0.1:9002"}},
+			expectedErrs: 1,
+		},
+		"probes_with_health_check_disabled": {
+			typ:          tsapi.ProxyGroupTypeIngress,
+			probes:       true,
+			env:          []tsapi.Env{{Name: "TS_ENABLE_HEALTH_CHECK", Value: "false"}},
+			expectedErrs: 1,
+		},
+		"probes_with_deprecated_healthcheck": {
+			typ:          tsapi.ProxyGroupTypeEgress,
+			probes:       true,
+			env:          []tsapi.Env{{Name: "TS_HEALTHCHECK_ADDR_PORT", Value: "[::]:8080"}},
+			expectedErrs: 1,
+		},
+		"probes_ignored_for_kube_pg": {
+			typ:            tsapi.ProxyGroupTypeKubernetesAPIServer,
+			staticSAExists: true,
+			probes:         true,
+			env:            []tsapi.Env{{Name: "TS_LOCAL_ADDR_PORT", Value: "127.0.0.1:9002"}},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			pc := &tsapi.ProxyClass{
@@ -1688,6 +2297,12 @@ func TestValidateProxyGroup(t *testing.T) {
 			if tc.image != "" {
 				pc.Spec.StatefulSet.Pod.TailscaleContainer = &tsapi.Container{
 					Image: tc.image,
+				}
+			}
+			if tc.probes {
+				pc.Spec.StatefulSet.Pod.TailscaleContainer = &tsapi.Container{
+					Env:            tc.env,
+					ReadinessProbe: &tsapi.Probe{},
 				}
 			}
 			if tc.initContainer {
@@ -1793,13 +2408,12 @@ func TestProxyGroupGetAuthKey(t *testing.T) {
 			defaultTags:    []string{"tag:test-tag"},
 			tsFirewallMode: "auto",
 
-			Client:            fc,
-			clients:           tsclient.NewProvider(tsClient),
-			recorder:          fr,
-			log:               zl.Sugar(),
-			clock:             cl,
-			authKeyRateLimits: make(map[string]*rate.Limiter),
-			authKeyReissuing:  make(map[string]bool),
+			Client:   fc,
+			clients:  tsclient.NewProvider(tsClient),
+			recorder: fr,
+			log:      zl.Sugar(),
+			clock:    cl,
+			reissuer: tailscaled.NewReissuer(),
 		}
 		reconciler.ensureStateAddedForProxyGroup(pg)
 
@@ -1909,35 +2523,13 @@ func TestProxyGroupGetAuthKey(t *testing.T) {
 			}
 
 			// Use the device deletion as a proxy for the fact the new auth key
-			// was due to a reissue.
+			// was due to a reissue. Rate-limit exhaustion is covered directly in
+			// the shared tailscaled.Reissuer test.
 			switch {
 			case tc.expectReissue && len(tsClient.deleted) != 1:
 				t.Errorf("expected 1 deleted device, got %v", tsClient.deleted)
 			case !tc.expectReissue && len(tsClient.deleted) != 0:
 				t.Errorf("expected no deleted devices, got %v", tsClient.deleted)
-			}
-
-			if tc.expectReissue {
-				// Trigger the rate limit in a tight loop. Up to 100 iterations
-				// to allow for CI that is extremely slow, but should happen on
-				// first try for any reasonable machine.
-				stateSecretName := pgStateSecretName(pg.Name, 0)
-				for range 100 {
-					//NOTE: (ChaosInTheCRD) we added some protection here to avoid
-					// trying to reissue when already reissung. This overrides it.
-					reconciler.mu.Lock()
-					reconciler.authKeyReissuing[stateSecretName] = false
-					reconciler.mu.Unlock()
-					_, err := reconciler.getAuthKey(context.Background(), tsClient, pg, cfgSecret, 0,
-						reconciler.log.With("TestName", t.Name()))
-					if err != nil {
-						if !strings.Contains(err.Error(), "rate limit exceeded") {
-							t.Fatalf("unexpected error getting auth key: %v", err)
-						}
-						return // Expected rate limit error.
-					}
-				}
-				t.Fatal("expected rate limit error, but got none")
 			}
 		})
 	}
@@ -1985,8 +2577,8 @@ func setProxyClassReady(t *testing.T, fc client.Client, cl *tstest.Clock, name s
 		Conditions: []metav1.Condition{{
 			Type:               string(tsapi.ProxyClassReady),
 			Status:             metav1.ConditionTrue,
-			Reason:             reasonProxyClassValid,
-			Message:            reasonProxyClassValid,
+			Reason:             proxyclass.ReasonProxyClassValid,
+			Message:            proxyclass.ReasonProxyClassValid,
 			LastTransitionTime: metav1.Time{Time: cl.Now().Truncate(time.Second)},
 			ObservedGeneration: pc.Generation,
 		}},
@@ -2036,14 +2628,16 @@ func verifyEnvVarNotPresent(t *testing.T, sts *appsv1.StatefulSet, name string) 
 func expectProxyGroupResources(t *testing.T, fc client.WithWatch, pg *tsapi.ProxyGroup, shouldExist bool, proxyClass *tsapi.ProxyClass) {
 	t.Helper()
 
-	role := pgRole(pg, tsNamespace)
+	shareACMEAccount := pg.Annotations[AnnotationShareACMEAccount] == "true"
+	role := pgRole(pg, tsNamespace, shareACMEAccount)
 	roleBinding := pgRoleBinding(pg, tsNamespace)
-	serviceAccount := pgServiceAccount(pg, tsNamespace)
-	statefulSet, err := pgStatefulSet(pg, tsNamespace, testProxyImage, "auto", nil, proxyClass)
+	serviceAccount := pgServiceAccount(pg, tsNamespace, nil)
+	statefulSet, err := pgStatefulSet(pg, tsNamespace, testProxyImage, "auto", nil, proxyClass, shareACMEAccount)
 	if err != nil {
 		t.Fatal(err)
 	}
 	statefulSet.Annotations = defaultProxyClassAnnotations
+	applyHealthzProbes(proxyClass, statefulSet, pg.Spec.Type == tsapi.ProxyGroupTypeKubernetesAPIServer)
 
 	if shouldExist {
 		expectEqual(t, fc, role)
@@ -2057,13 +2651,13 @@ func expectProxyGroupResources(t *testing.T, fc client.WithWatch, pg *tsapi.Prox
 		expectMissing[appsv1.StatefulSet](t, fc, statefulSet.Namespace, statefulSet.Name)
 	}
 
+	// The state Secrets are created before the ProxyClass is checked, so
+	// they exist even when the other resources do not.
 	var expectedSecrets []string
-	if shouldExist {
-		for i := range pgReplicas(pg) {
-			expectedSecrets = append(expectedSecrets,
-				fmt.Sprintf("%s-%d", pg.Name, i),
-				pgConfigSecretName(pg.Name, i),
-			)
+	for i := range pgReplicas(pg) {
+		expectedSecrets = append(expectedSecrets, fmt.Sprintf("%s-%d", pg.Name, i))
+		if shouldExist {
+			expectedSecrets = append(expectedSecrets, pgConfigSecretName(pg.Name, i))
 		}
 	}
 	expectSecrets(t, fc, expectedSecrets)
@@ -2113,10 +2707,10 @@ func addNodeIDToStateSecrets(t *testing.T, fc client.WithWatch, pg *tsapi.ProxyG
 		}
 		mustUpdate(t, fc, tsNamespace, pgStateSecretName(pg.Name, i), func(s *corev1.Secret) {
 			s.Data = map[string][]byte{
-				currentProfileKey:       []byte(key),
-				key:                     bytes,
-				kubetypes.KeyDeviceIPs:  []byte(`["1.2.3.4", "::1"]`),
-				kubetypes.KeyDeviceFQDN: fmt.Appendf(nil, "hostname-nodeid-%d.tails-scales.ts.net", i),
+				string(ipn.CurrentProfileStateKey): []byte(key),
+				key:                                bytes,
+				kubetypes.KeyDeviceIPs:             []byte(`["1.2.3.4", "::1"]`),
+				kubetypes.KeyDeviceFQDN:            fmt.Appendf(nil, "hostname-nodeid-%d.tails-scales.ts.net", i),
 				// TODO(tomhjp): We have two different mechanisms to retrieve device IDs.
 				// Consolidate on this one.
 				kubetypes.KeyDeviceID: fmt.Appendf(nil, "nodeid-%d", i),
@@ -2193,8 +2787,7 @@ func TestProxyGroupLetsEncryptStaging(t *testing.T) {
 				clients:           tsclient.NewProvider(&fakeTSClient{}),
 				log:               zl.Sugar(),
 				clock:             cl,
-				authKeyRateLimits: make(map[string]*rate.Limiter),
-				authKeyReissuing:  make(map[string]bool),
+				reissuer:          tailscaled.NewReissuer(),
 			}
 
 			expectReconciled(t, reconciler, "", pg.Name)
@@ -2266,5 +2859,57 @@ func testCasesForLEStagingTests() []leStagingTestCase {
 			defaultProxyClass:     "le-staging-false",
 			useLEStagingEndpoint:  false,
 		},
+	}
+}
+
+func TestProxyGroupOptimisticLockErrorRequeues(t *testing.T) {
+	pg := &tsapi.ProxyGroup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "test",
+			Finalizers: []string{"tailscale.com/finalizer"},
+			Generation: 1,
+		},
+		Spec: tsapi.ProxyGroupSpec{
+			Type: tsapi.ProxyGroupTypeEgress,
+		},
+	}
+	fc := fake.NewClientBuilder().
+		WithScheme(tsapi.GlobalScheme).
+		WithObjects(pg).
+		WithStatusSubresource(pg).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*appsv1.StatefulSet); ok {
+					return apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, obj.GetName(), errors.New(optimisticLockErrorMsg))
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+	fr := record.NewFakeRecorder(1)
+	r := &ProxyGroupReconciler{
+		tsNamespace:    tsNamespace,
+		tsProxyImage:   testProxyImage,
+		defaultTags:    []string{"tag:test-tag"},
+		tsFirewallMode: "auto",
+		Client:         fc,
+		clients:        tsclient.NewProvider(&fakeTSClient{}),
+		recorder:       fr,
+		log:            zap.NewNop().Sugar(),
+		clock:          tstest.NewClock(tstest.ClockOpts{}),
+		reissuer:       tailscaled.NewReissuer(),
+	}
+
+	expectRequeue(t, r, "", pg.Name)
+
+	if err := fc.Get(t.Context(), client.ObjectKeyFromObject(pg), pg); err != nil {
+		t.Fatalf("getting ProxyGroup: %v", err)
+	}
+	cond := apimeta.FindStatusCondition(pg.Status.Conditions, string(tsapi.ProxyGroupReady))
+	if cond == nil || cond.Reason != reasonProxyGroupCreating || cond.Message != "ProxyGroup resources are being updated, retrying" {
+		t.Errorf("ProxyGroupReady condition = %+v, want reason %q and the retrying message", cond, reasonProxyGroupCreating)
+	}
+	if len(fr.Events) != 0 {
+		t.Errorf("got %d events, want none", len(fr.Events))
 	}
 }

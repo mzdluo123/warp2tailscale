@@ -49,10 +49,12 @@ import (
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tstun"
+	wintunconst "tailscale.com/tsconst/wintun"
 	"tailscale.com/tsd"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/logid"
 	"tailscale.com/util/backoff"
+	"tailscale.com/util/clientmetric"
 	"tailscale.com/util/osdiag"
 	"tailscale.com/util/syspolicy/pkey"
 	"tailscale.com/util/syspolicy/policyclient"
@@ -101,20 +103,32 @@ func init() {
 	tstunNew = tstunNewWithWindowsRetries
 }
 
-// tstunNewOrRetry is a wrapper around tstun.New that retries on Windows for certain
-// errors.
+// tstunNewWithWindowsRetries is a wrapper around tstun.New that retries on
+// Windows for certain errors.
+//
+// It gives up immediately if wintun.dll cannot be found, which is the usual
+// failure when running a plain "go build" tailscaled.exe outside the MSI
+// install; retrying can't fix that.
 //
 // TODO(bradfitz): move this into tstun and/or just fix the problems so it doesn't
 // require a few tries to work.
 func tstunNewWithWindowsRetries(logf logger.Logf, tunName string) (_ tun.Device, devName string, _ error) {
+	const timeout = 5 * time.Minute
 	bo := backoff.NewBackoff("tstunNew", logf, 10*time.Second)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	for {
 		dev, devName, err := tstun.New(logf, tunName)
 		if err == nil {
 			return dev, devName, err
 		}
+		if errors.Is(err, windows.ERROR_MOD_NOT_FOUND) {
+			// wintun-go only looks for wintun.dll in the application
+			// directory and System32.
+			return nil, "", fmt.Errorf("creating TUN device %q requires wintun.dll (%s) at %s or in System32, downloadable from %s, or use --tun=userspace-networking: %w",
+				tunName, wintunconst.Version, fullyQualifiedWintunPath(logf), wintunconst.URL, err)
+		}
+		logf("tstun.New(%q): %v", tunName, err)
 		if errors.Is(err, windows.ERROR_DEVICE_NOT_AVAILABLE) || windowsUptime() < 10*time.Minute {
 			// Wintun is not installing correctly. Dump the state of NetSetupSvc
 			// (which is a user-mode service that must be active for network devices
@@ -123,7 +137,7 @@ func tstunNewWithWindowsRetries(logf logger.Logf, tunName string) (_ tun.Device,
 		}
 		bo.BackOff(ctx, err)
 		if ctx.Err() != nil {
-			return nil, "", ctx.Err()
+			return nil, "", fmt.Errorf("creating TUN device %q: gave up after %v; last error: %w", tunName, timeout, err)
 		}
 	}
 }
@@ -153,6 +167,7 @@ var syslogf logger.Logf = logger.Discard
 func runWindowsService(pol *logpolicy.Policy) error {
 	go func() {
 		logger.Logf(log.Printf).JSON(1, "SupportInfo", osdiag.SupportInfo(osdiag.LogSupportInfoReasonStartup))
+		reportSideloadingState()
 	}()
 
 	if syslog, err := eventlog.Open(serviceName); err == nil {
@@ -305,6 +320,7 @@ func beWindowsSubprocess() bool {
 
 	log.Printf("Program starting: v%v: %#v", version.Long(), os.Args)
 	log.Printf("subproc mode: logid=%v", logID)
+	reportSideloadingState()
 	if err := envknob.ApplyDiskConfigError(); err != nil {
 		log.Printf("Error reading environment config: %v", err)
 	}
@@ -349,6 +365,27 @@ func beWindowsSubprocess() bool {
 		log.Fatalf("ipnserver: %v", err)
 	}
 	return true
+}
+
+var (
+	metricSideloadingDisabledByPolicy  = clientmetric.NewGauge("windows_sideloading_disabled_by_policy")
+	metricSideloadingDisabledByUser    = clientmetric.NewGauge("windows_sideloading_disabled_by_user")
+	metricSideloadingDisabledByDefault = clientmetric.NewGauge("windows_sideloading_disabled_by_default")
+)
+
+// reportSideloadingState logs whether app sideloading is enabled,
+// which the Windowed UI requires, and sets the metric for why it is not.
+func reportSideloadingState() {
+	state := winutil.GetSideloadingState()
+	log.Printf("app sideloading: %v", state)
+	switch state.Status() {
+	case winutil.SideloadingDisabledByPolicy:
+		metricSideloadingDisabledByPolicy.Set(1)
+	case winutil.SideloadingDisabledByUser:
+		metricSideloadingDisabledByUser.Set(1)
+	case winutil.SideloadingDisabledByDefault:
+		metricSideloadingDisabledByDefault.Set(1)
+	}
 }
 
 func beFirewallKillswitch() bool {
@@ -397,12 +434,7 @@ func handleSessionChange(chgRequest svc.ChangeRequest) {
 	}
 	if flushDNSOnSessionUnlock, _ := policyclient.Get().GetBoolean(pkey.FlushDNSOnSessionUnlock, false); flushDNSOnSessionUnlock {
 		log.Printf("Received WTS_SESSION_UNLOCK event, initiating DNS flush.")
-		go func() {
-			err := dns.Flush()
-			if err != nil {
-				log.Printf("Error flushing DNS on session unlock: %v", err)
-			}
-		}()
+		dns.Flush() // non-blocking; coalesced with other flush calls
 	}
 }
 

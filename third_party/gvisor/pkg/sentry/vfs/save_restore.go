@@ -52,7 +52,7 @@ func PrependErrMsg(prefix string, err error) error {
 // FilesystemImpl.
 type FilesystemImplSaveRestoreExtension interface {
 	// PrepareSave prepares this filesystem for serialization.
-	PrepareSave(ctx context.Context) error
+	PrepareSave(ctx context.Context, opts PrepareSaveOptions) error
 
 	// BeforeResume is called before the kernel is resumed after save. It can be
 	// used to clean up any state that should be discarded after save.
@@ -64,23 +64,37 @@ type FilesystemImplSaveRestoreExtension interface {
 }
 
 // PrepareSave prepares all filesystems for serialization.
-func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context) error {
-	for fs := range vfs.getFilesystems() {
+func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveOptions) error {
+	fss := vfs.GetFilesystems()
+	defer func() {
+		for _, fs := range fss {
+			fs.DecRef(ctx)
+		}
+	}()
+	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
-			if err := ext.PrepareSave(ctx); err != nil {
-				fs.DecRef(ctx)
+			if err := ext.PrepareSave(ctx, opts); err != nil {
 				return err
 			}
 		}
-		fs.DecRef(ctx)
 	}
 	return nil
+}
+
+// PrepareSaveOptions contains options to
+// VirtualFilesystem.PrepareSave() and
+// FilesystemImplSaveRestoreExtension.PrepareSave().
+type PrepareSaveOptions struct {
+	// If ValidateMetadata is true, filesystem implementations backed by
+	// remote filesystems should refresh metadata during save in case
+	// metadata validation will be performed during restore.
+	ValidateMetadata bool
 }
 
 // BeforeResume is called before the kernel is resumed after save and allows
 // filesystems to clean up S/R state.
 func (vfs *VirtualFilesystem) BeforeResume(ctx context.Context) {
-	for fs := range vfs.getFilesystems() {
+	for _, fs := range vfs.GetFilesystems() {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			ext.BeforeResume(ctx)
 		}
@@ -91,14 +105,18 @@ func (vfs *VirtualFilesystem) BeforeResume(ctx context.Context) {
 // CompleteRestore completes restoration from checkpoint for all filesystems
 // after deserialization.
 func (vfs *VirtualFilesystem) CompleteRestore(ctx context.Context, opts *CompleteRestoreOptions) error {
-	for fs := range vfs.getFilesystems() {
+	fss := vfs.GetFilesystems()
+	defer func() {
+		for _, fs := range fss {
+			fs.DecRef(ctx)
+		}
+	}()
+	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.CompleteRestore(ctx, *opts); err != nil {
-				fs.DecRef(ctx)
 				return PrependErrMsg(fmt.Sprintf("failed to complete restore for filesystem type %q", fs.fsType.Name()), err)
 			}
 		}
-		fs.DecRef(ctx)
 	}
 	return nil
 }
@@ -124,7 +142,7 @@ func (vfs *VirtualFilesystem) saveMounts() []*Mount {
 		// vfs.Init() was never called.
 		return nil
 	}
-	var mounts []*Mount
+	mounts := make([]*Mount, 0, vfs.mounts.size.Load()>>mtSizeLenLSB)
 	vfs.mounts.Range(func(mount *Mount) bool {
 		mounts = append(mounts, mount)
 		return true
@@ -177,20 +195,14 @@ func (mnt *Mount) afterLoad(goContext.Context) {
 func (epi *epollInterest) afterLoad(goContext.Context) {
 	// Mark all epollInterests as ready after restore so that the next call to
 	// EpollInstance.ReadEvents() rechecks their readiness.
-	epi.waiter.NotifyEvent(waiter.EventMaskFromLinux(epi.mask))
+	if epi.mask != 0 {
+		epi.waiter.NotifyEvent(waiter.EventMaskFromLinux(epi.mask))
+	}
 }
 
-// RestoreID is a unique ID that is used to identify resources between save/restore sessions.
-// Example of resources are host files, gofer connection for mount points, etc.
-//
-// +stateify savable
-type RestoreID struct {
-	// ContainerName is the name of the container that the resource belongs to.
-	ContainerName string
-	// Path is the path of the resource.
-	Path string
-}
-
-func (f RestoreID) String() string {
-	return fmt.Sprintf("%s:%s", f.ContainerName, f.Path)
+// afterLoad is called by stateify.
+func (vfs *VirtualFilesystem) afterLoad(goContext.Context) {
+	if vfs.dynCharDevMajorShared == nil {
+		vfs.dynCharDevMajorShared = make(map[SharedDynamicCharDevMajorKey]uint32)
+	}
 }

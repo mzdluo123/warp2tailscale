@@ -24,7 +24,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/link/stopfd"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/stack/gro"
 )
 
 // BufConfig defines the shape of the buffer used to read packets from the NIC.
@@ -186,6 +185,10 @@ func (d *readVDispatcher) release() {
 	d.mgr.close()
 }
 
+func (d *readVDispatcher) close() {
+	d.StopFD.Close()
+}
+
 // dispatch reads one packet from the file descriptor and dispatches it.
 func (d *readVDispatcher) dispatch() (bool, tcpip.Error) {
 	n, errno := rawfile.BlockingReadvUntilStopped(d.EFD, d.fd, d.buf.nextIovecs())
@@ -202,7 +205,7 @@ func (d *readVDispatcher) dispatch() (bool, tcpip.Error) {
 	addr := d.e.addr
 	d.e.mu.RUnlock()
 	if !d.e.parseInboundHeader(pkt, addr) {
-		return false, nil
+		return true, nil
 	}
 	d.mgr.queuePacket(pkt, d.e.hdrSize > 0)
 	d.mgr.wakeReady()
@@ -233,9 +236,6 @@ type recvMMsgDispatcher struct {
 	// pkts is reused to avoid allocations.
 	pkts stack.PacketBufferList
 
-	// gro coalesces incoming packets to increase throughput.
-	gro gro.GRO
-
 	// mgr is the processor goroutine manager.
 	mgr *processorManager
 }
@@ -262,7 +262,6 @@ func newRecvMMsgDispatcher(fd int, e *endpoint, opts *Options) (linkDispatcher, 
 	for i := range d.bufs {
 		d.bufs[i] = newIovecBuffer(BufConfig, skipsVnetHdr)
 	}
-	d.gro.Init(opts.GRO)
 	d.mgr = newProcessorManager(opts, e)
 	d.mgr.start()
 
@@ -274,6 +273,10 @@ func (d *recvMMsgDispatcher) release() {
 		iov.release()
 	}
 	d.mgr.close()
+}
+
+func (d *recvMMsgDispatcher) close() {
+	d.StopFD.Close()
 }
 
 // recvMMsgDispatch reads more than one packet at a time from the file
@@ -303,10 +306,8 @@ func (d *recvMMsgDispatcher) dispatch() (bool, tcpip.Error) {
 
 	d.e.mu.RLock()
 	addr := d.e.addr
-	dsp := d.e.dispatcher
 	d.e.mu.RUnlock()
 
-	d.gro.Dispatcher = dsp
 	defer d.pkts.Reset()
 
 	for k := 0; k < nMsgs; k++ {

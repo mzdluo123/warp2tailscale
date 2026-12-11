@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strings"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -109,7 +110,9 @@ var _ dynamicInode = (*ifinet6)(nil)
 func (n *ifinet6) contents() []string {
 	var lines []string
 	nics := n.stack.Interfaces()
-	for id, naddrs := range n.stack.InterfaceAddrs() {
+	ifAddrs := n.stack.InterfaceAddrs()
+	for _, id := range n.stack.InterfaceIDs() {
+		naddrs := ifAddrs[id]
 		nic, ok := nics[id]
 		if !ok {
 			// NIC was added after NICNames was called. We'll just ignore it.
@@ -160,7 +163,8 @@ func (n *netDevData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	buf.WriteString("Inter-|   Receive                                                |  Transmit\n")
 	buf.WriteString(" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n")
 
-	for _, i := range interfaces {
+	for _, idx := range n.stack.InterfaceIDs() {
+		i := interfaces[idx]
 		// Implements the same format as
 		// net/core/net-procfs.c:dev_seq_printf_stats.
 		var stats inet.StatDev
@@ -748,6 +752,9 @@ func (d *netRouteData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 			flags |= linux.RTF_GATEWAY
 			gw = hostarch.ByteOrder.Uint32(rt.GatewayAddr)
 		}
+		if rt.DstLen == header.IPv4AddressSizeBits {
+			flags |= linux.RTF_HOST
+		}
 		if len(rt.DstAddr) == header.IPv4AddressSize {
 			prefix = hostarch.ByteOrder.Uint32(rt.DstAddr)
 		}
@@ -781,38 +788,49 @@ type netStatData struct {
 
 var _ dynamicInode = (*netStatData)(nil)
 
+const netStatTCPExtFields = "SyncookiesSent SyncookiesRecv SyncookiesFailed " +
+	"EmbryonicRsts PruneCalled RcvPruned OfoPruned OutOfWindowIcmps " +
+	"LockDroppedIcmps ArpFilter TW TWRecycled TWKilled PAWSPassive " +
+	"PAWSActive PAWSEstab DelayedACKs DelayedACKLocked DelayedACKLost " +
+	"ListenOverflows ListenDrops TCPPrequeued TCPDirectCopyFromBacklog " +
+	"TCPDirectCopyFromPrequeue TCPPrequeueDropped TCPHPHits TCPHPHitsToUser " +
+	"TCPPureAcks TCPHPAcks TCPRenoRecovery TCPSackRecovery TCPSACKReneging " +
+	"TCPFACKReorder TCPSACKReorder TCPRenoReorder TCPTSReorder TCPFullUndo " +
+	"TCPPartialUndo TCPDSACKUndo TCPLossUndo TCPLostRetransmit " +
+	"TCPRenoFailures TCPSackFailures TCPLossFailures TCPFastRetrans " +
+	"TCPForwardRetrans TCPSlowStartRetrans TCPTimeouts TCPLossProbes " +
+	"TCPLossProbeRecovery TCPRenoRecoveryFail TCPSackRecoveryFail " +
+	"TCPSchedulerFailed TCPRcvCollapsed TCPDSACKOldSent TCPDSACKOfoSent " +
+	"TCPDSACKRecv TCPDSACKOfoRecv TCPAbortOnData TCPAbortOnClose " +
+	"TCPAbortOnMemory TCPAbortOnTimeout TCPAbortOnLinger TCPAbortFailed " +
+	"TCPMemoryPressures TCPSACKDiscard TCPDSACKIgnoredOld " +
+	"TCPDSACKIgnoredNoUndo TCPSpuriousRTOs TCPMD5NotFound TCPMD5Unexpected " +
+	"TCPMD5Failure TCPSackShifted TCPSackMerged TCPSackShiftFallback " +
+	"TCPBacklogDrop TCPMinTTLDrop TCPDeferAcceptDrop IPReversePathFilter " +
+	"TCPTimeWaitOverflow TCPReqQFullDoCookies TCPReqQFullDrop TCPRetransFail " +
+	"TCPRcvCoalesce TCPOFOQueue TCPOFODrop TCPOFOMerge TCPChallengeACK " +
+	"TCPSYNChallenge TCPFastOpenActive TCPFastOpenActiveFail " +
+	"TCPFastOpenPassive TCPFastOpenPassiveFail TCPFastOpenListenOverflow " +
+	"TCPFastOpenCookieReqd TCPSpuriousRtxHostQueues BusyPollRxPackets " +
+	"TCPAutoCorking TCPFromZeroWindowAdv TCPToZeroWindowAdv " +
+	"TCPWantZeroWindowAdv TCPSynRetrans TCPOrigDataSent TCPHystartTrainDetect " +
+	"TCPHystartTrainCwnd TCPHystartDelayDetect TCPHystartDelayCwnd " +
+	"TCPACKSkippedSynRecv TCPACKSkippedPAWS TCPACKSkippedSeq " +
+	"TCPACKSkippedFinWait2 TCPACKSkippedTimeWait TCPACKSkippedChallenge " +
+	"TCPWinProbe TCPKeepAlive TCPMTUPFail TCPMTUPSuccess"
+
+func writeNetStatHeaderAndZeros(buf *bytes.Buffer, prefix, fields string) {
+	fmt.Fprintf(buf, "%s: %s\n", prefix, fields)
+	fmt.Fprintf(buf, "%s:", prefix)
+	for range strings.Fields(fields) {
+		buf.WriteString(" 0")
+	}
+	buf.WriteByte('\n')
+}
+
 // Generate implements vfs.DynamicBytesSource.Generate.
 // See Linux's net/ipv4/fib_trie.c:fib_route_seq_show.
 func (d *netStatData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	buf.WriteString("TcpExt: SyncookiesSent SyncookiesRecv SyncookiesFailed " +
-		"EmbryonicRsts PruneCalled RcvPruned OfoPruned OutOfWindowIcmps " +
-		"LockDroppedIcmps ArpFilter TW TWRecycled TWKilled PAWSPassive " +
-		"PAWSActive PAWSEstab DelayedACKs DelayedACKLocked DelayedACKLost " +
-		"ListenOverflows ListenDrops TCPPrequeued TCPDirectCopyFromBacklog " +
-		"TCPDirectCopyFromPrequeue TCPPrequeueDropped TCPHPHits TCPHPHitsToUser " +
-		"TCPPureAcks TCPHPAcks TCPRenoRecovery TCPSackRecovery TCPSACKReneging " +
-		"TCPFACKReorder TCPSACKReorder TCPRenoReorder TCPTSReorder TCPFullUndo " +
-		"TCPPartialUndo TCPDSACKUndo TCPLossUndo TCPLostRetransmit " +
-		"TCPRenoFailures TCPSackFailures TCPLossFailures TCPFastRetrans " +
-		"TCPForwardRetrans TCPSlowStartRetrans TCPTimeouts TCPLossProbes " +
-		"TCPLossProbeRecovery TCPRenoRecoveryFail TCPSackRecoveryFail " +
-		"TCPSchedulerFailed TCPRcvCollapsed TCPDSACKOldSent TCPDSACKOfoSent " +
-		"TCPDSACKRecv TCPDSACKOfoRecv TCPAbortOnData TCPAbortOnClose " +
-		"TCPAbortOnMemory TCPAbortOnTimeout TCPAbortOnLinger TCPAbortFailed " +
-		"TCPMemoryPressures TCPSACKDiscard TCPDSACKIgnoredOld " +
-		"TCPDSACKIgnoredNoUndo TCPSpuriousRTOs TCPMD5NotFound TCPMD5Unexpected " +
-		"TCPMD5Failure TCPSackShifted TCPSackMerged TCPSackShiftFallback " +
-		"TCPBacklogDrop TCPMinTTLDrop TCPDeferAcceptDrop IPReversePathFilter " +
-		"TCPTimeWaitOverflow TCPReqQFullDoCookies TCPReqQFullDrop TCPRetransFail " +
-		"TCPRcvCoalesce TCPOFOQueue TCPOFODrop TCPOFOMerge TCPChallengeACK " +
-		"TCPSYNChallenge TCPFastOpenActive TCPFastOpenActiveFail " +
-		"TCPFastOpenPassive TCPFastOpenPassiveFail TCPFastOpenListenOverflow " +
-		"TCPFastOpenCookieReqd TCPSpuriousRtxHostQueues BusyPollRxPackets " +
-		"TCPAutoCorking TCPFromZeroWindowAdv TCPToZeroWindowAdv " +
-		"TCPWantZeroWindowAdv TCPSynRetrans TCPOrigDataSent TCPHystartTrainDetect " +
-		"TCPHystartTrainCwnd TCPHystartDelayDetect TCPHystartDelayCwnd " +
-		"TCPACKSkippedSynRecv TCPACKSkippedPAWS TCPACKSkippedSeq " +
-		"TCPACKSkippedFinWait2 TCPACKSkippedTimeWait TCPACKSkippedChallenge " +
-		"TCPWinProbe TCPKeepAlive TCPMTUPFail TCPMTUPSuccess\n")
+	writeNetStatHeaderAndZeros(buf, "TcpExt", netStatTCPExtFields)
 	return nil
 }

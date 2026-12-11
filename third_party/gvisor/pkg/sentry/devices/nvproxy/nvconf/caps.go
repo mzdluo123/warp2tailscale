@@ -22,7 +22,7 @@ import (
 )
 
 // DriverCaps is a set of NVIDIA driver capabilities as a bitmask.
-type DriverCaps uint8
+type DriverCaps uint16
 
 // Individual NVIDIA driver capabilities.
 const (
@@ -36,8 +36,12 @@ const (
 	CapCompat32
 
 	// These correspond loosely to capabilities defined in
-	// src/nvidia/inc/kernel/os/capability.h.
+	// src/nvidia/inc/kernel/os/capability.h. These are not
+	// covered by "all" and are considered privileged capabilities,
+	// requiring to be enabled explicitly.
 	CapFabricIMEXManagement // NV_RM_CAP_SYS_FABRIC_IMEX_MGMT
+	CapProfiling            // GPU hardware performance counter access (Nsight Compute/Systems)
+	CapRDMA                 // GPUDirect RDMA: exporting GPU memory to a dma-buf fd
 
 	numValidCaps int = iota
 )
@@ -52,13 +56,13 @@ const (
 
 	// SupportedDriverCaps is the set of driver capabilities that are supported by
 	// nvproxy.
-	SupportedDriverCaps = AllContainerDriverCaps | CapFabricIMEXManagement
+	SupportedDriverCaps = AllContainerDriverCaps | CapFabricIMEXManagement | CapProfiling | CapRDMA
 
 	// AllContainerDriverCaps is the subset of SupportedDriverCaps that are
 	// enabled when enabling "all" capabilities is requested, which excludes
 	// "privileged" capabilities that are usually not intended. Similar to
 	// nvidia-container-toolkit/internal/config/image/capabilities.go:SupportedDriverCapabilities.
-	AllContainerDriverCaps = CapCompute | CapUtility | CapGraphics | CapVideo
+	AllContainerDriverCaps = CapCompute | CapUtility | CapGraphics | CapVideo | CapNGX
 
 	// DefaultDriverCaps is the set of driver capabilities that are enabled by
 	// default in the absence of any other configuration. See
@@ -86,20 +90,27 @@ func (c DriverCaps) individualString() string {
 		return "compat32"
 	case CapFabricIMEXManagement:
 		return "fabric-imex-mgmt"
+	case CapProfiling:
+		return "profiling"
+	case CapRDMA:
+		return "rdma"
 	default:
-		panic(fmt.Sprintf("capability has no string mapping: %x", uint8(c)))
+		panic(fmt.Sprintf("capability has no string mapping: %x", uint16(c)))
 	}
 }
 
 // individualNVIDIAFlag returns the flag that can be passed to
-// nvidia-container-cli to enable the given capability.
+// nvidia-container-cli to enable the given capability, and whether such a flag
+// exists. Privileged capabilities (e.g. CapProfiling, CapFabricIMEXManagement)
+// are handled internally by nvproxy and have no nvidia-container-cli flag, so
+// they return ok=false.
 // See nvidia-container-toolkit/blob/main/cmd/nvidia-container-runtime-hook/capabilities.go:capabilityToCLI
-func (c DriverCaps) individualNVIDIAFlag() string {
+func (c DriverCaps) individualNVIDIAFlag() (string, bool) {
 	switch c {
 	case CapCompute, CapDisplay, CapGraphics, CapNGX, CapUtility, CapVideo, CapCompat32:
-		return fmt.Sprintf("--%s", c.individualString())
+		return fmt.Sprintf("--%s", c.individualString()), true
 	default:
-		panic(fmt.Sprintf("capability has no NVIDIA flag mapping: %x", uint8(c)))
+		return "", false
 	}
 }
 
@@ -163,7 +174,9 @@ func (c DriverCaps) String() string {
 }
 
 // NVIDIAFlags returns the nvidia-container-cli flags that can be passed to
-// enable the capabilities in the set.
+// enable the capabilities in the set. Privileged capabilities that nvproxy
+// handles internally (e.g. CapProfiling, CapFabricIMEXManagement) have no
+// nvidia-container-cli flag and are skipped.
 func (c DriverCaps) NVIDIAFlags() []string {
 	if c == 0 {
 		return nil
@@ -172,7 +185,9 @@ func (c DriverCaps) NVIDIAFlags() []string {
 	for i := 0; i < numValidCaps; i++ {
 		cap := DriverCaps(1 << i)
 		if c&cap != 0 {
-			caps = append(caps, cap.individualNVIDIAFlag())
+			if flag, ok := cap.individualNVIDIAFlag(); ok {
+				caps = append(caps, flag)
+			}
 		}
 	}
 	return caps
@@ -181,19 +196,11 @@ func (c DriverCaps) NVIDIAFlags() []string {
 // PopularCapabilitySets returns the most commonly used capability sets.
 func PopularCapabilitySets() []DriverCaps {
 	capSets := make(map[DriverCaps]struct{})
-	capSets[SupportedDriverCaps] = struct{}{}
 	capSets[DefaultDriverCaps] = struct{}{}
-	// Add every individual supported capability together with CapUtility.
-	for i := 0; i < numValidCaps; i++ {
-		cap := DriverCaps(1 << i)
-		if cap == CapUtility {
-			continue
-		}
-		if cap&SupportedDriverCaps == 0 {
-			continue
-		}
-		capSets[cap|CapUtility] = struct{}{}
-	}
+	capSets[DefaultDriverCaps|CapGraphics] = struct{}{}
+	capSets[DefaultDriverCaps|CapVideo] = struct{}{}
+	capSets[AllContainerDriverCaps] = struct{}{}
+	capSets[AllContainerDriverCaps|CapProfiling] = struct{}{}
 	// Return as a sorted list.
 	return slices.Sorted(maps.Keys(capSets))
 }

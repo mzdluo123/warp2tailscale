@@ -24,16 +24,16 @@ func (r *DevAddrRange) beforeSave() {}
 // +checklocksignore
 func (r *DevAddrRange) StateSave(stateSinkObject state.Sink) {
 	r.beforeSave()
-	stateSinkObject.Save(0, &r.Start)
-	stateSinkObject.Save(1, &r.End)
+	stateSinkObject.SaveUint64(0, &r.Start)
+	stateSinkObject.SaveUint64(1, &r.End)
 }
 
 func (r *DevAddrRange) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (r *DevAddrRange) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &r.Start)
-	stateSourceObject.Load(1, &r.End)
+	stateSourceObject.LoadUint64(0, &r.Start)
+	stateSourceObject.LoadUint64(1, &r.End)
 }
 
 func (s *DevAddrSet) StateTypeName() string {
@@ -60,7 +60,15 @@ func (s *DevAddrSet) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (s *DevAddrSet) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.LoadValue(0, new([]DevAddrFlatSegment), func(y any) { s.loadRoot(ctx, y.([]DevAddrFlatSegment)) })
+	stateSourceObject.LoadValueTo(0, (*[]DevAddrFlatSegment)(nil), s)
+}
+
+// +checklocksignore
+func (s *DevAddrSet) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 0:
+		s.loadRoot(ctx, stateValue.([]DevAddrFlatSegment))
+	}
 }
 
 func (n *DevAddrnode) StateTypeName() string {
@@ -85,10 +93,10 @@ func (n *DevAddrnode) beforeSave() {}
 // +checklocksignore
 func (n *DevAddrnode) StateSave(stateSinkObject state.Sink) {
 	n.beforeSave()
-	stateSinkObject.Save(0, &n.nrSegments)
+	stateSinkObject.SaveInt(0, &n.nrSegments)
 	stateSinkObject.Save(1, &n.parent)
-	stateSinkObject.Save(2, &n.parentIndex)
-	stateSinkObject.Save(3, &n.hasChildren)
+	stateSinkObject.SaveInt(2, &n.parentIndex)
+	stateSinkObject.SaveBool(3, &n.hasChildren)
 	stateSinkObject.Save(4, &n.maxGap)
 	stateSinkObject.Save(5, &n.keys)
 	stateSinkObject.Save(6, &n.values)
@@ -99,10 +107,10 @@ func (n *DevAddrnode) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (n *DevAddrnode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &n.nrSegments)
+	stateSourceObject.LoadInt(0, &n.nrSegments)
 	stateSourceObject.Load(1, &n.parent)
-	stateSourceObject.Load(2, &n.parentIndex)
-	stateSourceObject.Load(3, &n.hasChildren)
+	stateSourceObject.LoadInt(2, &n.parentIndex)
+	stateSourceObject.LoadBool(3, &n.hasChildren)
 	stateSourceObject.Load(4, &n.maxGap)
 	stateSourceObject.Load(5, &n.keys)
 	stateSourceObject.Load(6, &n.values)
@@ -126,8 +134,8 @@ func (d *DevAddrFlatSegment) beforeSave() {}
 // +checklocksignore
 func (d *DevAddrFlatSegment) StateSave(stateSinkObject state.Sink) {
 	d.beforeSave()
-	stateSinkObject.Save(0, &d.Start)
-	stateSinkObject.Save(1, &d.End)
+	stateSinkObject.SaveUint64(0, &d.Start)
+	stateSinkObject.SaveUint64(1, &d.End)
 	stateSinkObject.Save(2, &d.Value)
 }
 
@@ -135,8 +143,8 @@ func (d *DevAddrFlatSegment) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (d *DevAddrFlatSegment) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &d.Start)
-	stateSourceObject.Load(1, &d.End)
+	stateSourceObject.LoadUint64(0, &d.Start)
+	stateSourceObject.LoadUint64(1, &d.End)
 	stateSourceObject.Load(2, &d.Value)
 }
 
@@ -150,10 +158,14 @@ func (fd *pciDeviceFD) StateFields() []string {
 		"FileDescriptionDefaultImpl",
 		"DentryMetadataFileDescriptionImpl",
 		"NoLockFD",
+		"MappableNoHugepages",
 		"hostFD",
+		"deviceAddress",
+		"containerName",
 		"queue",
 		"mappings",
 		"memmapFile",
+		"tpuproxy",
 	}
 }
 
@@ -164,10 +176,14 @@ func (fd *pciDeviceFD) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(1, &fd.FileDescriptionDefaultImpl)
 	stateSinkObject.Save(2, &fd.DentryMetadataFileDescriptionImpl)
 	stateSinkObject.Save(3, &fd.NoLockFD)
-	stateSinkObject.Save(4, &fd.hostFD)
-	stateSinkObject.Save(5, &fd.queue)
-	stateSinkObject.Save(6, &fd.mappings)
-	stateSinkObject.Save(7, &fd.memmapFile)
+	stateSinkObject.Save(4, &fd.MappableNoHugepages)
+	stateSinkObject.SaveInt32(5, &fd.hostFD)
+	stateSinkObject.SaveString(6, &fd.deviceAddress)
+	stateSinkObject.SaveString(7, &fd.containerName)
+	stateSinkObject.Save(8, &fd.queue)
+	stateSinkObject.Save(9, &fd.mappings)
+	stateSinkObject.Save(10, &fd.memmapFile)
+	stateSinkObject.Save(11, &fd.tpuproxy)
 }
 
 func (fd *pciDeviceFD) afterLoad(context.Context) {}
@@ -178,44 +194,14 @@ func (fd *pciDeviceFD) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.Load(1, &fd.FileDescriptionDefaultImpl)
 	stateSourceObject.Load(2, &fd.DentryMetadataFileDescriptionImpl)
 	stateSourceObject.Load(3, &fd.NoLockFD)
-	stateSourceObject.Load(4, &fd.hostFD)
-	stateSourceObject.Load(5, &fd.queue)
-	stateSourceObject.Load(6, &fd.mappings)
-	stateSourceObject.Load(7, &fd.memmapFile)
-}
-
-func (mf *pciDeviceFdMemmapFile) StateTypeName() string {
-	return "pkg/sentry/devices/tpuproxy/vfio.pciDeviceFdMemmapFile"
-}
-
-func (mf *pciDeviceFdMemmapFile) StateFields() []string {
-	return []string{
-		"DefaultMemoryType",
-		"NoBufferedIOFallback",
-		"fd",
-		"pfm",
-	}
-}
-
-func (mf *pciDeviceFdMemmapFile) beforeSave() {}
-
-// +checklocksignore
-func (mf *pciDeviceFdMemmapFile) StateSave(stateSinkObject state.Sink) {
-	mf.beforeSave()
-	stateSinkObject.Save(0, &mf.DefaultMemoryType)
-	stateSinkObject.Save(1, &mf.NoBufferedIOFallback)
-	stateSinkObject.Save(2, &mf.fd)
-	stateSinkObject.Save(3, &mf.pfm)
-}
-
-func (mf *pciDeviceFdMemmapFile) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (mf *pciDeviceFdMemmapFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &mf.DefaultMemoryType)
-	stateSourceObject.Load(1, &mf.NoBufferedIOFallback)
-	stateSourceObject.Load(2, &mf.fd)
-	stateSourceObject.Load(3, &mf.pfm)
+	stateSourceObject.Load(4, &fd.MappableNoHugepages)
+	stateSourceObject.LoadInt32(5, &fd.hostFD)
+	stateSourceObject.LoadString(6, &fd.deviceAddress)
+	stateSourceObject.LoadString(7, &fd.containerName)
+	stateSourceObject.Load(8, &fd.queue)
+	stateSourceObject.Load(9, &fd.mappings)
+	stateSourceObject.Load(10, &fd.memmapFile)
+	stateSourceObject.Load(11, &fd.tpuproxy)
 }
 
 func (fd *tpuFD) StateTypeName() string {
@@ -228,7 +214,10 @@ func (fd *tpuFD) StateFields() []string {
 		"FileDescriptionDefaultImpl",
 		"DentryMetadataFileDescriptionImpl",
 		"NoLockFD",
+		"MappableNoTrackMappings",
+		"MappableNoHugepages",
 		"hostFD",
+		"containerName",
 		"device",
 		"queue",
 		"memmapFile",
@@ -242,13 +231,14 @@ func (fd *tpuFD) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(1, &fd.FileDescriptionDefaultImpl)
 	stateSinkObject.Save(2, &fd.DentryMetadataFileDescriptionImpl)
 	stateSinkObject.Save(3, &fd.NoLockFD)
-	stateSinkObject.Save(4, &fd.hostFD)
-	stateSinkObject.Save(5, &fd.device)
-	stateSinkObject.Save(6, &fd.queue)
-	stateSinkObject.Save(7, &fd.memmapFile)
+	stateSinkObject.Save(4, &fd.MappableNoTrackMappings)
+	stateSinkObject.Save(5, &fd.MappableNoHugepages)
+	stateSinkObject.SaveInt32(6, &fd.hostFD)
+	stateSinkObject.SaveString(7, &fd.containerName)
+	stateSinkObject.Save(8, &fd.device)
+	stateSinkObject.Save(9, &fd.queue)
+	stateSinkObject.Save(10, &fd.memmapFile)
 }
-
-func (fd *tpuFD) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (fd *tpuFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
@@ -256,38 +246,40 @@ func (fd *tpuFD) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(1, &fd.FileDescriptionDefaultImpl)
 	stateSourceObject.Load(2, &fd.DentryMetadataFileDescriptionImpl)
 	stateSourceObject.Load(3, &fd.NoLockFD)
-	stateSourceObject.Load(4, &fd.hostFD)
-	stateSourceObject.Load(5, &fd.device)
-	stateSourceObject.Load(6, &fd.queue)
-	stateSourceObject.Load(7, &fd.memmapFile)
+	stateSourceObject.Load(4, &fd.MappableNoTrackMappings)
+	stateSourceObject.Load(5, &fd.MappableNoHugepages)
+	stateSourceObject.LoadInt32(6, &fd.hostFD)
+	stateSourceObject.LoadString(7, &fd.containerName)
+	stateSourceObject.Load(8, &fd.device)
+	stateSourceObject.Load(9, &fd.queue)
+	stateSourceObject.Load(10, &fd.memmapFile)
+	stateSourceObject.AfterLoadTo(fd)
 }
-
-func (mf *tpuFDMemmapFile) StateTypeName() string {
-	return "pkg/sentry/devices/tpuproxy/vfio.tpuFDMemmapFile"
-}
-
-func (mf *tpuFDMemmapFile) StateFields() []string {
-	return []string{
-		"NoMapInternal",
-		"fd",
-	}
-}
-
-func (mf *tpuFDMemmapFile) beforeSave() {}
 
 // +checklocksignore
-func (mf *tpuFDMemmapFile) StateSave(stateSinkObject state.Sink) {
-	mf.beforeSave()
-	stateSinkObject.Save(0, &mf.NoMapInternal)
-	stateSinkObject.Save(1, &mf.fd)
+func (fd *tpuFD) StateAfterLoad(ctx context.Context) {
+	fd.afterLoad(ctx)
 }
 
-func (mf *tpuFDMemmapFile) afterLoad(context.Context) {}
+func (t *tpuproxy) StateTypeName() string {
+	return "pkg/sentry/devices/tpuproxy/vfio.tpuproxy"
+}
+
+func (t *tpuproxy) StateFields() []string {
+	return []string{}
+}
+
+func (t *tpuproxy) beforeSave() {}
 
 // +checklocksignore
-func (mf *tpuFDMemmapFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &mf.NoMapInternal)
-	stateSourceObject.Load(1, &mf.fd)
+func (t *tpuproxy) StateSave(stateSinkObject state.Sink) {
+	t.beforeSave()
+}
+
+func (t *tpuproxy) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (t *tpuproxy) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 }
 
 func (dev *tpuDevice) StateTypeName() string {
@@ -299,6 +291,7 @@ func (dev *tpuDevice) StateFields() []string {
 		"minor",
 		"num",
 		"useDevGofer",
+		"tpuproxy",
 	}
 }
 
@@ -307,18 +300,20 @@ func (dev *tpuDevice) beforeSave() {}
 // +checklocksignore
 func (dev *tpuDevice) StateSave(stateSinkObject state.Sink) {
 	dev.beforeSave()
-	stateSinkObject.Save(0, &dev.minor)
-	stateSinkObject.Save(1, &dev.num)
-	stateSinkObject.Save(2, &dev.useDevGofer)
+	stateSinkObject.SaveUint32(0, &dev.minor)
+	stateSinkObject.SaveUint32(1, &dev.num)
+	stateSinkObject.SaveBool(2, &dev.useDevGofer)
+	stateSinkObject.Save(3, &dev.tpuproxy)
 }
 
 func (dev *tpuDevice) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (dev *tpuDevice) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &dev.minor)
-	stateSourceObject.Load(1, &dev.num)
-	stateSourceObject.Load(2, &dev.useDevGofer)
+	stateSourceObject.LoadUint32(0, &dev.minor)
+	stateSourceObject.LoadUint32(1, &dev.num)
+	stateSourceObject.LoadBool(2, &dev.useDevGofer)
+	stateSourceObject.Load(3, &dev.tpuproxy)
 }
 
 func (dev *vfioDevice) StateTypeName() string {
@@ -328,6 +323,7 @@ func (dev *vfioDevice) StateTypeName() string {
 func (dev *vfioDevice) StateFields() []string {
 	return []string{
 		"useDevGofer",
+		"tpuproxy",
 	}
 }
 
@@ -336,14 +332,16 @@ func (dev *vfioDevice) beforeSave() {}
 // +checklocksignore
 func (dev *vfioDevice) StateSave(stateSinkObject state.Sink) {
 	dev.beforeSave()
-	stateSinkObject.Save(0, &dev.useDevGofer)
+	stateSinkObject.SaveBool(0, &dev.useDevGofer)
+	stateSinkObject.Save(1, &dev.tpuproxy)
 }
 
 func (dev *vfioDevice) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (dev *vfioDevice) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &dev.useDevGofer)
+	stateSourceObject.LoadBool(0, &dev.useDevGofer)
+	stateSourceObject.Load(1, &dev.tpuproxy)
 }
 
 func (fd *vfioFD) StateTypeName() string {
@@ -356,7 +354,10 @@ func (fd *vfioFD) StateFields() []string {
 		"FileDescriptionDefaultImpl",
 		"DentryMetadataFileDescriptionImpl",
 		"NoLockFD",
+		"MappableNoTrackMappings",
+		"MappableNoHugepages",
 		"hostFD",
+		"containerName",
 		"device",
 		"queue",
 		"memmapFile",
@@ -370,13 +371,14 @@ func (fd *vfioFD) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(1, &fd.FileDescriptionDefaultImpl)
 	stateSinkObject.Save(2, &fd.DentryMetadataFileDescriptionImpl)
 	stateSinkObject.Save(3, &fd.NoLockFD)
-	stateSinkObject.Save(4, &fd.hostFD)
-	stateSinkObject.Save(5, &fd.device)
-	stateSinkObject.Save(6, &fd.queue)
-	stateSinkObject.Save(7, &fd.memmapFile)
+	stateSinkObject.Save(4, &fd.MappableNoTrackMappings)
+	stateSinkObject.Save(5, &fd.MappableNoHugepages)
+	stateSinkObject.SaveInt32(6, &fd.hostFD)
+	stateSinkObject.SaveString(7, &fd.containerName)
+	stateSinkObject.Save(8, &fd.device)
+	stateSinkObject.Save(9, &fd.queue)
+	stateSinkObject.Save(10, &fd.memmapFile)
 }
-
-func (fd *vfioFD) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (fd *vfioFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
@@ -384,51 +386,30 @@ func (fd *vfioFD) StateLoad(ctx context.Context, stateSourceObject state.Source)
 	stateSourceObject.Load(1, &fd.FileDescriptionDefaultImpl)
 	stateSourceObject.Load(2, &fd.DentryMetadataFileDescriptionImpl)
 	stateSourceObject.Load(3, &fd.NoLockFD)
-	stateSourceObject.Load(4, &fd.hostFD)
-	stateSourceObject.Load(5, &fd.device)
-	stateSourceObject.Load(6, &fd.queue)
-	stateSourceObject.Load(7, &fd.memmapFile)
+	stateSourceObject.Load(4, &fd.MappableNoTrackMappings)
+	stateSourceObject.Load(5, &fd.MappableNoHugepages)
+	stateSourceObject.LoadInt32(6, &fd.hostFD)
+	stateSourceObject.LoadString(7, &fd.containerName)
+	stateSourceObject.Load(8, &fd.device)
+	stateSourceObject.Load(9, &fd.queue)
+	stateSourceObject.Load(10, &fd.memmapFile)
+	stateSourceObject.AfterLoadTo(fd)
 }
-
-func (mf *vfioFDMemmapFile) StateTypeName() string {
-	return "pkg/sentry/devices/tpuproxy/vfio.vfioFDMemmapFile"
-}
-
-func (mf *vfioFDMemmapFile) StateFields() []string {
-	return []string{
-		"NoMapInternal",
-		"fd",
-	}
-}
-
-func (mf *vfioFDMemmapFile) beforeSave() {}
 
 // +checklocksignore
-func (mf *vfioFDMemmapFile) StateSave(stateSinkObject state.Sink) {
-	mf.beforeSave()
-	stateSinkObject.Save(0, &mf.NoMapInternal)
-	stateSinkObject.Save(1, &mf.fd)
-}
-
-func (mf *vfioFDMemmapFile) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (mf *vfioFDMemmapFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &mf.NoMapInternal)
-	stateSourceObject.Load(1, &mf.fd)
+func (fd *vfioFD) StateAfterLoad(ctx context.Context) {
+	fd.afterLoad(ctx)
 }
 
 func init() {
-	state.Register((*DevAddrRange)(nil))
-	state.Register((*DevAddrSet)(nil))
-	state.Register((*DevAddrnode)(nil))
-	state.Register((*DevAddrFlatSegment)(nil))
-	state.Register((*pciDeviceFD)(nil))
-	state.Register((*pciDeviceFdMemmapFile)(nil))
-	state.Register((*tpuFD)(nil))
-	state.Register((*tpuFDMemmapFile)(nil))
-	state.Register((*tpuDevice)(nil))
-	state.Register((*vfioDevice)(nil))
-	state.Register((*vfioFD)(nil))
-	state.Register((*vfioFDMemmapFile)(nil))
+	state.RegisterNoHooks((*DevAddrRange)(nil))
+	state.RegisterNoHooks((*DevAddrSet)(nil))
+	state.RegisterNoHooks((*DevAddrnode)(nil))
+	state.RegisterNoHooks((*DevAddrFlatSegment)(nil))
+	state.RegisterStruct((*pciDeviceFD)(nil))
+	state.RegisterStruct((*tpuFD)(nil))
+	state.RegisterNoHooks((*tpuproxy)(nil))
+	state.RegisterNoHooks((*tpuDevice)(nil))
+	state.RegisterNoHooks((*vfioDevice)(nil))
+	state.RegisterStruct((*vfioFD)(nil))
 }

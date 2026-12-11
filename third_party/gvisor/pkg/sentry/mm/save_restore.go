@@ -19,11 +19,15 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
 // InvalidateUnsavable invokes memmap.Mappable.InvalidateUnsavable on all
 // Mappables mapped by mm.
+//
+// +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context) error {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
@@ -42,7 +46,9 @@ func (mm *MemoryManager) afterLoad(ctx goContext.Context) {
 	mm.mf = pgalloc.MemoryFileFromContext(ctx)
 	mm.haveASIO = mm.p.SupportsAddressSpaceIO()
 	if mm.users.Load() != 0 {
-		as, err := mm.p.NewAddressSpace()
+		as, err := mm.p.NewAddressSpace(platform.AddressSpaceOptions{
+			DisableSyscallPatching: mm.syscallPatchingDisabled, // +checklocksforce: Restore is exclusive.
+		})
 		if err != nil {
 			panic(fmt.Sprintf("failed to create AddressSpace after restore: %v", err))
 		}
@@ -150,7 +156,7 @@ func (v *vma) loadRealPerms(_ goContext.Context, b int) {
 	}
 }
 
-func (p *pma) saveFile() string {
+func (p *pma) saveFile() checkpoint.ResourceID {
 	mf, ok := p.file.(*pgalloc.MemoryFile)
 	if !ok {
 		// InvalidateUnsavable should have caused all such pmas to be
@@ -160,18 +166,18 @@ func (p *pma) saveFile() string {
 	if !mf.IsSavable() {
 		panic(fmt.Sprintf("Can't save pma because its MemoryFile is not savable: %v", mf))
 	}
-	return mf.RestoreID()
+	return mf.ResourceID()
 }
 
-func (p *pma) loadFile(ctx goContext.Context, restoreID string) {
-	if restoreID == "" {
+func (p *pma) loadFile(ctx goContext.Context, resourceID checkpoint.ResourceID) {
+	if !resourceID.Ok() {
 		p.file = pgalloc.MemoryFileFromContext(ctx)
 		return
 	}
 	mfmap := pgalloc.MemoryFileMapFromContext(ctx)
-	mf, ok := mfmap[restoreID]
+	mf, ok := mfmap[resourceID]
 	if !ok {
-		panic(fmt.Sprintf("can't restore pma because its MemoryFile's restore ID %q was not found in CtxMemoryFileMap", restoreID))
+		panic(fmt.Sprintf("can't restore pma because its MemoryFile's resource ID %q was not found in CtxMemoryFileMap", resourceID))
 	}
 	p.file = mf
 }

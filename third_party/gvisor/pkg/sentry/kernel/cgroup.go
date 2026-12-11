@@ -20,6 +20,7 @@ import (
 	"sort"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
@@ -212,7 +213,7 @@ type CgroupImpl interface {
 	// resource type for a given controller.
 	//
 	// See cgroupfs.controller.Charge.
-	Charge(t *Task, d *kernfs.Dentry, ctl CgroupControllerType, res CgroupResourceType, value int64) error
+	Charge(t *Task, ctl CgroupControllerType, res CgroupResourceType, value int64) error
 
 	// ReadControlFromBackground allows a background context to read a cgroup's
 	// control values.
@@ -275,6 +276,9 @@ type cgroupFS interface {
 //
 // +stateify savable
 type CgroupRegistry struct {
+	// v2fs is the cgroup v2 filesystem singleton.
+	v2fs *vfs.Filesystem
+
 	// lastHierarchyID is the id of the last allocated cgroup hierarchy. Valid
 	// ids are from 1 to math.MaxUint32.
 	//
@@ -312,6 +316,43 @@ type CgroupRegistry struct {
 	cgroups map[uint32]CgroupImpl
 }
 
+// IsControllerBound returns true if the controller type is bound to a v1 hierarchy.
+func (r *CgroupRegistry) IsControllerBound(ctype CgroupControllerType) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.controllers[ctype]
+	return ok
+}
+
+// IsCgroup2CtrlBound returns true if the cgroup v2 controller is bound to a v1 hierarchy.
+func (r *CgroupRegistry) IsCgroup2CtrlBound(cType Cgroup2Ctrl) bool {
+	var v1Type CgroupControllerType
+	switch cType {
+	case Cgroup2CPU:
+		v1Type = CgroupControllerCPU
+	case Cgroup2Memory:
+		v1Type = CgroupControllerMemory
+	case Cgroup2PIDs:
+		v1Type = CgroupControllerPIDs
+	default:
+		return false
+	}
+	return r.IsControllerBound(v1Type)
+}
+
+func toCgroup2Ctrl(cType CgroupControllerType) (Cgroup2Ctrl, bool) {
+	switch cType {
+	case CgroupControllerCPU:
+		return Cgroup2CPU, true
+	case CgroupControllerMemory:
+		return Cgroup2Memory, true
+	case CgroupControllerPIDs:
+		return Cgroup2PIDs, true
+	default:
+		return 0, false
+	}
+}
+
 func newCgroupRegistry() *CgroupRegistry {
 	return &CgroupRegistry{
 		controllers:       make(map[CgroupControllerType]CgroupController),
@@ -333,7 +374,21 @@ func (r *CgroupRegistry) nextHierarchyID() (uint32, error) {
 // controllers named in ctypes, and optionally the name specified in name if it
 // isn't empty. If no such FS is found, FindHierarchy return nil. FindHierarchy
 // takes a reference on the returned FS, which is transferred to the caller.
-func (r *CgroupRegistry) FindHierarchy(name string, ctypes []CgroupControllerType) (*vfs.Filesystem, error) {
+func (r *CgroupRegistry) FindHierarchy(ctx context.Context, name string, ctypes []CgroupControllerType) (*vfs.Filesystem, error) {
+	c2fs := r.v2fs.Impl().(Cgroup2FS)
+	c2fs.LockTree()
+	defer c2fs.UnlockTree()
+	// If a dying hierarchy is pruned below, its stolen controllers must be
+	// returned to the v2 hierarchy. That updates task state under cgroup2fs
+	// locks, which must not be acquired under the registry mutex, so
+	// it must happen after r.mu is released but while the tree lock is still
+	// held.
+	var pendingReturns []Cgroup2Ctrl
+	defer func() {
+		for _, cType := range pendingReturns {
+			c2fs.ReturnControllerLocked(ctx, cType)
+		}
+	}()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -348,7 +403,7 @@ func (r *CgroupRegistry) FindHierarchy(name string, ctypes []CgroupControllerTyp
 		if h.match(ctypes) {
 			if !h.fs.TryIncRef() {
 				// May be racing with filesystem destruction, see below.
-				r.unregisterLocked(h.id)
+				pendingReturns = r.unregisterLocked(h.id)
 				return nil, nil
 			}
 			return h.fs, nil
@@ -377,7 +432,7 @@ func (r *CgroupRegistry) FindHierarchy(name string, ctypes []CgroupControllerTyp
 				// uniqueness of controllers enforced by Register, drop the
 				// dying hierarchy now. The eventual unregister by the FS
 				// teardown will become a no-op.
-				r.unregisterLocked(h.id)
+				pendingReturns = r.unregisterLocked(h.id)
 				return nil, nil
 			}
 			return h.fs, nil
@@ -397,7 +452,7 @@ func (r *CgroupRegistry) FindCgroup(ctx context.Context, ctype CgroupControllerT
 		return Cgroup{}, fmt.Errorf("path must be absolute")
 	}
 	k := KernelFromContext(ctx)
-	vfsfs, err := r.FindHierarchy("", []CgroupControllerType{ctype})
+	vfsfs, err := r.FindHierarchy(ctx, "", []CgroupControllerType{ctype})
 	if err != nil {
 		return Cgroup{}, err
 	}
@@ -420,16 +475,31 @@ func (r *CgroupRegistry) FindCgroup(ctx context.Context, ctype CgroupControllerT
 // hierarchy. If any controller is already registered, the function returns an
 // error without modifying the registry. Register sets the hierarchy ID for the
 // filesystem on success.
-func (r *CgroupRegistry) Register(name string, cs []CgroupController, fs cgroupFS) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+//
+// The registry mutex is a leaf: task creation acquires it while holding the
+// new thread group's signal handlers mutex, so no other lock may be acquired
+// under it. Stealing a controller from the v2 hierarchy updates task state
+// under cgroup2fs locks, so the steal runs between two r.mu critical
+// sections: validate, steal, publish. This is safe because every registry
+// mutator (Register, Unregister, FindHierarchy) holds the v2 tree lock
+// exclusively for its full duration, so the registry cannot change between
+// the validation and the publication.
+func (r *CgroupRegistry) Register(ctx context.Context, name string, cs []CgroupController, fs cgroupFS) error {
+	c2fs := r.v2fs.Impl().(Cgroup2FS)
+	c2fs.LockTree()
+	defer c2fs.UnlockTree()
 
 	if name == "" && len(cs) == 0 {
 		return fmt.Errorf("can't register hierarchy with both no controllers and no name")
 	}
 
+	r.mu.Lock()
+	cu := cleanup.Make(r.mu.Unlock)
+	defer cu.Clean()
+
 	for _, c := range cs {
-		if _, ok := r.controllers[c.Type()]; ok {
+		n := c.Type()
+		if _, ok := r.controllers[n]; ok {
 			return fmt.Errorf("controllers may only be mounted on a single hierarchy")
 		}
 	}
@@ -442,6 +512,22 @@ func (r *CgroupRegistry) Register(name string, cs []CgroupController, fs cgroupF
 	if err != nil {
 		return err
 	}
+	cu.Release()
+	r.mu.Unlock()
+
+	for i, c := range cs {
+		if c2Type, ok := toCgroup2Ctrl(c.Type()); ok {
+			if err := c2fs.StealControllerLocked(ctx, c2Type); err != nil {
+				// Rollback steals for earlier controllers
+				for _, rollbackC := range cs[:i] {
+					if rollbackC2Type, ok := toCgroup2Ctrl(rollbackC.Type()); ok {
+						c2fs.ReturnControllerLocked(ctx, rollbackC2Type)
+					}
+				}
+				return err
+			}
+		}
+	}
 
 	// Must not fail below here, once we publish the hierarchy ID.
 
@@ -453,6 +539,7 @@ func (r *CgroupRegistry) Register(name string, cs []CgroupController, fs cgroupF
 		controllers: make(map[CgroupControllerType]CgroupController),
 		fs:          fs.VFSFilesystem(),
 	}
+	r.mu.Lock()
 	for _, c := range cs {
 		n := c.Type()
 		r.controllers[n] = c
@@ -462,26 +549,50 @@ func (r *CgroupRegistry) Register(name string, cs []CgroupController, fs cgroupF
 	if name != "" {
 		r.hierarchiesByName[name] = h
 	}
+	r.mu.Unlock()
 	return nil
 }
 
 // Unregister removes a previously registered hierarchy from the registry. If no
 // such hierarchy is registered, Unregister is a no-op.
-func (r *CgroupRegistry) Unregister(hid uint32) {
+func (r *CgroupRegistry) Unregister(ctx context.Context, hid uint32) {
+	c2fs := r.v2fs.Impl().(Cgroup2FS)
+	c2fs.LockTree()
+	defer c2fs.UnlockTree()
 	r.mu.Lock()
-	r.unregisterLocked(hid)
+	returns := r.unregisterLocked(hid)
 	r.mu.Unlock()
+	// Return stolen controllers to the v2 hierarchy outside r.mu: the return
+	// updates task state under cgroup2fs locks, which must not be acquired
+	// under the (leaf) registry mutex. The exclusive tree lock held across
+	// both steps keeps them atomic with respect to other registry mutators.
+	for _, cType := range returns {
+		c2fs.ReturnControllerLocked(ctx, cType)
+	}
 }
 
-// Precondition: Caller must hold r.mu.
+// unregisterLocked removes the hierarchy with the given id from the registry
+// maps. It returns the controllers that were stolen from the v2 hierarchy,
+// which the caller must hand back via Cgroup2FS.ReturnControllerLocked after
+// releasing r.mu, while still holding the v2 tree lock.
+//
+// Precondition: Caller must hold r.mu and must have called c2fs.LockTree().
 // +checklocks:r.mu
-func (r *CgroupRegistry) unregisterLocked(hid uint32) {
+func (r *CgroupRegistry) unregisterLocked(hid uint32) []Cgroup2Ctrl {
+	var returns []Cgroup2Ctrl
 	if h, ok := r.hierarchies[hid]; ok {
 		for name := range h.controllers {
 			delete(r.controllers, name)
+			if c2Type, isV2Mapped := toCgroup2Ctrl(name); isV2Mapped {
+				returns = append(returns, c2Type)
+			}
 		}
 		delete(r.hierarchies, hid)
+		if h.name != "" {
+			delete(r.hierarchiesByName, h.name)
+		}
 	}
+	return returns
 }
 
 // computeInitialGroups takes a reference on each of the returned cgroups. The
@@ -550,6 +661,15 @@ func (r *CgroupRegistry) NextCgroupID() (uint32, error) {
 func (r *CgroupRegistry) AddCgroup(cg CgroupImpl) {
 	r.mu.Lock()
 	r.cgroups[cg.ID()] = cg
+	r.mu.Unlock()
+}
+
+// RemoveCgroup drops the cgroup with the given ID from the registry. No-op if
+// the ID is not present. Called from cgroupfs when a cgroup directory is
+// removed so that destroyed cgroups are not retained across save/restore.
+func (r *CgroupRegistry) RemoveCgroup(cid uint32) {
+	r.mu.Lock()
+	delete(r.cgroups, cid)
 	r.mu.Unlock()
 }
 

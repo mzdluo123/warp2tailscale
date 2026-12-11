@@ -1,8 +1,8 @@
 diff --git a/wgengine/magicsock/endpoint.go b/wgengine/magicsock/endpoint.go
-index 515b15dc5e13e0d554d24f6e451567bb5d603abb..c6bb6c96fedb6f94255a7991dd4fdf329c097b03 100644
+index 23fdc9782b29023590bee59492a932429f6b7e92..739e84f6ca54f69f3b911e31db0321b0ad30b7b2 100644
 --- a/wgengine/magicsock/endpoint.go
 +++ b/wgengine/magicsock/endpoint.go
-@@ -1049,6 +1049,23 @@ func (de *endpoint) discoPing(res *ipnstate.PingResult, size int, cb func(*ipnst
+@@ -1109,6 +1109,23 @@ func (de *endpoint) discoPing(res *ipnstate.PingResult, size int, cb func(*ipnst
  	errPingTooBig  = errors.New("ping size too big")
  )
  
@@ -23,10 +23,10 @@ index 515b15dc5e13e0d554d24f6e451567bb5d603abb..c6bb6c96fedb6f94255a7991dd4fdf32
 +	return alternate
 +}
 +
- func (de *endpoint) send(buffs [][]byte, offset int) error {
+ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool) error {
  	de.mu.Lock()
  	if de.expired {
-@@ -1069,6 +1086,10 @@ func (de *endpoint) send(buffs [][]byte, offset int) error {
+@@ -1131,6 +1148,10 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
  			de.discoverUDPRelayPathsLocked(now)
  		}
  	}
@@ -37,12 +37,12 @@ index 515b15dc5e13e0d554d24f6e451567bb5d603abb..c6bb6c96fedb6f94255a7991dd4fdf32
  	de.noteTxActivityExtTriggerLocked(now)
  	de.lastSendAny = now
  	de.mu.Unlock()
-@@ -1119,6 +1140,24 @@ func (de *endpoint) send(buffs [][]byte, offset int) error {
+@@ -1181,6 +1202,24 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
  			}
  		}
  
 +		if alternate.ap.IsValid() {
-+			if sent, _ := de.c.sendUDPBatch(alternate, buffs, offset); sent {
++			if sent, _ := de.c.sendUDPBatch(flow, alternate, buffs, offset); sent {
 +				if alternate.ap.Addr().Is4() {
 +					de.c.metrics.outboundPacketsIPv4Total.Add(int64(len(buffs)))
 +					de.c.metrics.outboundBytesIPv4Total.Add(int64(txBytes))
@@ -63,12 +63,12 @@ index 515b15dc5e13e0d554d24f6e451567bb5d603abb..c6bb6c96fedb6f94255a7991dd4fdf32
  		if update := de.c.connCounter.Load(); err == nil && update != nil {
  			update(0, netip.AddrPortFrom(de.nodeAddr, 0), udpAddr.ap, len(buffs), txBytes, false)
 diff --git a/wgengine/magicsock/endpoint_test.go b/wgengine/magicsock/endpoint_test.go
-index 593cf1455b0c6560c71880f427461b341d17e119..79c6e92e8f030c9083f420e810f6f55d5308f489 100644
+index ce9b832693c91a808f4e25d7ea0b5b75e8e622d6..5691008de5ca86655da1f07c9e856cf518cb8e48 100644
 --- a/wgengine/magicsock/endpoint_test.go
 +++ b/wgengine/magicsock/endpoint_test.go
-@@ -687,3 +687,19 @@ func Test_endpoint_handlePongConnLocked(t *testing.T) {
- 		})
- 	}
+@@ -1337,3 +1337,19 @@ func TestChangedActiveDiscoLocked(t *testing.T) {
+ 		}
+ 	})
  }
 +
 +func TestAlternateDirectPath(t *testing.T) {
@@ -87,10 +87,18 @@ index 593cf1455b0c6560c71880f427461b341d17e119..79c6e92e8f030c9083f420e810f6f55d
 +	}
 +}
 diff --git a/wgengine/magicsock/magicsock.go b/wgengine/magicsock/magicsock.go
-index f4f5f94f4f1f97f59dd016a60dd827af8e09ff1e..2748decc6e63fef7c93f4dc7ae8ff046bb53a5f6 100644
+index edda0be72be2687e2f2130a2f46d70f23bc4c492..0a5d66d9d9eeb3d8d8fe337d0a289ac93fd5e758 100644
 --- a/wgengine/magicsock/magicsock.go
 +++ b/wgengine/magicsock/magicsock.go
-@@ -48,6 +48,7 @@
+@@ -23,6 +23,7 @@
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/tailscale/wireguard-go/conn"
+@@ -47,6 +48,7 @@
  	"tailscale.com/net/sockopts"
  	"tailscale.com/net/sockstats"
  	"tailscale.com/net/stun"
@@ -98,7 +106,7 @@ index f4f5f94f4f1f97f59dd016a60dd827af8e09ff1e..2748decc6e63fef7c93f4dc7ae8ff046
  	"tailscale.com/net/tstun"
  	"tailscale.com/syncs"
  	"tailscale.com/tailcfg"
-@@ -155,6 +156,11 @@ type metrics struct {
+@@ -156,6 +158,11 @@ type metrics struct {
  
  // A Conn routes UDP packets and actively manages a list of its endpoints.
  type Conn struct {
@@ -110,15 +118,7 @@ index f4f5f94f4f1f97f59dd016a60dd827af8e09ff1e..2748decc6e63fef7c93f4dc7ae8ff046
  	// This block mirrors the contents and field order of the Options
  	// struct. Initialized once at construction, then constant.
  
-@@ -589,7 +595,6 @@ func newConn(logf logger.Logf) *Conn {
- 	c.receiveBatchPool = sync.Pool{New: func() any {
- 		msgs := make([]ipv6.Message, c.bind.BatchSize())
- 		for i := range msgs {
--			msgs[i].Buffers = make([][]byte, 1)
- 			msgs[i].OOB = make([]byte, batching.MinControlMessageSize())
- 		}
- 		batch := &receiveBatch{
-@@ -644,7 +649,32 @@ func NewConn(opts Options) (*Conn, error) {
+@@ -655,7 +662,32 @@ func NewConn(opts Options) (*Conn, error) {
  		return nil, errors.New("magicsock.Options.EventBus must be non-nil")
  	}
  
@@ -151,7 +151,7 @@ index f4f5f94f4f1f97f59dd016a60dd827af8e09ff1e..2748decc6e63fef7c93f4dc7ae8ff046
  	if !opts.ForceDiscoKey.IsZero() {
  		c.discoAtomic.Set(opts.ForceDiscoKey)
  	}
-@@ -1381,6 +1411,11 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
+@@ -1424,6 +1456,11 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
  		addAddr(ep, tailcfg.EndpointExplicitConf)
  	}
  
@@ -163,7 +163,7 @@ index f4f5f94f4f1f97f59dd016a60dd827af8e09ff1e..2748decc6e63fef7c93f4dc7ae8ff046
  	if localAddr := c.pconn4.LocalAddr(); localAddr.IP.IsUnspecified() {
  		ips, loopback, err := netmon.LocalAddresses()
  		if err != nil {
-@@ -1395,6 +1430,9 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
+@@ -1438,6 +1475,9 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
  			ips = loopback
  		}
  		for _, ip := range ips {
@@ -173,73 +173,107 @@ index f4f5f94f4f1f97f59dd016a60dd827af8e09ff1e..2748decc6e63fef7c93f4dc7ae8ff046
  			addAddr(netip.AddrPortFrom(ip, uint16(localAddr.Port)), tailcfg.EndpointLocal)
  		}
  	} else {
-@@ -1689,23 +1727,24 @@ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, is
- }
- 
- type receiveBatch struct {
--	msgs []ipv6.Message
-+	msgs  []ipv6.Message
-+	buffs [][]byte
- }
- 
--func (c *Conn) getReceiveBatchForBuffs(buffs [][]byte) *receiveBatch {
--	batch := c.receiveBatchPool.Get().(*receiveBatch)
-+func (batch *receiveBatch) bindBuffers(buffs [][]byte) {
-+	if len(buffs) == len(batch.buffs) && (len(buffs) == 0 || &buffs[0] == &batch.buffs[0]) {
-+		return
-+	}
-+	// WireGuard replaces individual packet buffers after each read but normally
-+	// reuses the slice of descriptors. Point each message at its descriptor so
-+	// the next read sees those replacements without rebuilding the whole batch.
- 	for i := range buffs {
--		batch.msgs[i].Buffers[0] = buffs[i]
--		batch.msgs[i].OOB = batch.msgs[i].OOB[:cap(batch.msgs[i].OOB)]
-+		batch.msgs[i].Buffers = buffs[i : i+1 : i+1]
- 	}
--	return batch
--}
--
--func (c *Conn) putReceiveBatch(batch *receiveBatch) {
--	for i := range batch.msgs {
--		batch.msgs[i] = ipv6.Message{Buffers: batch.msgs[i].Buffers, OOB: batch.msgs[i].OOB}
-+	for i := len(buffs); i < len(batch.buffs); i++ {
-+		batch.msgs[i].Buffers = nil
- 	}
--	c.receiveBatchPool.Put(batch)
-+	batch.buffs = buffs
- }
- 
- func (c *Conn) receiveIPv4() conn.ReceiveFunc {
-@@ -1747,8 +1786,9 @@ func (c *Conn) mkReceiveFunc(ruc *RebindingUDPConn, healthItem *health.ReceiveFu
- 			panic("nil RebindingUDPConn")
- 		}
- 
--		batch := c.getReceiveBatchForBuffs(buffs)
--		defer c.putReceiveBatch(batch)
-+		batch := c.receiveBatchPool.Get().(*receiveBatch)
-+		defer c.receiveBatchPool.Put(batch)
-+		batch.bindBuffers(buffs)
- 		for {
- 			numMsgs, err := ruc.ReadBatch(batch.msgs[:len(buffs)], 0)
- 			if err != nil {
-@@ -3678,9 +3718,16 @@ func (c *Conn) listenPacket(network string, port uint16) (nettype.PacketConn, er
+@@ -3915,8 +3955,12 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
+ 	} else {
  		ctx = sockstats.WithSockStats(ctx, sockstats.LabelMagicsockConnUDP6, c.logf)
  	}
- 	addr := net.JoinHostPort("", fmt.Sprint(port))
-+	if network == "udp6" && c.bindIPv6.IsValid() {
-+		addr = netip.AddrPortFrom(c.bindIPv6, port).String()
-+	}
++	bindIPv6 := network == "udp6" && c.bindIPv6.IsValid()
  	if c.testOnlyPacketListener != nil {
- 		return nettype.MakePacketListenerWithNetIP(c.testOnlyPacketListener).ListenPacket(ctx, network, addr)
+ 		addr := net.JoinHostPort("", fmt.Sprint(port))
++		if bindIPv6 {
++			addr = netip.AddrPortFrom(c.bindIPv6, port).String()
++		}
+ 		pconn, err := nettype.MakePacketListenerWithNetIP(c.testOnlyPacketListener).ListenPacket(ctx, network, addr)
+ 		if err != nil {
+ 			return nil, 0, err
+@@ -3931,14 +3975,23 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
+ 		}
+ 		return []nettype.PacketConn{pconn}, port, nil
  	}
-+	if network == "udp6" && c.bindIPv6.IsValid() {
+-	pconns, boundPort, err := sockopts.BindUDPGroup(
+-		ctx,
+-		logger.WithPrefix(c.logf, "magicsock: "+network+": "),
+-		c.udpSockets,
+-		netns.Listener(c.logf, c.netMon).Control,
+-		network,
+-		port,
++	var (
++		pconns []nettype.PacketConn
++		err    error
+ 	)
++	if bindIPv6 {
 +		// Let the host route this source address through its own interface.
-+		return nettype.MakePacketListenerWithNetIP(&net.ListenConfig{}).ListenPacket(ctx, network, addr)
++		pconns, boundPort, err = c.listenGroupAt(ctx, network, c.bindIPv6, port)
++	} else {
++		pconns, boundPort, err = sockopts.BindUDPGroup(
++			ctx,
++			logger.WithPrefix(c.logf, "magicsock: "+network+": "),
++			c.udpSockets,
++			netns.Listener(c.logf, c.netMon).Control,
++			network,
++			port,
++		)
 +	}
- 	return nettype.MakePacketListenerWithNetIP(netns.Listener(c.logf, c.netMon)).ListenPacket(ctx, network, addr)
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+@@ -3948,6 +4001,55 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
+ 	return pconns, boundPort, nil
  }
  
-@@ -3716,7 +3763,11 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
++// listenGroupAt is like [sockopts.BindUDPGroup], but binds ip rather than the
++// unspecified address, and without [netns] control, so that the host routes
++// the bound source address through its own interface.
++func (c *Conn) listenGroupAt(ctx context.Context, network string, ip netip.Addr, port uint16) (pconns []nettype.PacketConn, boundPort uint16, err error) {
++	listen := func(control sockopts.ControlFunc, port uint16) (*net.UDPConn, error) {
++		lc := net.ListenConfig{Control: control}
++		pconn, err := lc.ListenPacket(ctx, network, netip.AddrPortFrom(ip, port).String())
++		if err != nil {
++			return nil, err
++		}
++		uc, ok := pconn.(*net.UDPConn)
++		if !ok {
++			pconn.Close()
++			return nil, fmt.Errorf("%q (%T) is not a UDP network", network, pconn)
++		}
++		return uc, nil
++	}
++	first, err := listen(nil, port)
++	if err != nil {
++		return nil, 0, err
++	}
++	boundPort = uint16(first.LocalAddr().(*net.UDPAddr).Port)
++	pconns = append(make([]nettype.PacketConn, 0, c.udpSockets), first)
++	if c.udpSockets <= 1 || !canShareUDPPort {
++		return pconns, boundPort, nil
++	}
++	// As in BindUDPGroup, the first socket binds exclusively, then shares.
++	rc, err := sockopts.RawConn(first)
++	if err == nil {
++		err = sockopts.SetReusePort(rc)
++	}
++	if err != nil {
++		c.logf("magicsock: %s: sharing bound port %d: %v", network, boundPort, err)
++		return pconns, boundPort, nil
++	}
++	joining := func(_, _ string, rc syscall.RawConn) error {
++		return sockopts.SetReusePort(rc)
++	}
++	for len(pconns) < c.udpSockets {
++		pconn, err := listen(joining, boundPort)
++		if err != nil {
++			c.logf("magicsock: %s: binding socket %d of %d on port %d: %v", network, len(pconns)+1, c.udpSockets, boundPort, err)
++			break
++		}
++		pconns = append(pconns, pconn)
++	}
++	return pconns, boundPort, nil
++}
++
+ // bindSocket binds UDP sockets to ruc.
+ // Network indicates the UDP socket type; it must be "udp4" or "udp6".
+ // If ruc had existing UDP sockets bound, it closes those sockets.
+@@ -3991,7 +4093,11 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
  	// Second best is the port that is currently in use.
  	// If those fail, fall back to 0.
  	var ports []uint16
@@ -251,20 +285,12 @@ index f4f5f94f4f1f97f59dd016a60dd827af8e09ff1e..2748decc6e63fef7c93f4dc7ae8ff046
 +	if port != 0 {
  		ports = append(ports, port)
  	}
- 	if ruc.pconn != nil && curPortFate == keepCurrentPort {
+ 	if ruc.group.bound > 0 && curPortFate == keepCurrentPort {
 diff --git a/wgengine/magicsock/magicsock_test.go b/wgengine/magicsock/magicsock_test.go
-index 322252f2b394819e9e8eb67d51ae6a150ace0cc1..d80c0736b2b3d86c9dd7848077aedd9133d5faca 100644
+index 8fdbefddc9788ee0cbb84154ab550a5b757ba0fc..cb71d0962a1b09408b3a6464d1aa3cf167b46b32 100644
 --- a/wgengine/magicsock/magicsock_test.go
 +++ b/wgengine/magicsock/magicsock_test.go
-@@ -39,6 +39,7 @@
- 	"go4.org/mem"
- 	"golang.org/x/net/icmp"
- 	"golang.org/x/net/ipv4"
-+	"golang.org/x/net/ipv6"
- 	"tailscale.com/control/controlknobs"
- 	"tailscale.com/derp/derpserver"
- 	"tailscale.com/disco"
-@@ -408,6 +409,65 @@ func meshStacks(logf logger.Logf, mutateNetmap func(idx int, nm *netmap.NetworkM
+@@ -461,6 +461,65 @@ func meshStacks(logf logger.Logf, mutateNetmap func(idx int, nm *netmap.NetworkM
  	}
  }
  
@@ -330,31 +356,3 @@ index 322252f2b394819e9e8eb67d51ae6a150ace0cc1..d80c0736b2b3d86c9dd7848077aedd91
  func TestNewConn(t *testing.T) {
  	tstest.PanicOnLog()
  	tstest.ResourceCheck(t)
-@@ -4514,3 +4574,27 @@ func TestSendingTSMPDiscoTimer(t *testing.T) {
- 		t.Errorf("expected only one event, got: %s", err)
- 	}
- }
-+
-+func TestReceiveBatchBindBuffers(t *testing.T) {
-+	b := receiveBatch{msgs: make([]ipv6.Message, 3)}
-+	first := [][]byte{{1}, {2}, {3}}
-+	b.bindBuffers(first)
-+	first[1] = []byte{4}
-+	b.bindBuffers(first)
-+	if got := b.msgs[1].Buffers[0][0]; got != 4 {
-+		t.Fatalf("replacement buffer = %d", got)
-+	}
-+	next := [][]byte{{5}, {6}, {7}}
-+	b.bindBuffers(next)
-+	if got := b.msgs[0].Buffers[0][0]; got != 5 {
-+		t.Fatalf("different batch of same length = %d", got)
-+	}
-+	b.bindBuffers(next[1:])
-+	if b.msgs[2].Buffers != nil || b.msgs[0].Buffers[0][0] != 6 {
-+		t.Fatal("shorter batch retained stale descriptors")
-+	}
-+	b.bindBuffers(nil)
-+	if b.msgs[0].Buffers != nil || b.msgs[1].Buffers != nil {
-+		t.Fatal("empty batch retained caller buffers")
-+	}
-+}

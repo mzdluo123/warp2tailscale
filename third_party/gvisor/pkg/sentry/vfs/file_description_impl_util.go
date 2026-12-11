@@ -21,6 +21,7 @@ import (
 	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -132,7 +133,7 @@ func (FileDescriptionDefaultImpl) Seek(ctx context.Context, offset int64, whence
 
 // Sync implements FileDescriptionImpl.Sync analogously to
 // file_operations::fsync == NULL in Linux.
-func (FileDescriptionDefaultImpl) Sync(ctx context.Context) error {
+func (FileDescriptionDefaultImpl) Sync(ctx context.Context, opts SyncOptions) error {
 	return linuxerr.EINVAL
 }
 
@@ -145,6 +146,12 @@ func (FileDescriptionDefaultImpl) ConfigureMMap(ctx context.Context, opts *memma
 // Ioctl implements FileDescriptionImpl.Ioctl analogously to
 // file_operations::unlocked_ioctl == NULL in Linux.
 func (FileDescriptionDefaultImpl) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
+	// Return EOPNOTSUPP for reflink ioctls when the filesystem
+	// does not support remap_file_range, matching Linux behavior.
+	switch args[1].Uint() {
+	case linux.FICLONE, linux.FICLONERANGE, linux.FIDEDUPERANGE:
+		return 0, linuxerr.EOPNOTSUPP
+	}
 	return 0, linuxerr.ENOTTY
 }
 
@@ -173,12 +180,28 @@ func (FileDescriptionDefaultImpl) RemoveXattr(ctx context.Context, name string) 
 	return linuxerr.ENOTSUP
 }
 
+// GetPosixACL implements FileDescriptionImpl.GetPosixACL for filesystems that
+// do not support POSIX ACLs.
+func (FileDescriptionDefaultImpl) GetPosixACL(ctx context.Context, t ACLType) (*PosixACL, error) {
+	return nil, nil
+}
+
+// SetPosixACL implements FileDescriptionImpl.SetPosixACL for filesystems that
+// do not support POSIX ACLs.
+func (FileDescriptionDefaultImpl) SetPosixACL(ctx context.Context, t ACLType, acl *PosixACL, clearSGID bool) (*PosixACL, linux.FileMode, error) {
+	return nil, 0, linuxerr.EOPNOTSUPP
+}
+
 // RegisterFileAsyncHandler implements FileDescriptionImpl.RegisterFileAsyncHandler.
+//
+// +checklocks:fd.flagsMu
 func (FileDescriptionDefaultImpl) RegisterFileAsyncHandler(fd *FileDescription) error {
 	return fd.asyncHandler.Register(fd)
 }
 
 // UnregisterFileAsyncHandler implements FileDescriptionImpl.UnregisterFileAsyncHandler.
+//
+// +checklocks:fd.flagsMu
 func (FileDescriptionDefaultImpl) UnregisterFileAsyncHandler(fd *FileDescription) {
 	fd.asyncHandler.Unregister(fd)
 }
@@ -232,6 +255,47 @@ func (DentryMetadataFileDescriptionImpl) SetStat(ctx context.Context, opts SetSt
 	panic("illegal call to DentryMetadataFileDescriptionImpl.SetStat")
 }
 
+// DynamicBytesPollEvents represents the poll events that are triggered
+// when a dynamic bytes file is updated.
+const DynamicBytesPollEvents = waiter.EventPri | waiter.EventErr
+
+// DynamicBytesPoller represents a handle to notify a dynamic bytes file when
+// its data has been updated.
+//
+// +stateify savable
+type DynamicBytesPoller struct {
+	// queue is notified when the data has been updated
+	queue waiter.Queue
+
+	// seq is a counter that increases monotonically when
+	// the dynamic bytes file data is updated
+	seq atomicbitops.Uint64
+}
+
+// Notify is called to indicate that the data in the dynamic bytes file
+// should be reported to userspace as having changed.
+func (p *DynamicBytesPoller) Notify() {
+	p.seq.Add(1)
+	p.queue.Notify(waiter.ReadableEvents | DynamicBytesPollEvents)
+}
+
+// EventRegister passes through a waiter to the DynamicBytesPoller's
+// underlying queue.
+func (p *DynamicBytesPoller) EventRegister(e *waiter.Entry) {
+	p.queue.EventRegister(e)
+}
+
+// EventUnregister passes through a waiter unregistration to the
+// DynamicBytesPoller's underlying queue.
+func (p *DynamicBytesPoller) EventUnregister(e *waiter.Entry) {
+	p.queue.EventUnregister(e)
+}
+
+// Seq returns the current sequence number for the poller.
+func (p *DynamicBytesPoller) Seq() uint64 {
+	return p.seq.Load()
+}
+
 // DynamicBytesSource represents a data source for a
 // DynamicBytesFileDescriptionImpl.
 //
@@ -239,6 +303,13 @@ func (DentryMetadataFileDescriptionImpl) SetStat(ctx context.Context, opts SetSt
 type DynamicBytesSource interface {
 	// Generate writes the file's contents to buf.
 	Generate(ctx context.Context, buf *bytes.Buffer) error
+}
+
+// PollableDynamicBytesSource represents a data source for
+// a DynamicBytesFileDescriptionImpl that supports polling.
+type PollableDynamicBytesSource interface {
+	DynamicBytesSource
+	GetDynamicBytesPoller(ctx context.Context) *DynamicBytesPoller
 }
 
 // StaticData implements DynamicBytesSource over a static string.
@@ -280,7 +351,7 @@ type DynamicBytesFileDescriptionImpl struct {
 	data     DynamicBytesSource // immutable
 	mu       sync.Mutex         `state:"nosave"` // protects the following fields
 	buf      bytes.Buffer       `state:".([]byte)"`
-	off      int64
+	off      atomicbitops.Int64
 	lastRead int64 // offset at which the last Read, PRead, or Seek ended
 }
 
@@ -334,8 +405,8 @@ func (fd *DynamicBytesFileDescriptionImpl) PRead(ctx context.Context, dst userme
 // Read implements FileDescriptionImpl.Read.
 func (fd *DynamicBytesFileDescriptionImpl) Read(ctx context.Context, dst usermem.IOSequence, opts ReadOptions) (int64, error) {
 	fd.mu.Lock()
-	n, err := fd.preadLocked(ctx, dst, fd.off, &opts)
-	fd.off += n
+	n, err := fd.preadLocked(ctx, dst, fd.off.Load(), &opts)
+	fd.off.Add(n)
 	fd.mu.Unlock()
 	return n, err
 }
@@ -348,7 +419,7 @@ func (fd *DynamicBytesFileDescriptionImpl) Seek(ctx context.Context, offset int6
 	case linux.SEEK_SET:
 		// Use offset as given.
 	case linux.SEEK_CUR:
-		offset += fd.off
+		offset += fd.off.Load()
 	default:
 		// fs/seq_file:seq_lseek() rejects SEEK_END etc.
 		return 0, linuxerr.EINVAL
@@ -362,13 +433,13 @@ func (fd *DynamicBytesFileDescriptionImpl) Seek(ctx context.Context, offset int6
 		fd.buf.Reset()
 		if err := fd.data.Generate(ctx, &fd.buf); err != nil {
 			fd.buf.Reset()
-			fd.off = 0
+			fd.off.Store(0)
 			fd.lastRead = 0
 			return 0, err
 		}
 		fd.lastRead = offset
 	}
-	fd.off = offset
+	fd.off.Store(offset)
 	return offset, nil
 }
 
@@ -408,8 +479,8 @@ func (fd *DynamicBytesFileDescriptionImpl) PWrite(ctx context.Context, src userm
 // Write implements FileDescriptionImpl.Write.
 func (fd *DynamicBytesFileDescriptionImpl) Write(ctx context.Context, src usermem.IOSequence, opts WriteOptions) (int64, error) {
 	fd.mu.Lock()
-	n, err := fd.pwriteLocked(ctx, src, fd.off, opts)
-	fd.off += n
+	n, err := fd.pwriteLocked(ctx, src, fd.off.Load(), opts)
+	fd.off.Add(n)
 	fd.mu.Unlock()
 	return n, err
 }
@@ -437,6 +508,11 @@ func GenericProxyDeviceConfigureMMap(fd *FileDescription, m memmap.Mappable, opt
 	}
 	opts.RequirePlatformEffect = true
 	return GenericConfigureMMap(fd, m, opts)
+}
+
+// Offset returns the current offset of the file description.
+func (fd *DynamicBytesFileDescriptionImpl) Offset() int64 {
+	return fd.off.Load()
 }
 
 // LockFD may be used by most implementations of FileDescriptionImpl.Lock*

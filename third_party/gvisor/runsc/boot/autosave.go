@@ -15,13 +15,13 @@
 package boot
 
 import (
-	"bytes"
 	"fmt"
+	"io"
 
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
-	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
@@ -31,17 +31,16 @@ import (
 
 func getTargetForSaveResume(l *Loader) func(k *kernel.Kernel) {
 	return func(k *kernel.Kernel) {
-		// Store the state file contents in a buffer for save-resume.
-		// There is no need to verify the state file, we just need the
-		// sandbox to continue running after save.
-		var buf bytes.Buffer
+		// Discard the state file contents for save-resume. There is no need to
+		// verify the state file, we just need the sandbox to continue running
+		// after save.
 		saveOpts := state.SaveOpts{
 			Autosave:    true,
 			Resume:      true,
-			Destination: &buf,
+			Destination: io.Discard,
 		}
 		defer saveOpts.Close()
-		l.saveWithOpts(&saveOpts, &control.SaveRestoreExecOpts{})
+		l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
 	}
 }
 
@@ -63,7 +62,7 @@ func getTargetForSaveRestore(l *Loader, files []*fd.FD) func(k *kernel.Kernel) {
 				saveOpts.PagesFile = stateio.NewPagesFileFDWriterDefault(int32(files[2].Release()))
 			}
 			defer saveOpts.Close()
-			l.saveWithOpts(&saveOpts, &control.SaveRestoreExecOpts{})
+			l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
 		})
 	}
 }

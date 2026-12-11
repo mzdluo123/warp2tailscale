@@ -1,8 +1,8 @@
 diff --git a/pkg/tcpip/network/ipv6/ipv6.go b/pkg/tcpip/network/ipv6/ipv6.go
-index 757d8a7c8e3ad10e8917fff22aadb08f01b194e4..01e4aea2ef628bbe666312fe0e9fbdec0c0133c4 100644
+index 0adf617ff2bba0e09e0bace4511177ef5b344f79..488c226500e5547849397f95d5ee34aa8b46aa4e 100644
 --- a/pkg/tcpip/network/ipv6/ipv6.go
 +++ b/pkg/tcpip/network/ipv6/ipv6.go
-@@ -897,7 +897,7 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer, protocol
+@@ -1026,7 +1026,7 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer, protocol
  	}
  
  	if packetMustBeFragmented(pkt, networkMTU) {
@@ -11,7 +11,7 @@ index 757d8a7c8e3ad10e8917fff22aadb08f01b194e4..01e4aea2ef628bbe666312fe0e9fbdec
  			// As per RFC 2460, section 4.5:
  			//   Unlike IPv4, fragmentation in IPv6 is performed only by source nodes,
  			//   not by routers along a packet's delivery path.
-@@ -1143,21 +1143,24 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
+@@ -1279,21 +1279,24 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
  		stats.MalformedPacketsReceived.Increment()
  		return
  	}
@@ -41,7 +41,7 @@ index 757d8a7c8e3ad10e8917fff22aadb08f01b194e4..01e4aea2ef628bbe666312fe0e9fbdec
  				stats.InvalidDestinationAddressesReceived.Increment()
  				return
  			}
-@@ -1165,7 +1168,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
+@@ -1301,7 +1304,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
  
  		stk := e.protocol.stack
  		if stk.HandleLocal() {
@@ -50,7 +50,7 @@ index 757d8a7c8e3ad10e8917fff22aadb08f01b194e4..01e4aea2ef628bbe666312fe0e9fbdec
  			if addressEndpoint != nil {
  				// The source address is one of our own, so we never should have gotten
  				// a packet like this unless HandleLocal is false or our NIC is the
-@@ -1197,7 +1200,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
+@@ -1331,7 +1334,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
  
  	// CheckPrerouting can modify the backing storage of the packet, so refresh
  	// the header.
@@ -59,7 +59,7 @@ index 757d8a7c8e3ad10e8917fff22aadb08f01b194e4..01e4aea2ef628bbe666312fe0e9fbdec
  	e.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */)
  }
  
-@@ -1220,7 +1223,7 @@ func (e *endpoint) handleLocalPacket(pkt *stack.PacketBuffer, canSkipRXChecksum
+@@ -1359,7 +1362,7 @@ func (e *endpoint) handleLocalPacket(pkt *stack.PacketBuffer, canSkipRXChecksum
  	defer hView.Release()
  	h := header.IPv6(hView.AsSlice())
  
@@ -68,7 +68,7 @@ index 757d8a7c8e3ad10e8917fff22aadb08f01b194e4..01e4aea2ef628bbe666312fe0e9fbdec
  		return
  	}
  
-@@ -1454,6 +1457,20 @@ func (e *endpoint) deliverPacketLocally(h header.IPv6, pkt *stack.PacketBuffer,
+@@ -1591,6 +1594,20 @@ func (e *endpoint) deliverPacketLocally(h header.IPv6, pkt *stack.PacketBuffer,
  		}
  	}
  
@@ -89,7 +89,7 @@ index 757d8a7c8e3ad10e8917fff22aadb08f01b194e4..01e4aea2ef628bbe666312fe0e9fbdec
  	// Any returned error is only useful for terminating execution early, but
  	// we have nothing left to do, so we can drop it.
  	_ = e.processExtensionHeaders(h, pkt, false /* forwarding */)
-@@ -1522,7 +1539,7 @@ func (e *endpoint) processExtensionHeader(it *header.IPv6PayloadIterator, pkt **
+@@ -1659,7 +1676,7 @@ func (e *endpoint) processExtensionHeader(it *header.IPv6PayloadIterator, pkt **
  			return true, err
  		}
  	case header.IPv6RawPayloadHeader:
@@ -98,7 +98,7 @@ index 757d8a7c8e3ad10e8917fff22aadb08f01b194e4..01e4aea2ef628bbe666312fe0e9fbdec
  			return true, err
  		}
  	case header.IPv6ExperimentExtHdr:
-@@ -1576,7 +1593,7 @@ func (e *endpoint) processExtensionHeaders(h header.IPv6, pkt *stack.PacketBuffe
+@@ -1724,7 +1741,7 @@ func (e *endpoint) processExtensionHeaders(h header.IPv6, pkt *stack.PacketBuffe
  	}
  }
  
@@ -107,7 +107,7 @@ index 757d8a7c8e3ad10e8917fff22aadb08f01b194e4..01e4aea2ef628bbe666312fe0e9fbdec
  	stats := e.stats.ip
  	// If the last header in the payload isn't a known IPv6 extension header,
  	// handle it as if it is transport layer data.å
-@@ -1598,13 +1615,17 @@ func (e *endpoint) processIPv6RawPayloadHeader(extHdr *header.IPv6RawPayloadHead
+@@ -1746,13 +1763,17 @@ func (e *endpoint) processIPv6RawPayloadHeader(extHdr *header.IPv6RawPayloadHead
  		return fmt.Errorf("could not consume %d bytes", trim)
  	}
  
@@ -126,7 +126,7 @@ index 757d8a7c8e3ad10e8917fff22aadb08f01b194e4..01e4aea2ef628bbe666312fe0e9fbdec
  	stats.PacketsDelivered.Increment()
  	if proto == header.ICMPv6ProtocolNumber {
  		e.handleICMP(pkt, hasFragmentHeader, routerAlert)
-@@ -2917,14 +2938,14 @@ func buildNextFragment(pf *fragmentation.PacketFragmenter, originalIPHeaders hea
+@@ -3090,14 +3111,14 @@ func buildNextFragment(pf *fragmentation.PacketFragmenter, originalIPHeaders hea
  	return fragPkt, more
  }
  

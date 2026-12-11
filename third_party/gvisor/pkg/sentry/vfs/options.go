@@ -116,6 +116,8 @@ type MountOptions struct {
 	// Locked determines whether to lock this mount so it cannot be unmounted by
 	// normal user processes.
 	Locked bool
+
+	lockReadOnly bool
 }
 
 // OpenOptions contains options to VirtualFilesystem.OpenAt() and
@@ -191,7 +193,7 @@ type SetStatOptions struct {
 
 	// ClearPrivs is a directive from the chown and truncate family of syscalls
 	// to the filesystem's SetStat implementation to clear the SUID and SGID
-	// bits on the file.
+	// bits on the file and other privilege-granting state.
 	ClearPrivs bool
 }
 

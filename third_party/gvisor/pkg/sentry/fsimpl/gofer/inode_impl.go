@@ -21,7 +21,6 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
-	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
@@ -109,9 +108,7 @@ func (i *inode) writeHandle() handle {
 	}
 }
 
-// Preconditions:
-//   - !d.isSynthetic().
-//   - fs.renameMu is locked.
+// Precondition: !d.isSynthetic().
 func (d *dentry) openHandle(ctx context.Context, read, write, trunc bool) (handle, error) {
 	flags := uint32(unix.O_RDONLY)
 	switch {
@@ -131,7 +128,7 @@ func (d *dentry) openHandle(ctx context.Context, read, write, trunc bool) (handl
 	case *lisafsInode:
 		return it.openHandle(ctx, flags)
 	case *directfsInode:
-		return it.openHandle(ctx, flags, d)
+		return it.openHandle(flags)
 	default:
 		panic("unknown inode implementation")
 	}
@@ -155,16 +152,21 @@ func (i *inode) updateHandles(ctx context.Context, h handle, readable, writable 
 //   - i.handleMu must be locked.
 //   - !d.isSynthetic().
 func (i *inode) closeHostFDs() {
+	// Close FDs, other than what is owned by i.mmapFile.
 	// We can use RacyLoad() because i.handleMu is locked.
-	if i.readFD.RacyLoad() >= 0 {
-		_ = unix.Close(int(i.readFD.RacyLoad()))
+	realMmapFD := i.mmapFile.FD()
+	readFD := int(i.readFD.RacyLoad())
+	if readFD >= 0 && readFD != realMmapFD {
+		_ = unix.Close(readFD)
 	}
-	if i.writeFD.RacyLoad() >= 0 && i.readFD.RacyLoad() != i.writeFD.RacyLoad() {
+	if writeFD := int(i.writeFD.RacyLoad()); writeFD >= 0 && readFD != writeFD && writeFD != realMmapFD {
 		_ = unix.Close(int(i.writeFD.RacyLoad()))
 	}
 	i.readFD = atomicbitops.FromInt32(-1)
 	i.writeFD = atomicbitops.FromInt32(-1)
 	i.mmapFD = atomicbitops.FromInt32(-1)
+
+	i.mmapFile.MappableRelease() // eventually closes realMmapFD
 
 	switch it := i.impl.(type) {
 	case *directfsInode:
@@ -198,9 +200,7 @@ func (i *inode) updateMetadataLocked(ctx context.Context, h handle) error {
 	}
 }
 
-// Preconditions:
-//   - !d.isSynthetic().
-//   - fs.renameMu is locked.
+// Precondition: !d.isSynthetic().
 func (d *dentry) prepareSetStat(ctx context.Context, stat *linux.Statx) error {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
@@ -213,13 +213,12 @@ func (d *dentry) prepareSetStat(ctx context.Context, stat *linux.Statx) error {
 	}
 }
 
-// Precondition: fs.renameMu is locked if d is a socket.
 func (d *dentry) chmod(ctx context.Context, mode uint16) error {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
 		return chmod(ctx, it.controlFD, mode)
 	case *directfsInode:
-		return it.chmod(ctx, mode, d)
+		return it.chmod(mode)
 	default:
 		panic("unknown inode implementation")
 	}
@@ -228,13 +227,12 @@ func (d *dentry) chmod(ctx context.Context, mode uint16) error {
 // Preconditions:
 //   - !d.isSynthetic().
 //   - i.handleMu is locked.
-//   - fs.renameMu is locked.
 func (d *dentry) setStatLocked(ctx context.Context, stat *linux.Statx) (uint32, error, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
 		return it.controlFD.SetStat(ctx, stat)
 	case *directfsInode:
-		failureMask, failureErr := it.setStatLocked(ctx, stat, d)
+		failureMask, failureErr := it.setStatLocked(stat)
 		return failureMask, failureErr, nil
 	default:
 		panic("unknown inode implementation")
@@ -296,8 +294,7 @@ func (d *dentry) listXattrImpl(ctx context.Context, size uint64) ([]string, erro
 	case *lisafsInode:
 		return it.controlFD.ListXattr(ctx, size)
 	case *directfsInode:
-		// Consistent with runsc/fsgofer.
-		return nil, linuxerr.EOPNOTSUPP
+		return it.listXattr(ctx, size, d)
 	default:
 		panic("unknown inode implementation")
 	}
@@ -321,21 +318,19 @@ func (d *dentry) setXattrImpl(ctx context.Context, opts *vfs.SetXattrOptions) er
 	case *lisafsInode:
 		return it.controlFD.SetXattr(ctx, opts.Name, opts.Value, opts.Flags)
 	case *directfsInode:
-		// Consistent with runsc/fsgofer.
-		return linuxerr.EOPNOTSUPP
+		return it.setXattr(ctx, opts, d)
 	default:
 		panic("unknown inode implementation")
 	}
 }
 
 // Precondition: !d.isSynthetic().
-func (i *inode) removeXattrImpl(ctx context.Context, name string) error {
-	switch it := i.impl.(type) {
+func (d *dentry) removeXattrImpl(ctx context.Context, name string) error {
+	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
 		return it.controlFD.RemoveXattr(ctx, name)
 	case *directfsInode:
-		// Consistent with runsc/fsgofer.
-		return linuxerr.EOPNOTSUPP
+		return it.removeXattr(ctx, name, d)
 	default:
 		panic("unknown inode implementation")
 	}
@@ -453,17 +448,24 @@ func (i *inode) allocate(ctx context.Context, mode, offset, length uint64) error
 //   - fs.renameMu is locked.
 func (d *dentry) connect(ctx context.Context, sockType linux.SockType) (int, error) {
 	creds := auth.CredentialsOrNilFromContext(ctx)
+	// The host reports these IDs as the client's SO_PEERCRED, which Linux
+	// derives from the effective (not filesystem) IDs.
 	euid := lisafs.NoUID
 	egid := lisafs.NoGID
+	var groups []lisafs.GID
 	if creds != nil {
 		euid = lisafs.UID(creds.EffectiveKUID)
 		egid = lisafs.GID(creds.EffectiveKGID)
+		groups = make([]lisafs.GID, len(creds.ExtraKGIDs))
+		for i, kgid := range creds.ExtraKGIDs {
+			groups[i] = lisafs.GID(kgid)
+		}
 	}
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.Connect(ctx, sockType, euid, egid)
+		return it.controlFD.Connect(ctx, sockType, euid, egid, groups)
 	case *directfsInode:
-		return it.connect(ctx, sockType, euid, egid, d)
+		return it.connect(ctx, sockType, euid, egid, groups, d)
 	default:
 		panic("unknown inode implementation")
 	}
@@ -494,12 +496,12 @@ func (i *inode) unlink(ctx context.Context, name string, flags uint32) error {
 }
 
 // Precondition: !d.isSynthetic().
-func (i *inode) rename(ctx context.Context, oldName string, newParent *dentry, newName string) error {
+func (i *inode) rename(ctx context.Context, oldName string, newParent *dentry, newName string, flags uint32) error {
 	switch it := i.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.RenameAt(ctx, oldName, newParent.inode.impl.(*lisafsInode).controlFD.ID(), newName)
+		return it.controlFD.RenameAt(ctx, oldName, newParent.inode.impl.(*lisafsInode).controlFD.ID(), newName, flags)
 	case *directfsInode:
-		return fsutil.RenameAt(it.controlFD, oldName, newParent.inode.impl.(*directfsInode).controlFD, newName)
+		return fsutil.RenameAt2(it.controlFD, oldName, newParent.inode.impl.(*directfsInode).controlFD, newName, flags)
 	default:
 		panic("unknown inode implementation")
 	}
@@ -606,31 +608,14 @@ func (d *dentry) readHandleForDeleted(ctx context.Context) (handle, error) {
 	if d.inode.isReadHandleOk() {
 		return d.inode.readHandle(), nil
 	}
-	switch dt := d.inode.impl.(type) {
-	case *lisafsInode:
-		// ensureSharedHandle locks handleMu for write. Unlock it temporarily.
-		d.inode.handleMu.RUnlock()
-		err := d.ensureSharedHandle(ctx, true /* read */, false /* write */, false /* trunc */)
-		d.inode.handleMu.RLock()
-		if err != nil {
-			return handle{}, fmt.Errorf("failed to open read handle: %w", err)
-		}
-		return d.inode.readHandle(), nil
-	case *directfsInode:
-		// The sentry does not have access to any procfs mount which it could use
-		// to re-open dt.controlFD with a different mode (via /proc/self/fd/). The
-		// file is unlinked, so we can't use openat(parent.controlFD, name) either.
-		// dt.controlFD must be a read-only FD (see tryOpen() documentation). Just
-		// seek the control FD to 0 and return it. The control FD is not used for
-		// reading by the sentry, so this should be safe.
-		// TODO(b/431481259): Use dentry.ensureSharedHandle() here as well.
-		if _, err := unix.Seek(dt.controlFD, 0, unix.SEEK_SET); err != nil {
-			return handle{}, fmt.Errorf("failed to seek control FD to 0: %w", err)
-		}
-		return handle{fd: int32(dt.controlFD)}, nil
-	default:
-		panic("unknown inode implementation")
+	// ensureSharedHandle locks handleMu for write. Unlock it temporarily.
+	d.inode.handleMu.RUnlock()
+	err := d.ensureSharedHandle(ctx, true /* read */, false /* write */, false /* trunc */)
+	d.inode.handleMu.RLock()
+	if err != nil {
+		return handle{}, fmt.Errorf("failed to open read handle: %w", err)
 	}
+	return d.inode.readHandle(), nil
 }
 
 // doRevalidation calls into r.start's dentry implementation to perform

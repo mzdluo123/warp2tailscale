@@ -42,7 +42,7 @@ func TestSACKRepairRestartsResendTimer(t *testing.T) {
 	s.RTO = 200 * time.Millisecond
 	s.resendTimer.init(clock, func() {})
 	defer s.resendTimer.cleanup()
-	seg := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.MakeWithData([]byte("payload")))
+	seg := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.MakeWithData([]byte("payload")), 0)
 	defer seg.DecRef()
 	seg.flags = header.TCPFlagAck
 	if err := s.sendSegment(seg); err != nil {

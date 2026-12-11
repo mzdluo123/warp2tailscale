@@ -8,6 +8,165 @@ import (
 	"gvisor.dev/gvisor/pkg/state"
 )
 
+func (ct *ctTarget) StateTypeName() string {
+	return "pkg/sentry/socket/netfilter.ctTarget"
+}
+
+func (ct *ctTarget) StateFields() []string {
+	return []string{
+		"CTTarget",
+	}
+}
+
+func (ct *ctTarget) beforeSave() {}
+
+// +checklocksignore
+func (ct *ctTarget) StateSave(stateSinkObject state.Sink) {
+	ct.beforeSave()
+	stateSinkObject.Save(0, &ct.CTTarget)
+}
+
+func (ct *ctTarget) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (ct *ctTarget) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &ct.CTTarget)
+}
+
+func (cm *ctTargetMaker) StateTypeName() string {
+	return "pkg/sentry/socket/netfilter.ctTargetMaker"
+}
+
+func (cm *ctTargetMaker) StateFields() []string {
+	return []string{
+		"NetworkProtocol",
+	}
+}
+
+func (cm *ctTargetMaker) beforeSave() {}
+
+// +checklocksignore
+func (cm *ctTargetMaker) StateSave(stateSinkObject state.Sink) {
+	cm.beforeSave()
+	stateSinkObject.Save(0, &cm.NetworkProtocol)
+}
+
+func (cm *ctTargetMaker) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (cm *ctTargetMaker) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &cm.NetworkProtocol)
+}
+
+func (mt *markTarget) StateTypeName() string {
+	return "pkg/sentry/socket/netfilter.markTarget"
+}
+
+func (mt *markTarget) StateFields() []string {
+	return []string{
+		"mark",
+		"mask",
+		"networkProtocol",
+	}
+}
+
+func (mt *markTarget) beforeSave() {}
+
+// +checklocksignore
+func (mt *markTarget) StateSave(stateSinkObject state.Sink) {
+	mt.beforeSave()
+	stateSinkObject.SaveUint32(0, &mt.mark)
+	stateSinkObject.SaveUint32(1, &mt.mask)
+	stateSinkObject.Save(2, &mt.networkProtocol)
+}
+
+func (mt *markTarget) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (mt *markTarget) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint32(0, &mt.mark)
+	stateSourceObject.LoadUint32(1, &mt.mask)
+	stateSourceObject.Load(2, &mt.networkProtocol)
+}
+
+func (mm *markTargetMaker) StateTypeName() string {
+	return "pkg/sentry/socket/netfilter.markTargetMaker"
+}
+
+func (mm *markTargetMaker) StateFields() []string {
+	return []string{
+		"NetworkProtocol",
+	}
+}
+
+func (mm *markTargetMaker) beforeSave() {}
+
+// +checklocksignore
+func (mm *markTargetMaker) StateSave(stateSinkObject state.Sink) {
+	mm.beforeSave()
+	stateSinkObject.Save(0, &mm.NetworkProtocol)
+}
+
+func (mm *markTargetMaker) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (mm *markTargetMaker) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &mm.NetworkProtocol)
+}
+
+func (mt *masqueradeTarget) StateTypeName() string {
+	return "pkg/sentry/socket/netfilter.masqueradeTarget"
+}
+
+func (mt *masqueradeTarget) StateFields() []string {
+	return []string{
+		"MasqueradeTarget",
+		"raw",
+	}
+}
+
+func (mt *masqueradeTarget) beforeSave() {}
+
+// +checklocksignore
+func (mt *masqueradeTarget) StateSave(stateSinkObject state.Sink) {
+	mt.beforeSave()
+	stateSinkObject.Save(0, &mt.MasqueradeTarget)
+	stateSinkObject.Save(1, &mt.raw)
+}
+
+func (mt *masqueradeTarget) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (mt *masqueradeTarget) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &mt.MasqueradeTarget)
+	stateSourceObject.Load(1, &mt.raw)
+}
+
+func (mm *masqueradeTargetMaker) StateTypeName() string {
+	return "pkg/sentry/socket/netfilter.masqueradeTargetMaker"
+}
+
+func (mm *masqueradeTargetMaker) StateFields() []string {
+	return []string{
+		"NetworkProtocol",
+	}
+}
+
+func (mm *masqueradeTargetMaker) beforeSave() {}
+
+// +checklocksignore
+func (mm *masqueradeTargetMaker) StateSave(stateSinkObject state.Sink) {
+	mm.beforeSave()
+	stateSinkObject.Save(0, &mm.NetworkProtocol)
+}
+
+func (mm *masqueradeTargetMaker) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (mm *masqueradeTargetMaker) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &mm.NetworkProtocol)
+}
+
 func (at *acceptTarget) StateTypeName() string {
 	return "pkg/sentry/socket/netfilter.acceptTarget"
 }
@@ -278,8 +437,8 @@ func (jt *JumpTarget) beforeSave() {}
 // +checklocksignore
 func (jt *JumpTarget) StateSave(stateSinkObject state.Sink) {
 	jt.beforeSave()
-	stateSinkObject.Save(0, &jt.Offset)
-	stateSinkObject.Save(1, &jt.RuleNum)
+	stateSinkObject.SaveUint32(0, &jt.Offset)
+	stateSinkObject.SaveInt(1, &jt.RuleNum)
 	stateSinkObject.Save(2, &jt.NetworkProtocol)
 }
 
@@ -287,21 +446,105 @@ func (jt *JumpTarget) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (jt *JumpTarget) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &jt.Offset)
-	stateSourceObject.Load(1, &jt.RuleNum)
+	stateSourceObject.LoadUint32(0, &jt.Offset)
+	stateSourceObject.LoadInt(1, &jt.RuleNum)
 	stateSourceObject.Load(2, &jt.NetworkProtocol)
 }
 
+func (rt *rejectIPv4Target) StateTypeName() string {
+	return "pkg/sentry/socket/netfilter.rejectIPv4Target"
+}
+
+func (rt *rejectIPv4Target) StateFields() []string {
+	return []string{
+		"RejectIPv4Target",
+	}
+}
+
+func (rt *rejectIPv4Target) beforeSave() {}
+
+// +checklocksignore
+func (rt *rejectIPv4Target) StateSave(stateSinkObject state.Sink) {
+	rt.beforeSave()
+	stateSinkObject.Save(0, &rt.RejectIPv4Target)
+}
+
+func (rt *rejectIPv4Target) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (rt *rejectIPv4Target) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &rt.RejectIPv4Target)
+}
+
+func (rt *rejectIPv6Target) StateTypeName() string {
+	return "pkg/sentry/socket/netfilter.rejectIPv6Target"
+}
+
+func (rt *rejectIPv6Target) StateFields() []string {
+	return []string{
+		"RejectIPv6Target",
+	}
+}
+
+func (rt *rejectIPv6Target) beforeSave() {}
+
+// +checklocksignore
+func (rt *rejectIPv6Target) StateSave(stateSinkObject state.Sink) {
+	rt.beforeSave()
+	stateSinkObject.Save(0, &rt.RejectIPv6Target)
+}
+
+func (rt *rejectIPv6Target) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (rt *rejectIPv6Target) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &rt.RejectIPv6Target)
+}
+
+func (rm *rejectTargetMaker) StateTypeName() string {
+	return "pkg/sentry/socket/netfilter.rejectTargetMaker"
+}
+
+func (rm *rejectTargetMaker) StateFields() []string {
+	return []string{
+		"NetworkProtocol",
+	}
+}
+
+func (rm *rejectTargetMaker) beforeSave() {}
+
+// +checklocksignore
+func (rm *rejectTargetMaker) StateSave(stateSinkObject state.Sink) {
+	rm.beforeSave()
+	stateSinkObject.Save(0, &rm.NetworkProtocol)
+}
+
+func (rm *rejectTargetMaker) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (rm *rejectTargetMaker) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &rm.NetworkProtocol)
+}
+
 func init() {
-	state.Register((*acceptTarget)(nil))
-	state.Register((*dropTarget)(nil))
-	state.Register((*errorTarget)(nil))
-	state.Register((*userChainTarget)(nil))
-	state.Register((*returnTarget)(nil))
-	state.Register((*redirectTarget)(nil))
-	state.Register((*standardTargetMaker)(nil))
-	state.Register((*errorTargetMaker)(nil))
-	state.Register((*redirectTargetMaker)(nil))
-	state.Register((*nfNATTargetMaker)(nil))
-	state.Register((*JumpTarget)(nil))
+	state.RegisterNoHooks((*ctTarget)(nil))
+	state.RegisterNoHooks((*ctTargetMaker)(nil))
+	state.RegisterNoHooks((*markTarget)(nil))
+	state.RegisterNoHooks((*markTargetMaker)(nil))
+	state.RegisterNoHooks((*masqueradeTarget)(nil))
+	state.RegisterNoHooks((*masqueradeTargetMaker)(nil))
+	state.RegisterNoHooks((*acceptTarget)(nil))
+	state.RegisterNoHooks((*dropTarget)(nil))
+	state.RegisterNoHooks((*errorTarget)(nil))
+	state.RegisterNoHooks((*userChainTarget)(nil))
+	state.RegisterNoHooks((*returnTarget)(nil))
+	state.RegisterNoHooks((*redirectTarget)(nil))
+	state.RegisterNoHooks((*standardTargetMaker)(nil))
+	state.RegisterNoHooks((*errorTargetMaker)(nil))
+	state.RegisterNoHooks((*redirectTargetMaker)(nil))
+	state.RegisterNoHooks((*nfNATTargetMaker)(nil))
+	state.RegisterNoHooks((*JumpTarget)(nil))
+	state.RegisterNoHooks((*rejectIPv4Target)(nil))
+	state.RegisterNoHooks((*rejectIPv6Target)(nil))
+	state.RegisterNoHooks((*rejectTargetMaker)(nil))
 }

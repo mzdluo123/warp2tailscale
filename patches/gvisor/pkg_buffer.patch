@@ -1,5 +1,5 @@
 diff --git a/pkg/buffer/buffer.go b/pkg/buffer/buffer.go
-index 0f352c0dc8ef693b2f54f2c82046a07b89ec6eb6..1158fdb02698b0b4f68f7ce99ebd0f50553b6989 100644
+index 91c1ff430af7ac07d18c080d14691c5861346258..30fd44eb0fa0b722e1da9a099d416b56dbf749e8 100644
 --- a/pkg/buffer/buffer.go
 +++ b/pkg/buffer/buffer.go
 @@ -41,13 +41,10 @@ func (b *Buffer) removeView(v *View) {

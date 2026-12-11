@@ -229,7 +229,7 @@ go test tailscale.com/wgengine/netstack/gro -run '^$' -bench '^BenchmarkTCPRecei
 
 在同一台 Linux 出口服务器上交替运行优化前后的版本，1200 字节 TCP 载荷的中位耗时从 438 ns 降到 170 ns，每包堆分配从 1 次降到 0 次。评估实际出口服务时，还需同时记录完整下载期间的服务 CPU 时间、下载字节数和负载下的 RTT。
 
-WARP 接收路径使用基于 quic-go v0.59.0 的本地版本。QUIC 接收队列接管解析器已复制的 DATAGRAM 载荷，开启 `warp.http3_receive_ring` 时，HTTP/3 流在收到首个数据报时分配 32 槽环形队列。可单独测量这两段的每包耗时和分配量。
+WARP 接收路径使用基于 quic-go v0.66.0 的本地版本。QUIC 接收队列接管解析器已复制的 DATAGRAM 载荷，开启 `warp.http3_receive_ring` 时，HTTP/3 流在收到首个数据报时分配 32 槽环形队列。可单独测量这两段的每包耗时和分配量。
 
 ```sh
 (cd third_party/quic-go && go test -run '^$' -cpu 1 -benchmem \

@@ -55,7 +55,7 @@ func TestTailnetProxy(t *testing.T) {
 		Name: "test", RegionID: 1, HostName: "127.0.0.1", IPv4: "127.0.0.1", IPv6: "none",
 		DERPPort: relay.Listener.Addr().(*net.TCPAddr).Port, STUNPort: stun.Port, InsecureForTests: true,
 	}}}
-	control := &testcontrol.Server{DERPMap: &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{1: region}}}
+	control := &testcontrol.Server{DERPMap: &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{1: region}}}
 	control.HTTPTestServer = httptest.NewServer(control)
 	t.Cleanup(control.HTTPTestServer.Close)
 	node := func(host, cc string) *tsnet.Server {

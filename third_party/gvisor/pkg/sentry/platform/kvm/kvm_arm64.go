@@ -20,7 +20,10 @@ package kvm
 import (
 	"fmt"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/hostsyscall"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
@@ -65,9 +68,34 @@ type kvmVcpuEvents struct {
 
 // updateGlobalOnce does global initialization. It has to be called only once.
 func updateGlobalOnce(fd int) error {
+	if err := disableHostPAC(); err != nil {
+		return err
+	}
 	err := updateSystemValues(int(fd))
+
+	maxIPA, errno := hostsyscall.RawSyscall(unix.SYS_IOCTL, uintptr(fd), KVM_CHECK_EXTENSION, _KVM_CAP_ARM_VM_IPA_SIZE)
+	if errno == 0 && maxIPA > 0 {
+		if maxIPA < 40 {
+			ring0.PhysicalAddressBits = uintptr(maxIPA)
+		} else {
+			ring0.PhysicalAddressBits = 40
+		}
+	}
+
 	ring0.Init()
+	initFaultBlocks()
+
+	excludeVvarRegion = vvarMemslotUnusable(fd)
+	if excludeVvarRegion {
+		// Not a warning to make tests pass that match on not getting any warnings.
+		log.Infof("[vvar] region will not be mapped into the KVM guest! Performance will suffer!")
+	}
 	physicalInit()
+
+	// Explicitly configure address space for 48-bit VA.
+	// KVM only supports 48-bit page tables (ring0.VirtualAddressBits == 48).
+	arch.ConfigureAddressSpace(1 << 48)
+
 	// The linux.Task represents the possible largest task size, which the UserspaceSize shouldn't be larger than.
 	if linux.TaskSize < ring0.UserspaceSize {
 		return fmt.Errorf("gVisor doesn't support 3-level page tables on KVM platform. Try to recompile the kernel with CONFIG_ARM64_VA_BITS_48")

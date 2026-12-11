@@ -1,8 +1,8 @@
 diff --git a/net/packet/icmp6.go b/net/packet/icmp6.go
-index a91db53c9e50c669b3a3d3c30848eb09fb85c955..577980b5f6b6497a9486ce8c921088ba604f2d00 100644
+index faa45c8537b19ae740fe9c478889b3fa6cc1a13e..242bdb7401c9774db90237b89ef062366992db49 100644
 --- a/net/packet/icmp6.go
 +++ b/net/packet/icmp6.go
-@@ -151,15 +151,8 @@ func checksumCombine(a, b uint16) uint16 {
+@@ -156,15 +156,8 @@ func checksumCombine(a, b uint16) uint16 {
  func checksumBytes(buf []byte, initial uint16) uint16 {
  	v := uint32(initial)
  
@@ -20,10 +20,10 @@ index a91db53c9e50c669b3a3d3c30848eb09fb85c955..577980b5f6b6497a9486ce8c921088ba
  		v += uint32(buf[n]) << 8
  	}
 diff --git a/net/packet/packet.go b/net/packet/packet.go
-index b41e0dcd9330128c7ee45da3440de401662089d8..758c04a1497f8807a63487efec97095b45e15896 100644
+index 5877a632b45df17c5b04ba7c4d9995bfb87eeb03..159f17c3cd26d9f391e2ee8d3791c36cfd60e065 100644
 --- a/net/packet/packet.go
 +++ b/net/packet/packet.go
-@@ -36,6 +36,8 @@
+@@ -51,6 +51,8 @@
  
  // Parsed is a minimal decoding of a packet suitable for use in filters.
  type Parsed struct {
@@ -32,7 +32,7 @@ index b41e0dcd9330128c7ee45da3440de401662089d8..758c04a1497f8807a63487efec97095b
  	// b is the byte buffer that this decodes.
  	b []byte
  	// subofs is the offset of IP subprotocol.
-@@ -88,6 +90,7 @@ func (p *Parsed) String() string {
+@@ -103,6 +105,7 @@ func (p *Parsed) String() string {
  // and shouldn't need any memory allocation.
  func (q *Parsed) Decode(b []byte) {
  	q.b = b

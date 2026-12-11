@@ -23,11 +23,12 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/hostarch"
-	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/util"
+	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -59,15 +60,17 @@ type tpuFD struct {
 	vfs.FileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
+	memmap.MappableNoTrackMappings
+	memmap.MappableNoHugepages
 
-	// If hostFD is -1, this file descriptor has been restored from a save state,
-	// and should be treated as invalid. Any operations on this file descriptor
-	// will effectively be a no-op.
-	hostFD int32
+	hostFD        int32
+	containerName string
 
-	device     *tpuDevice
-	queue      waiter.Queue
-	memmapFile tpuFDMemmapFile
+	device *tpuDevice
+	queue  waiter.Queue
+	// TODO: IIUC, tpuFD corresponds to Linux's
+	// drivers/vfio/vfio.c:vfio_group_fops, which does not support mmap at all.
+	memmapFile fsutil.MmapNoInternalFile
 }
 
 func (fd *tpuFD) isRestored() bool {
@@ -76,14 +79,14 @@ func (fd *tpuFD) isRestored() bool {
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *tpuFD) Release(context.Context) {
+	defer fd.device.tpuproxy.untrackFD(fd)
 	if fd.isRestored() {
 		return
 	}
 	fdnotifier.RemoveFD(fd.hostFD)
 	fd.queue.Notify(waiter.EventHUp)
-	if err := unix.Close(int(fd.hostFD)); err != nil {
-		log.Warningf("close(%d) tpuFD failed: %v", fd.hostFD, err)
-	}
+	fd.memmapFile.Closer = &fd.memmapFile
+	fd.memmapFile.MappableRelease() // eventually closes fd.hostFD
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -140,9 +143,7 @@ func (fd *tpuFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 	case linux.VFIO_GROUP_UNSET_CONTAINER:
 		return util.IOCTLInvoke[uint32, uintptr](fd.hostFD, linux.VFIO_GROUP_UNSET_CONTAINER, 0)
 	case linux.VFIO_GROUP_GET_DEVICE_FD:
-		ret, cleanup, err := fd.getPciDeviceFd(t, args[2].Pointer())
-		defer cleanup()
-		return ret, err
+		return fd.getPciDeviceFd(t, args[2].Pointer())
 	}
 	return 0, linuxerr.ENOSYS
 }
@@ -164,28 +165,37 @@ func (fd *tpuFD) setContainer(ctx context.Context, t *kernel.Task, arg hostarch.
 	return util.IOCTLInvokePtrArg[uint32](fd.hostFD, linux.VFIO_GROUP_SET_CONTAINER, &vfioContainer.hostFD)
 }
 
-// It will be the caller's responsibility to call the returned cleanup function.
-func (fd *tpuFD) getPciDeviceFd(t *kernel.Task, arg hostarch.Addr) (uintptr, func(), error) {
-	pciAddress, err := t.CopyInString(arg, hostarch.PageSize)
+func (fd *tpuFD) getPciDeviceFd(t *kernel.Task, arg hostarch.Addr) (uintptr, error) {
+	pciAddress, err := t.CopyInString(arg, int(hostarch.PageSize))
 	if err != nil {
-		return 0, func() {}, err
+		return 0, err
 	}
 	// Build a NUL-terminated slice of bytes containing the PCI address.
 	pciAddressBytes, err := unix.ByteSliceFromString(pciAddress)
 	if err != nil {
-		return 0, func() {}, err
+		return 0, err
 	}
 	// Pass the address of the PCI address' first byte which can be
 	// recognized by the IOCTL syscall.
 	hostFD, err := util.IOCTLInvokePtrArg[uint32](fd.hostFD, linux.VFIO_GROUP_GET_DEVICE_FD, &pciAddressBytes[0])
 	if err != nil {
-		return 0, func() {}, err
+		return 0, err
 	}
 	pciDevFD := &pciDeviceFD{
-		hostFD: int32(hostFD),
+		hostFD:        int32(hostFD),
+		deviceAddress: pciAddress,
+		containerName: fd.containerName,
+		tpuproxy:      fd.device.tpuproxy,
 	}
-	cleanup := func() {
+	// Initialize a mapping that is backed by a host FD.
+	pciDevFD.memmapFile.SetFD(int(hostFD))
+	// TODO: Letting pciDevFD.memmapFile's memory type default to
+	// MemoryTypeWriteBack is consistent with legacy behavior, but not clearly
+	// correct; drivers/vfio/pci/vfio_pci_core.c:vfio_pci_core_mmap() uses
+	// pgprot_noncached(), which would correspond to our MemoryTypeUncached.
+	if err := fdnotifier.AddFD(int32(hostFD), &fd.queue); err != nil {
 		unix.Close(int(hostFD))
+		return 0, err
 	}
 	// See drivers/vfio/group.c:vfio_device_open_file(), the PCI device
 	// is accessed for both reads and writes.
@@ -193,20 +203,19 @@ func (fd *tpuFD) getPciDeviceFd(t *kernel.Task, arg hostarch.Addr) (uintptr, fun
 	defer vd.DecRef(t)
 	if err := pciDevFD.vfsfd.Init(pciDevFD, linux.O_RDWR, t.Credentials(), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		SpecialFile:       true,
 	}); err != nil {
-		return 0, cleanup, err
-	}
-	if err := fdnotifier.AddFD(int32(hostFD), &fd.queue); err != nil {
-		return 0, cleanup, err
+		fdnotifier.RemoveFD(int32(hostFD))
+		unix.Close(int(hostFD))
+		return 0, err
 	}
 	defer pciDevFD.vfsfd.DecRef(t)
 	newFD, err := t.NewFDFrom(0, &pciDevFD.vfsfd, kernel.FDFlags{})
 	if err != nil {
-		return 0, cleanup, err
+		return 0, err
 	}
-	// Initialize a mapping that is backed by a host FD.
-	pciDevFD.memmapFile.fd = pciDevFD
-	return uintptr(newFD), func() {}, nil
+	pciDevFD.tpuproxy.trackFD(pciDevFD)
+	return uintptr(newFD), nil
 }
 
 // DevAddrSet tracks device address ranges that have been mapped.

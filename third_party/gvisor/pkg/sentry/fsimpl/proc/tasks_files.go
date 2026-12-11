@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -186,14 +187,47 @@ var _ dynamicInode = (*statData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (*statData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	// TODO(b/37226836): We currently export only zero CPU stats. We could
-	// at least provide some aggregate stats.
-	var cpu cpuStats
-	fmt.Fprintf(buf, "cpu  %s\n", cpu)
-
 	k := kernel.KernelFromContext(ctx)
-	for c, max := uint(0), k.ApplicationCores(); c < max; c++ {
-		fmt.Fprintf(buf, "cpu%d %s\n", c, cpu)
+
+	// gVisor does not track per-CPU usage. Instead, report the kernel-wide
+	// aggregate user and system CPU time (maintained by the CPU clock ticker)
+	// and approximate idle time from uptime. This allows utilities like top(1)
+	// and htop(1) to compute non-zero CPU usage from the delta between
+	// successive reads of /proc/stat.
+	cpu := k.CPUStats()
+
+	cores := k.ApplicationCores()
+	uptime := ktime.NowFromContext(ctx).Sub(k.Timekeeper().BootTime())
+
+	userTicks := uint64(linux.ClockTFromDuration(cpu.UserTime))
+	sysTicks := uint64(linux.ClockTFromDuration(cpu.SysTime))
+
+	// Idle time is the total available CPU time (one uptime's worth per core)
+	// minus the time spent doing work.
+	var idleTicks uint64
+	if total := uint64(linux.ClockTFromDuration(uptime)) * uint64(cores); total > userTicks+sysTicks {
+		idleTicks = total - userTicks - sysTicks
+	}
+
+	fmt.Fprintf(buf, "cpu  %s\n", cpuStats{user: userTicks, system: sysTicks, idle: idleTicks})
+
+	// gVisor has no per-CPU accounting, so distribute the aggregate stats
+	// evenly across the application cores, assigning any remainder to cpu0.
+	// The per-CPU lines therefore sum back to the aggregate "cpu" line. This
+	// makes the aggregate statistic a reasonable approximation of the total CPU
+	// usage across all cores.
+	for c := uint(0); c < cores; c++ {
+		per := cpuStats{
+			user:   userTicks / uint64(cores),
+			system: sysTicks / uint64(cores),
+			idle:   idleTicks / uint64(cores),
+		}
+		if c == 0 {
+			per.user += userTicks % uint64(cores)
+			per.system += sysTicks % uint64(cores)
+			per.idle += idleTicks % uint64(cores)
+		}
+		fmt.Fprintf(buf, "cpu%d %s\n", c, per)
 	}
 
 	// The total number of interrupts is dependent on the CPUs and PCI
@@ -222,13 +256,12 @@ func (*statData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	// TODO(b/37226836): Count this.
 	fmt.Fprintf(buf, "processes 0\n")
 
-	// Number of runnable tasks.
-	// TODO(b/37226836): Count this.
-	fmt.Fprintf(buf, "procs_running 0\n")
+	// Number of runnable tasks, read directly from the kernel's running-task
+	// counter, which is maintained as tasks change scheduling state.
+	fmt.Fprintf(buf, "procs_running %d\n", k.RunningTasks())
 
-	// Number of tasks waiting on IO.
-	// TODO(b/37226836): Count this.
-	fmt.Fprintf(buf, "procs_blocked 0\n")
+	// Number of tasks in uninterruptible sleep (e.g. waiting on IO).
+	fmt.Fprintf(buf, "procs_blocked %d\n", k.BlockedTasks())
 
 	// Number of each softirq handled.
 	fmt.Fprintf(buf, "softirq 0") // total
@@ -250,11 +283,13 @@ var _ dynamicInode = (*loadavgData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (*loadavgData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	// TODO(b/62345059): Include real data in fields.
-	// Column 1-3: CPU and IO utilization of the last 1, 5, and 10 minute periods.
+	k := kernel.KernelFromContext(ctx)
+	pidns := kernel.PIDNamespaceFromContext(ctx)
+	// TODO(b/62345059): Include real data in fields 1-3.
+	// Column 1-3: CPU and IO utilization of the last 1, 5, and 15 minute periods.
 	// Column 4-5: currently running processes and the total number of processes.
 	// Column 6: the last process ID used.
-	fmt.Fprintf(buf, "%.2f %.2f %.2f %d/%d %d\n", 0.00, 0.00, 0.00, 0, 0, 0)
+	fmt.Fprintf(buf, "%.2f %.2f %.2f %d/%d %d\n", 0.00, 0.00, 0.00, k.RunningTasks(), k.RootPIDNamespace().NumTasks(), pidns.LastTID())
 	return nil
 }
 
@@ -276,7 +311,7 @@ func (*meminfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	anon := snapshot.Anonymous + snapshot.Tmpfs
 	file := snapshot.PageCache + snapshot.Mapped
 	// We don't actually have active/inactive LRUs, so just make up numbers.
-	activeFile := (file / 2) &^ (hostarch.PageSize - 1)
+	activeFile := hostarch.PageRoundDown(file / 2)
 	inactiveFile := file - activeFile
 
 	fmt.Fprintf(buf, "MemTotal:       %8d kB\n", totalSize/1024)
@@ -285,6 +320,7 @@ func (*meminfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 		// Underflow.
 		memFree = 0
 	}
+	dirty, writeback := usage.DirtyMemoryAccounting.Copy()
 	// We use MemFree as MemAvailable because we don't swap.
 	// TODO(rahat): When reclaim is implemented the value of MemAvailable
 	// should change.
@@ -304,8 +340,8 @@ func (*meminfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	fmt.Fprintf(buf, "Mlocked:               0 kB\n") // TODO(b/31823263)
 	fmt.Fprintf(buf, "SwapTotal:             0 kB\n")
 	fmt.Fprintf(buf, "SwapFree:              0 kB\n")
-	fmt.Fprintf(buf, "Dirty:                 0 kB\n")
-	fmt.Fprintf(buf, "Writeback:             0 kB\n")
+	fmt.Fprintf(buf, "Dirty:          %8d kB\n", dirty/1024)
+	fmt.Fprintf(buf, "Writeback:      %8d kB\n", writeback/1024)
 	fmt.Fprintf(buf, "AnonPages:      %8d kB\n", anon/1024)
 	fmt.Fprintf(buf, "Mapped:         %8d kB\n", file/1024) // doesn't count mapped tmpfs, which we don't know
 	fmt.Fprintf(buf, "Shmem:          %8d kB\n", snapshot.Tmpfs/1024)
@@ -361,8 +397,7 @@ func (*versionData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	// FIXME(mpratt): Using Version from the init task SyscallTable
 	// disregards the different version a task may have (e.g., in a uts
 	// namespace).
-	ver := kernelVersion(ctx)
-	fmt.Fprintf(buf, "%s version %s %s\n", ver.Sysname, ver.Release, ver.Version)
+	fmt.Fprintf(buf, "%s version %s %s\n", version.LinuxSysname, version.LinuxRelease(), version.LinuxVersion)
 	return nil
 }
 
@@ -409,21 +444,8 @@ var _ dynamicInode = (*cmdLineData)(nil)
 
 // Generate implements vfs.DynamicByteSource.Generate.
 func (*cmdLineData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	fmt.Fprintf(buf, "BOOT_IMAGE=/vmlinuz-%s-gvisor quiet\n", kernelVersion(ctx).Release)
+	fmt.Fprintf(buf, "BOOT_IMAGE=/vmlinuz-%s quiet\n", version.LinuxRelease())
 	return nil
-}
-
-// kernelVersion returns the kernel version.
-func kernelVersion(ctx context.Context) kernel.Version {
-	k := kernel.KernelFromContext(ctx)
-	init := k.GlobalInit()
-	if init == nil {
-		// Attempted to read before the init Task is created. This can
-		// only occur during startup, which should never need to read
-		// this file.
-		panic("Attempted to read version before initial Task is available")
-	}
-	return init.Leader().SyscallTable().Version
 }
 
 // devicesData backs /proc/devices.

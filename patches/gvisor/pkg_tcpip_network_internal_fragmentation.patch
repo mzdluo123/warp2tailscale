@@ -1,16 +1,8 @@
 diff --git a/pkg/tcpip/network/internal/fragmentation/fragmentation.go b/pkg/tcpip/network/internal/fragmentation/fragmentation.go
-index 8697d4e4c9d1e87576b39b45ed3f591f5b0c0ab6..fd6f1863f32c787bf3843902d33116af6444793a 100644
+index 876865ef51bf1ff9cddc12604ba5d160ef3b8bea..1a04b1abbb71ffcddae54c5b7500da5d7e8e7a58 100644
 --- a/pkg/tcpip/network/internal/fragmentation/fragmentation.go
 +++ b/pkg/tcpip/network/internal/fragmentation/fragmentation.go
-@@ -180,6 +180,7 @@ func (f *Fragmentation) Process(
- 
- 	f.mu.Lock()
- 	if f.reassemblers == nil {
-+		f.mu.Unlock()
- 		return nil, 0, false, fmt.Errorf("Release() called before fragmentation processing could finish")
- 	}
- 
-@@ -294,6 +295,7 @@ func (f *Fragmentation) releaseReassemblersLocked() {
+@@ -327,6 +327,7 @@ func (f *Fragmentation) releaseReassemblersLocked() {
  
  // PacketFragmenter is the book-keeping struct for packet fragmentation.
  type PacketFragmenter struct {
@@ -18,7 +10,7 @@ index 8697d4e4c9d1e87576b39b45ed3f591f5b0c0ab6..fd6f1863f32c787bf3843902d33116af
  	transportHeader    []byte
  	data               buffer.Buffer
  	reserve            int
-@@ -327,6 +329,7 @@ func MakePacketFragmenter(pkt *stack.PacketBuffer, fragmentPayloadLen uint32, re
+@@ -361,6 +362,7 @@ func MakePacketFragmenter(pkt *stack.PacketBuffer, fragmentPayloadLen uint32, re
  	fragmentCount := (uint32(fragmentableData.Size()) + fragmentPayloadLen - 1) / fragmentPayloadLen
  
  	return PacketFragmenter{
@@ -26,11 +18,11 @@ index 8697d4e4c9d1e87576b39b45ed3f591f5b0c0ab6..fd6f1863f32c787bf3843902d33116af
  		data:               fragmentableData,
  		reserve:            reserve,
  		fragmentPayloadLen: int(fragmentPayloadLen),
-@@ -350,6 +353,7 @@ func (pf *PacketFragmenter) BuildNextFragment() (*stack.PacketBuffer, int, int,
+@@ -385,6 +387,7 @@ func (pf *PacketFragmenter) BuildNextFragment() (*stack.PacketBuffer, int, int,
  
  	fragPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
  		ReserveHeaderBytes: pf.reserve,
 +		IsForwardedPacket:  pf.forwarded,
+ 		Mark:               pf.mark,
  	})
  
- 	// Copy data for the fragment.

@@ -351,8 +351,13 @@ func LogPacket(prefix string, dir Direction, protocol tcpip.NetworkProtocolNumbe
 				details += fmt.Sprintf("invalid packet: tcp data offset too small %d", offset)
 				break
 			}
-			if size := clone.Data().Size() + len(tcp); offset > size && !moreFragments {
-				details += fmt.Sprintf("invalid packet: tcp data offset %d larger than tcp packet length %d", offset, size)
+
+			if size := clone.Data().Size() + len(tcp); offset > size {
+				if !moreFragments {
+					details += fmt.Sprintf("invalid packet: tcp data offset %d larger than tcp packet length %d", offset, size)
+				} else {
+					details += fmt.Sprintf("truncated options (tcp data offset %d, tcp packet length %d)", offset, size)
+				}
 				break
 			}
 
@@ -390,8 +395,5 @@ func trimmedClone(pkt *stack.PacketBuffer) *stack.PacketBuffer {
 	//
 	// We trim the link headers from the cloned buffer as the sniffer doesn't
 	// handle link headers.
-	buf := pkt.ToBuffer()
-	buf.TrimFront(int64(len(pkt.VirtioNetHeader().Slice())))
-	buf.TrimFront(int64(len(pkt.LinkHeader().Slice())))
-	return stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
+	return stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: stack.BufferSince(pkt.NetworkHeader())})
 }

@@ -1,8 +1,8 @@
 diff --git a/wgengine/netstack/netstack.go b/wgengine/netstack/netstack.go
-index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a5aa8c6c8 100644
+index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451ba04d6110 100644
 --- a/wgengine/netstack/netstack.go
 +++ b/wgengine/netstack/netstack.go
-@@ -158,6 +158,9 @@ func init() {
+@@ -174,6 +174,9 @@ func init() {
  // and implements wgengine.FakeImpl to act as a userspace network
  // stack when Tailscale is running in fake mode.
  type Impl struct {
@@ -12,7 +12,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  	// GetTCPHandlerForFlow conditionally handles an incoming TCP flow for the
  	// provided (src/port, dst/port) 4-tuple.
  	//
-@@ -206,6 +209,9 @@ type Impl struct {
+@@ -222,6 +225,9 @@ type Impl struct {
  	// It can only be set before calling Start.
  	ProcessSubnets bool
  
@@ -22,7 +22,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  	ipstack   *stack.Stack
  	linkEP    *linkEndpoint
  	tundev    *tstun.Wrapper
-@@ -455,6 +461,25 @@ func (ns *Impl) Close() error {
+@@ -489,6 +495,25 @@ func (ns *Impl) Close() error {
  	return nil
  }
  
@@ -48,7 +48,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  // SetTransportProtocolOption forwards to the underlying
  // [stack.Stack.SetTransportProtocolOption]. Callers are responsible for
  // ensuring that the options are valid, compatible and appropriate for their use
-@@ -500,7 +525,7 @@ func (ns *Impl) wrapUDPProtocolHandler(h protocolHandlerFunc) protocolHandlerFun
+@@ -545,7 +570,7 @@ func (ns *Impl) wrapUDPProtocolHandler(h protocolHandlerFunc) protocolHandlerFun
  		// Dynamically reconfigure ns's subnet addresses as needed for
  		// outbound traffic.
  		ip = ip.Unmap()
@@ -57,7 +57,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  			ns.addSubnetAddress(ip)
  		}
  		return h(tei, pb)
-@@ -642,7 +667,11 @@ func (ns *Impl) Start(b LocalBackend) error {
+@@ -687,7 +712,11 @@ func (ns *Impl) Start(b LocalBackend) error {
  	default:
  		panic(fmt.Sprintf("unexpected type for LocalBackend: %T", b))
  	}
@@ -70,7 +70,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  	udpFwd := udp.NewForwarder(ns.ipstack, ns.acceptUDPNoICMP)
  	ns.ipstack.SetTransportProtocolHandler(tcp.ProtocolNumber, ns.wrapTCPProtocolHandler(tcpFwd.HandlePacket))
  	ns.ipstack.SetTransportProtocolHandler(udp.ProtocolNumber, ns.wrapUDPProtocolHandler(udpFwd.HandlePacket))
-@@ -1204,6 +1233,58 @@ func (ns *Impl) peerAPIPortAtomic(ip netip.Addr) *atomic.Uint32 {
+@@ -1293,6 +1322,58 @@ func (ns *Impl) peerAPIPortAtomic(ip netip.Addr) *atomic.Uint32 {
  
  var viaRange = tsaddr.TailscaleViaRange()
  
@@ -129,7 +129,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  // shouldProcessInbound reports whether an inbound packet (a packet from a
  // WireGuard peer) should be handled by netstack.
  func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
-@@ -1402,7 +1483,18 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO)
+@@ -1491,7 +1572,18 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO)
  		return filter.DropSilently, gro
  	}
  
@@ -148,7 +148,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  		// Let the host network stack (if any) deal with it.
  		return filter.Accept, gro
  	}
-@@ -1547,6 +1639,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1657,6 +1749,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  		dialIP = tsaddr.UnmapVia(dialIP)
  	}
  
@@ -156,7 +156,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  	defer func() {
  		if !isTailscaleIP {
  			// if this is a subnet IP, we added this in before the TCP handshake
-@@ -1555,6 +1648,11 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1665,6 +1758,11 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  		}
  	}()
  
@@ -165,10 +165,10 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
 +		return
 +	}
 +
- 	var wq waiter.Queue
- 
- 	// We can't actually create the endpoint or complete the inbound
-@@ -1569,6 +1667,21 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+ 	if isVia && !ns.shouldForwardToVia(viaIP) {
+ 		// Refuse host-scoped 4via6 targets with a RST
+ 		metricViaHostScopedDrop.Add(1)
+@@ -1688,6 +1786,21 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  			return nil
  		}
  		r.Complete(false)
@@ -190,7 +190,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  		for _, opt := range opts {
  			ep.SetSockOpt(opt)
  		}
-@@ -1615,6 +1728,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1734,6 +1847,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  		// gonet.TCPConn.RemoteAddr. The byte copies in both
  		// directions to/from the gonet.TCPConn in forwardTCP will
  		// block until the TCP handshake is complete.
@@ -198,7 +198,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  		return gonet.NewTCPConn(&wq, ep)
  	}
  
-@@ -1631,7 +1745,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1750,7 +1864,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  		return
  	}
  
@@ -207,7 +207,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  		handler, opts := ns.lb.TCPHandlerForDst(clientRemoteAddrPort, dstAddrPort)
  		if handler != nil {
  			c := getConnOrReset(opts...) // will send a RST if it fails
-@@ -1655,9 +1769,18 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1774,9 +1888,18 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  				return
  			}
  			handler(c)
@@ -226,7 +226,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  	switch {
  	case hittingServiceIP && ns.isLoopbackPort(reqDetails.LocalPort):
  		if dialIP == serviceIPv6 {
-@@ -1911,6 +2034,37 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
+@@ -2032,6 +2155,37 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
  	if debugNetstack() {
  		ns.logf("[v2] UDP ForwarderRequest: %v", stringifyTEI(sess))
  	}
@@ -264,7 +264,7 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  	var wq waiter.Queue
  	ep, err := r.CreateEndpoint(&wq)
  	if err != nil {
-@@ -1959,6 +2113,10 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
+@@ -2080,6 +2234,10 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
  		}
  	}
  
@@ -275,3 +275,33 @@ index 659e079246171b4a59005d55c88896b6c3667453..e5be8016d1a6d51075b858a9814c352a
  	c := gonet.NewUDPConn(&wq, ep)
  	go ns.forwardUDP(c, srcAddr, dstAddr)
  }
+diff --git a/wgengine/netstack/queue_liveness_test.go b/wgengine/netstack/queue_liveness_test.go
+index cef6ae93dcb9416358ac690cedfbd7a324f0598d..e4251577fef3ffe954a48cad42760768d8368a1f 100644
+--- a/wgengine/netstack/queue_liveness_test.go
++++ b/wgengine/netstack/queue_liveness_test.go
+@@ -5,6 +5,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/netip"
+@@ -212,8 +213,15 @@ func testCloseWithBlockedOutboundInjection(t *testing.T, queues int) {
+ 	t.Cleanup(sys.Bus.Get().Close)
+ 	tw := tstun.Wrap(t.Logf, newQueueTestTUN(queues), sys.UserMetricsRegistry(), sys.Bus.Get())
+ 	t.Cleanup(func() { tw.Close() })
+-	if err := tw.InjectOutbound([]byte{1}); err != nil {
+-		t.Fatal(err)
++	// Fill InjectionQueue, whatever its depth.
++	for {
++		err := tw.TryInjectOutbound([]byte{1})
++		if errors.Is(err, tstun.ErrInjectionQueueFull) {
++			break
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
+ 	}
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	ns := &Impl{ctx: ctx, ctxCancel: cancel, tundev: tw, logf: t.Logf}

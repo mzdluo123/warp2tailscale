@@ -19,6 +19,7 @@ import (
 	"math"
 	"strconv"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -88,7 +89,8 @@ type filesystem struct {
 	devMinor uint32
 
 	// conn is used for communication between the FUSE server
-	// daemon and the sentry fusefs.
+	// daemon and the sentry fusefs. It holds shared protocol state and
+	// delegates call dispatch to its internal fuseConn transport.
 	conn *connection
 
 	// opts is the options the fusefs is initialized with.
@@ -113,19 +115,9 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		return nil, nil, err
 	}
 
-	fsopts := filesystemOptions{mopts: opts.Data}
-	mopts := vfs.GenericParseMountOptions(opts.Data)
-	deviceDescriptorStr, ok := mopts["fd"]
-	if !ok {
-		ctx.Warningf("fusefs.FilesystemType.GetFilesystem: mandatory mount option fd missing")
-		return nil, nil, linuxerr.EINVAL
-	}
-	delete(mopts, "fd")
-
-	deviceDescriptor, err := strconv.ParseInt(deviceDescriptorStr, 10 /* base */, 32 /* bitSize */)
+	fsopts, fd, err := parseOptions(ctx, creds, opts.Data)
 	if err != nil {
-		ctx.Debugf("fusefs.FilesystemType.GetFilesystem: invalid fd: %q (%v)", deviceDescriptorStr, err)
-		return nil, nil, linuxerr.EINVAL
+		return nil, nil, err
 	}
 
 	kernelTask := kernel.TaskFromContext(ctx)
@@ -133,106 +125,44 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		log.Warningf("%s.GetFilesystem: couldn't get kernel task from context", fsType.Name())
 		return nil, nil, linuxerr.EINVAL
 	}
-	fuseFDGeneric := kernelTask.GetFile(int32(deviceDescriptor))
+
+	fuseFDGeneric := kernelTask.GetFile(fd)
 	if fuseFDGeneric == nil {
 		return nil, nil, linuxerr.EINVAL
 	}
 	defer fuseFDGeneric.DecRef(ctx)
 	fuseFD, ok := fuseFDGeneric.Impl().(*DeviceFD)
-	if !ok {
-		log.Warningf("%s.GetFilesystem: device FD is %T, not a FUSE device", fsType.Name, fuseFDGeneric)
+	if ok {
+		return fsType.getFilesystemDeviceFD(ctx, vfsObj, creds, kernelTask, fuseFD, devMinor, fsopts)
+	}
+
+	// Check if this is a host FD. Try the file description first (for
+	// regular files, pipes), then the dentry inode (for sockets, which
+	// have a different file description type but the same host inode).
+	rawHostFD := -1
+	if hfd, ok := fuseFDGeneric.Impl().(vfs.HostFDProvider); ok {
+		rawHostFD = hfd.HostFD()
+	} else if d := fuseFDGeneric.Dentry(); d != nil {
+		if kd, ok := d.Impl().(*kernfs.Dentry); ok {
+			if hfd, ok := kd.Inode().(vfs.HostFDProvider); ok {
+				rawHostFD = hfd.HostFD()
+			}
+		}
+	}
+	if rawHostFD == -1 {
+		log.Warningf("%s.GetFilesystem: fd is %T, not a FUSE device or host FD", fsType.Name(), fuseFDGeneric.Impl())
 		return nil, nil, linuxerr.EINVAL
 	}
 
-	// Parse and set all the other supported FUSE mount options.
-	// TODO(gVisor.dev/issue/3229): Expand the supported mount options.
-	if uidStr, ok := mopts["user_id"]; ok {
-		delete(mopts, "user_id")
-		uid, err := strconv.ParseUint(uidStr, 10, 32)
-		if err != nil {
-			log.Warningf("%s.GetFilesystem: invalid user_id: user_id=%s", fsType.Name(), uidStr)
-			return nil, nil, linuxerr.EINVAL
-		}
-		kuid := creds.UserNamespace.MapToKUID(auth.UID(uid))
-		if !kuid.Ok() {
-			ctx.Warningf("fusefs.FilesystemType.GetFilesystem: unmapped uid: %d", uid)
-			return nil, nil, linuxerr.EINVAL
-		}
-		fsopts.uid = kuid
-	} else {
-		ctx.Warningf("fusefs.FilesystemType.GetFilesystem: mandatory mount option user_id missing")
-		return nil, nil, linuxerr.EINVAL
-	}
+	return fsType.getFilesystemHostFD(ctx, vfsObj, creds, kernelTask, int32(rawHostFD), devMinor, fsopts)
+}
 
-	if gidStr, ok := mopts["group_id"]; ok {
-		delete(mopts, "group_id")
-		gid, err := strconv.ParseUint(gidStr, 10, 32)
-		if err != nil {
-			log.Warningf("%s.GetFilesystem: invalid group_id: group_id=%s", fsType.Name(), gidStr)
-			return nil, nil, linuxerr.EINVAL
-		}
-		kgid := creds.UserNamespace.MapToKGID(auth.GID(gid))
-		if !kgid.Ok() {
-			ctx.Warningf("fusefs.FilesystemType.GetFilesystem: unmapped gid: %d", gid)
-			return nil, nil, linuxerr.EINVAL
-		}
-		fsopts.gid = kgid
-	} else {
-		ctx.Warningf("fusefs.FilesystemType.GetFilesystem: mandatory mount option group_id missing")
-		return nil, nil, linuxerr.EINVAL
-	}
-
-	if modeStr, ok := mopts["rootmode"]; ok {
-		delete(mopts, "rootmode")
-		mode, err := strconv.ParseUint(modeStr, 8, 32)
-		if err != nil {
-			log.Warningf("%s.GetFilesystem: invalid mode: %q", fsType.Name(), modeStr)
-			return nil, nil, linuxerr.EINVAL
-		}
-		fsopts.rootMode = linux.FileMode(mode)
-	} else {
-		ctx.Warningf("fusefs.FilesystemType.GetFilesystem: mandatory mount option rootmode missing")
-		return nil, nil, linuxerr.EINVAL
-	}
-
-	// Set the maxInFlightRequests option.
-	fsopts.maxActiveRequests = maxActiveRequestsDefault
-
-	if maxReadStr, ok := mopts["max_read"]; ok {
-		delete(mopts, "max_read")
-		maxRead, err := strconv.ParseUint(maxReadStr, 10, 32)
-		if err != nil {
-			log.Warningf("%s.GetFilesystem: invalid max_read: max_read=%s", fsType.Name(), maxReadStr)
-			return nil, nil, linuxerr.EINVAL
-		}
-		if maxRead < fuseMinMaxRead {
-			maxRead = fuseMinMaxRead
-		}
-		fsopts.maxRead = uint32(maxRead)
-	} else {
-		fsopts.maxRead = math.MaxUint32
-	}
-
-	if _, ok := mopts["default_permissions"]; ok {
-		delete(mopts, "default_permissions")
-		fsopts.defaultPermissions = true
-	}
-
-	if _, ok := mopts["allow_other"]; ok {
-		delete(mopts, "allow_other")
-		fsopts.allowOther = true
-	}
-
-	// Check for unparsed options.
-	if len(mopts) != 0 {
-		log.Warningf("%s.GetFilesystem: unsupported or unknown options: %v", fsType.Name(), mopts)
-		return nil, nil, linuxerr.EINVAL
-	}
-
+// getFilesystemDeviceFD creates a FUSE filesystem backed by an in-sandbox
+// /dev/fuse DeviceFD.
+func (fsType FilesystemType) getFilesystemDeviceFD(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, kernelTask *kernel.Task, fuseFD *DeviceFD, devMinor uint32, fsopts *filesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
 	fuseFD.mu.Lock()
-	connected := fuseFD.connected()
-	// Create a new FUSE filesystem.
-	fs, err := newFUSEFilesystem(ctx, vfsObj, &fsType, fuseFD, devMinor, &fsopts)
+	needsInit := fuseFD.conn == nil
+	fs, err := newFUSEFilesystem(ctx, vfsObj, &fsType, fuseFD, devMinor, fsopts)
 	if err != nil {
 		log.Warningf("%s.NewFUSEFilesystem: failed with error: %v", fsType.Name(), err)
 		fuseFD.mu.Unlock()
@@ -242,23 +172,181 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 
 	// Send a FUSE_INIT request to the FUSE daemon server before returning.
 	// This call is not blocking.
-	if !connected {
+	if needsInit {
 		if err := fs.conn.InitSend(creds, uint32(kernelTask.ThreadID())); err != nil {
 			log.Warningf("%s.InitSend: failed with error: %v", fsType.Name(), err)
 			return nil, nil, err
 		}
 	}
 
-	// root is the fusefs root directory.
 	root := fs.newRoot(ctx, creds, fsopts.rootMode)
-
 	return fs.VFSFilesystem(), root.VFSDentry(), nil
+}
+
+// getFilesystemHostFD creates a FUSE filesystem that communicates with a FUSE
+// server running on the host via a host file descriptor.
+func (fsType FilesystemType) getFilesystemHostFD(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, kernelTask *kernel.Task, hostFD int32, devMinor uint32, fsopts *filesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
+	// Dup the host FD so that the FUSE connection owns its own copy.
+	// The original may be shared with or closed by the host import path
+	// (e.g. socket endpoints take ownership of the FD).
+	dupFD, err := unix.Dup(int(hostFD))
+	if err != nil {
+		log.Warningf("%s.getFilesystemHostFD: dup failed: %v", fsType.Name(), err)
+		return nil, nil, err
+	}
+	// The host import path sets the FD to non-blocking for epoll-based I/O.
+	// The FUSE passthrough connection uses synchronous blocking I/O, so
+	// clear the non-blocking flag.
+	if err := unix.SetNonblock(dupFD, false); err != nil {
+		unix.Close(dupFD)
+		log.Warningf("%s.getFilesystemHostFD: SetNonblock failed: %v", fsType.Name(), err)
+		return nil, nil, err
+	}
+
+	conn, err := newFUSEConnectionOpts(fsopts)
+	if err != nil {
+		unix.Close(dupFD)
+		log.Warningf("%s.getFilesystemHostFD: newFUSEConnection failed: %v", fsType.Name(), err)
+		return nil, nil, err
+	}
+
+	hostConn := newHostConnection(conn, int32(dupFD))
+	conn.fuseConn = hostConn
+	conn.hostTransport = true
+
+	fs := &filesystem{
+		devMinor: devMinor,
+		opts:     fsopts,
+		conn:     conn,
+		clock:    ktime.RealtimeClockFromContext(ctx),
+	}
+	fs.VFSFilesystem().Init(vfsObj, &fsType, fs)
+
+	rootUserNs := kernel.KernelFromContext(ctx).RootUserNamespace()
+	hasSysAdmin := creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, rootUserNs)
+	if err := hostConn.InitSend(creds, uint32(kernelTask.ThreadID()), hasSysAdmin); err != nil {
+		log.Warningf("%s.getFilesystemHostFD: InitSend failed: %v", fsType.Name(), err)
+		return nil, nil, err
+	}
+
+	root := fs.newRoot(ctx, creds, fsopts.rootMode)
+	return fs.VFSFilesystem(), root.VFSDentry(), nil
+}
+
+func parseOptions(ctx context.Context, creds *auth.Credentials, data string) (*filesystemOptions, int32, error) {
+	fsopts := &filesystemOptions{
+		mopts:             data,
+		maxActiveRequests: maxActiveRequestsDefault,
+		maxRead:           math.MaxUint32,
+	}
+
+	mopts := vfs.GenericParseMountOptions(data)
+
+	// Parse 'fd'.
+	deviceDescriptorStr, ok := mopts["fd"]
+	if !ok {
+		ctx.Warningf("fusefs.FilesystemType.GetFilesystem: mandatory mount option fd missing")
+		return nil, 0, linuxerr.EINVAL
+	}
+	delete(mopts, "fd")
+
+	deviceDescriptor, err := strconv.ParseInt(deviceDescriptorStr, 10, 32)
+	if err != nil {
+		ctx.Debugf("fusefs.FilesystemType.GetFilesystem: invalid fd: %q (%v)", deviceDescriptorStr, err)
+		return nil, 0, linuxerr.EINVAL
+	}
+
+	// Parse 'user_id'.
+	if uidStr, ok := mopts["user_id"]; ok {
+		delete(mopts, "user_id")
+		uid, err := strconv.ParseUint(uidStr, 10, 32)
+		if err != nil {
+			log.Warningf("fusefs.parseOptions: invalid user_id: %s", uidStr)
+			return nil, 0, linuxerr.EINVAL
+		}
+		kuid := creds.UserNamespace.MapToKUID(auth.UID(uid))
+		if !kuid.Ok() {
+			ctx.Warningf("fusefs.parseOptions: unmapped uid: %d", uid)
+			return nil, 0, linuxerr.EINVAL
+		}
+		fsopts.uid = kuid
+	} else {
+		ctx.Warningf("fusefs.parseOptions: mandatory mount option user_id missing")
+		return nil, 0, linuxerr.EINVAL
+	}
+
+	// Parse 'group_id'.
+	if gidStr, ok := mopts["group_id"]; ok {
+		delete(mopts, "group_id")
+		gid, err := strconv.ParseUint(gidStr, 10, 32)
+		if err != nil {
+			log.Warningf("fusefs.parseOptions: invalid group_id: %s", gidStr)
+			return nil, 0, linuxerr.EINVAL
+		}
+		kgid := creds.UserNamespace.MapToKGID(auth.GID(gid))
+		if !kgid.Ok() {
+			ctx.Warningf("fusefs.parseOptions: unmapped gid: %d", gid)
+			return nil, 0, linuxerr.EINVAL
+		}
+		fsopts.gid = kgid
+	} else {
+		ctx.Warningf("fusefs.parseOptions: mandatory mount option group_id missing")
+		return nil, 0, linuxerr.EINVAL
+	}
+
+	// Parse 'rootmode'.
+	if modeStr, ok := mopts["rootmode"]; ok {
+		delete(mopts, "rootmode")
+		mode, err := strconv.ParseUint(modeStr, 8, 32)
+		if err != nil {
+			log.Warningf("fusefs.parseOptions: invalid mode: %q", modeStr)
+			return nil, 0, linuxerr.EINVAL
+		}
+		fsopts.rootMode = linux.FileMode(mode)
+	} else {
+		ctx.Warningf("fusefs.parseOptions: mandatory mount option rootmode missing")
+		return nil, 0, linuxerr.EINVAL
+	}
+
+	// Parse 'max_read'.
+	if maxReadStr, ok := mopts["max_read"]; ok {
+		delete(mopts, "max_read")
+		maxRead, err := strconv.ParseUint(maxReadStr, 10, 32)
+		if err != nil {
+			log.Warningf("fusefs.parseOptions: invalid max_read: %s", maxReadStr)
+			return nil, 0, linuxerr.EINVAL
+		}
+		if maxRead < fuseMinMaxRead {
+			maxRead = fuseMinMaxRead
+		}
+		fsopts.maxRead = uint32(maxRead)
+	}
+
+	// Parse 'default_permissions'.
+	if _, ok := mopts["default_permissions"]; ok {
+		delete(mopts, "default_permissions")
+		fsopts.defaultPermissions = true
+	}
+
+	// Parse 'allow_other'.
+	if _, ok := mopts["allow_other"]; ok {
+		delete(mopts, "allow_other")
+		fsopts.allowOther = true
+	}
+
+	// Check for unparsed options.
+	if len(mopts) != 0 {
+		log.Warningf("fusefs.parseOptions: unsupported or unknown options: %v", mopts)
+		return nil, 0, linuxerr.EINVAL
+	}
+
+	return fsopts, int32(deviceDescriptor), nil
 }
 
 // newFUSEFilesystem creates a new FUSE filesystem.
 // +checklocks:fuseFD.mu
 func newFUSEFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsType *FilesystemType, fuseFD *DeviceFD, devMinor uint32, opts *filesystemOptions) (*filesystem, error) {
-	if !fuseFD.connected() {
+	if fuseFD.conn == nil {
 		conn, err := newFUSEConnection(ctx, fuseFD, opts)
 		if err != nil {
 			log.Warningf("fuse.NewFUSEFilesystem: NewFUSEConnection failed with error: %v", err)
@@ -279,6 +367,7 @@ func newFUSEFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsTyp
 
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
+	fs.conn.fuseConn.release(ctx)
 	fs.Filesystem.VFSFilesystem().VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 	fs.Filesystem.Release(ctx)
 }
@@ -310,7 +399,7 @@ func (fs *filesystem) newInode(ctx context.Context, out linux.FUSEEntryOut) (ker
 	i.attrMu.Lock()
 	defer i.attrMu.Unlock()
 
-	creds := auth.Credentials{EffectiveKGID: auth.KGID(attr.UID), EffectiveKUID: auth.KUID(attr.UID)}
+	creds := auth.Credentials{FilesystemKUID: auth.KUID(attr.UID), FilesystemKGID: auth.KGID(attr.GID)}
 	i.init(&creds, linux.UNNAMED_MAJOR, fs.devMinor, out.NodeID, linux.FileMode(attr.Mode), attr.Nlink)
 	i.updateAttrs(attr, int64(out.AttrValid), int64(out.AttrValidNSec))
 	i.updateEntryTime(int64(out.EntryValid), int64(out.EntryValidNSec))

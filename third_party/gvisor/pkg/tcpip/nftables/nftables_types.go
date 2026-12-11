@@ -43,10 +43,12 @@ package nftables
 import (
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/marshal"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
@@ -74,7 +76,7 @@ func IsNFTablesEnabled() bool {
 // Defines general constants for the nftables interpreter.
 const (
 
-	// Number of bytes for 4 16-byte registers or 16 4-byte registers.
+	// Total bytes for the registers in the nftables interpreter.
 	registersByteSize = 64
 
 	// Maximum number of nested jumps allowed, corresponding to
@@ -116,7 +118,7 @@ func validateAddressFamily(family stack.AddressFamily) *syserr.AnnotatedError {
 }
 
 // supportedHooks maps each address family to its supported hooks.
-var supportedHooks [stack.NumAFs][]stack.NFHook = [stack.NumAFs][]stack.NFHook{
+var supportedHooksList [stack.NumAFs][]stack.NFHook = [stack.NumAFs][]stack.NFHook{
 	stack.IP:     {stack.NFPrerouting, stack.NFInput, stack.NFForward, stack.NFOutput, stack.NFPostrouting, stack.NFIngress},
 	stack.IP6:    {stack.NFPrerouting, stack.NFInput, stack.NFForward, stack.NFOutput, stack.NFPostrouting, stack.NFIngress},
 	stack.Inet:   {stack.NFPrerouting, stack.NFInput, stack.NFForward, stack.NFOutput, stack.NFPostrouting, stack.NFIngress},
@@ -124,6 +126,17 @@ var supportedHooks [stack.NumAFs][]stack.NFHook = [stack.NumAFs][]stack.NFHook{
 	stack.Bridge: {stack.NFPrerouting, stack.NFInput, stack.NFForward, stack.NFOutput, stack.NFPostrouting, stack.NFIngress},
 	stack.Netdev: {stack.NFIngress, stack.NFEgress},
 }
+
+// supportedHooks maps each address family to its supported hooks.
+var supportedHooks [stack.NumAFs][stack.NFNumHooks]bool = func() [stack.NumAFs][stack.NFNumHooks]bool {
+	var supportedHooks [stack.NumAFs][stack.NFNumHooks]bool
+	for family, hooks := range supportedHooksList {
+		for _, hook := range hooks {
+			supportedHooks[family][hook] = true
+		}
+	}
+	return supportedHooks
+}()
 
 // supportedLinuxHooks maps each address family to its supported hooks for each base chain type.
 // From net/netfilter/nft_chain_filter.c, net/netfilter/nft_chain_nat.c, net/netfilter/nft_chain_route.c,
@@ -160,10 +173,9 @@ func validateHook(hook stack.NFHook, family stack.AddressFamily) *syserr.Annotat
 	if hook >= stack.NFNumHooks {
 		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("invalid hook: %d", int(hook)))
 	}
-	if slices.Contains(supportedHooks[family], hook) {
+	if supportedHooks[family][hook] {
 		return nil
 	}
-
 	// The hook is not supported for the given address family.
 	return syserr.NewAnnotatedError(syserr.ErrNotSupported, fmt.Sprintf("hook %d is not supported for address family %d", int(hook), int(family)))
 }
@@ -239,13 +251,18 @@ func StackHook(family stack.AddressFamily, hook uint32) (stack.NFHook, *syserr.A
 // NFTables represents the nftables state for all address families.
 // Note: unlike iptables, nftables doesn't start with any initialized tables.
 type NFTables struct {
-	filters            [stack.NumAFs]*addressFamilyFilter // Filters for each address family.
-	clock              tcpip.Clock                        // Clock for timing evaluations.
-	startTime          time.Time                          // Time NFTables object was created.
-	rng                rand.RNG                           // Random number generator.
-	tableHandleCounter atomicbitops.Uint64                // Table handle counter.
-	Mu                 nfTablesRWMutex                    // Mutex for tableHandles.
-	genid              uint32                             // Generation ID for nftables.
+	filters            [stack.NumAFs]*addressFamilyFilter  // Filters for each address family.
+	ip4InetBaseChains  [stack.NFNumHooks]hookFunctionStack // List of base chains for each hook in the IPv4-inet family.
+	ip6InetBaseChains  [stack.NFNumHooks]hookFunctionStack // List of base chains for each hook in the IPv6-inet family.
+	clock              tcpip.Clock                         // Clock for timing evaluations.
+	startTime          time.Time                           // Time NFTables object was created.
+	rng                rand.RNG                            // Random number generator.
+	tableHandleCounter atomicbitops.Uint64                 // Table handle counter.
+	genid              uint32                              // Generation ID for nftables.
+	connTrack          *stack.ConnTrack                    // Conntrack object for tracking connections.
+	connTrackReaper    tcpip.Timer                         // Reaper timer for reaping timed out connections.
+	natEnabled         bool                                // Whether the nat module is enabled.
+	stack              *stack.Stack                        // Parent stack object.
 }
 
 // Ensures NFTables implements the NFTablesInterface.
@@ -288,9 +305,16 @@ type Table struct {
 	// chainHandles is a map of chain handles (ids) to chains for a given table.
 	chainHandles map[uint64]*Chain
 
+	// chainIDs is a map of temporary transaction chain IDs to chains for a given table.
+	chainIDs map[uint32]*Chain
+
 	// flagSet is the set of optional flags for the table.
 	// Note: currently nftables only has the single Dormant flag.
 	flagSet map[TableFlag]struct{}
+
+	// sets is a map of sets for each table.
+	sets       map[string]*nftSet
+	setHandles map[uint64]*nftSet
 
 	// handleCounter is the counter for chain and rule handles.
 	handleCounter atomicbitops.Uint64
@@ -322,8 +346,8 @@ type HookInfo struct {
 // hookFunctionStack represents the list of base chains for a specific hook.
 // The stack is ordered by priority and built as chains are added to tables.
 type hookFunctionStack struct {
-	hook       stack.NFHook
-	baseChains []*Chain
+	baseChains    []*Chain
+	natBaseChains []*Chain
 }
 
 // TableFlag is a flag for a table as supported by the nftables binary.
@@ -372,18 +396,40 @@ type Chain struct {
 	// by the kernel, but rather userspace applications like nft binary.
 	userData []byte
 
-	// TODO: b/421437663 - Increment the chainUse field when a jump or goto
-	// instruction is encountered.
 	// From net/netfilter/nf_tables_api.c: nft_data_hold
 	// chainUse is the number of jump references to this chain.
 	chainUse uint32
 
-	// bound can only be set if the chain has the NFT_CHAIN_BINDING flag is set.
-	// If bound is true, the chain is being jumped to by a specific chain in the same table.
-	bound bool
-
 	// comment is the optional comment for the table.
 	comment string
+
+	// counter is the counter for base chains with NFTA_CHAIN_COUNTERS attached.
+	counter *ChainCounter
+}
+
+// ChainCounter maintains thread-safe packet and byte counters for base chains.
+type ChainCounter struct {
+	bytes   atomic.Uint64
+	packets atomic.Uint64
+}
+
+// newChainCounter creates a new counter with initial byte and packet counts.
+func newChainCounter(startBytes, startPackets uint64) *ChainCounter {
+	c := &ChainCounter{}
+	c.bytes.Store(startBytes)
+	c.packets.Store(startPackets)
+	return c
+}
+
+// Value returns the current packet and byte value.
+func (c *ChainCounter) Value() (bytes, packets uint64) {
+	return c.bytes.Load(), c.packets.Load()
+}
+
+// Add increments the values.
+func (c *ChainCounter) Add(pkts, bytes uint64) {
+	c.packets.Add(pkts)
+	c.bytes.Add(bytes)
 }
 
 // TODO(b/345684870): BaseChainInfo Implementation. Encode how bcType affects
@@ -602,41 +648,42 @@ type standardPriority struct {
 
 // standardPriorityMatrix is used to look up information for the predefined
 // standard priority names.
+// TODO: b/493710955 - Not used, clean up.
 var standardPriorityMatrix = map[stack.AddressFamily](map[string]standardPriority){
 	stack.IP: spmIP,
 	// Note: IPv6 standard priorities constants currently have the same values as
 	// IPv4's, but the definitions (in the linux kernel) may change in the future.
 	stack.IP6: map[string]standardPriority{ // from uapi/linux/netfilter_ipv6.h
-		"raw":      {name: "raw", value: linux.NF_IP6_PRI_RAW, hooks: supportedHooks[stack.IP6]},
-		"mangle":   {name: "mangle", value: linux.NF_IP6_PRI_MANGLE, hooks: supportedHooks[stack.IP6]},
+		"raw":      {name: "raw", value: linux.NF_IP6_PRI_RAW, hooks: supportedHooksList[stack.IP6]},
+		"mangle":   {name: "mangle", value: linux.NF_IP6_PRI_MANGLE, hooks: supportedHooksList[stack.IP6]},
 		"dstnat":   {name: "dstnat", value: linux.NF_IP6_PRI_NAT_DST, hooks: []stack.NFHook{stack.NFPrerouting}},
-		"filter":   {name: "filter", value: linux.NF_IP6_PRI_FILTER, hooks: supportedHooks[stack.IP6]},
-		"security": {name: "security", value: linux.NF_IP6_PRI_SECURITY, hooks: supportedHooks[stack.IP6]},
+		"filter":   {name: "filter", value: linux.NF_IP6_PRI_FILTER, hooks: supportedHooksList[stack.IP6]},
+		"security": {name: "security", value: linux.NF_IP6_PRI_SECURITY, hooks: supportedHooksList[stack.IP6]},
 		"srcnat":   {name: "srcnat", value: linux.NF_IP6_PRI_NAT_SRC, hooks: []stack.NFHook{stack.NFPostrouting}},
 	},
 	stack.Inet: spmIP,
 	stack.Arp: map[string]standardPriority{ // defined as same as IP filter priority
-		"filter": {name: "filter", value: spmIP["filter"].value, hooks: supportedHooks[stack.Arp]},
+		"filter": {name: "filter", value: spmIP["filter"].value, hooks: supportedHooksList[stack.Arp]},
 	},
 	stack.Bridge: map[string]standardPriority{ // from uapi/linux/netfilter_bridge.h
 		"dstnat": {name: "dstnat", value: linux.NF_BR_PRI_NAT_DST_BRIDGED, hooks: []stack.NFHook{stack.NFPrerouting}},
-		"filter": {name: "filter", value: linux.NF_BR_PRI_FILTER_BRIDGED, hooks: supportedHooks[stack.Bridge]},
+		"filter": {name: "filter", value: linux.NF_BR_PRI_FILTER_BRIDGED, hooks: supportedHooksList[stack.Bridge]},
 		"out":    {name: "out", value: linux.NF_BR_PRI_NAT_DST_OTHER, hooks: []stack.NFHook{stack.NFOutput}},
 		"srcnat": {name: "srcnat", value: linux.NF_BR_PRI_NAT_SRC, hooks: []stack.NFHook{stack.NFPostrouting}},
 	},
 	stack.Netdev: map[string]standardPriority{ // defined as same as IP filter priority
-		"filter": {name: "filter", value: spmIP["filter"].value, hooks: supportedHooks[stack.Netdev]},
+		"filter": {name: "filter", value: spmIP["filter"].value, hooks: supportedHooksList[stack.Netdev]},
 	},
 }
 
 // Used in the standardPriorityMatrix above.
 // Note: IPv4 and Inet address families use the same standard priority names.
 var spmIP = map[string]standardPriority{ // from uapi/linux/netfilter_ipv4.h
-	"raw":      {name: "raw", value: linux.NF_IP_PRI_RAW, hooks: supportedHooks[stack.IP]},
-	"mangle":   {name: "mangle", value: linux.NF_IP_PRI_MANGLE, hooks: supportedHooks[stack.IP]},
+	"raw":      {name: "raw", value: linux.NF_IP_PRI_RAW, hooks: supportedHooksList[stack.IP]},
+	"mangle":   {name: "mangle", value: linux.NF_IP_PRI_MANGLE, hooks: supportedHooksList[stack.IP]},
 	"dstnat":   {name: "dstnat", value: linux.NF_IP_PRI_NAT_DST, hooks: []stack.NFHook{stack.NFPrerouting}},
-	"filter":   {name: "filter", value: linux.NF_IP_PRI_FILTER, hooks: supportedHooks[stack.IP]},
-	"security": {name: "security", value: linux.NF_IP_PRI_SECURITY, hooks: supportedHooks[stack.IP]},
+	"filter":   {name: "filter", value: linux.NF_IP_PRI_FILTER, hooks: supportedHooksList[stack.IP]},
+	"security": {name: "security", value: linux.NF_IP_PRI_SECURITY, hooks: supportedHooksList[stack.IP]},
 	"srcnat":   {name: "srcnat", value: linux.NF_IP_PRI_NAT_SRC, hooks: []stack.NFHook{stack.NFPostrouting}},
 }
 
@@ -688,6 +735,19 @@ type ExprInfo struct {
 	ExprData nlmsg.AttrsView
 }
 
+type opCompatCtx struct {
+	chain *Chain
+}
+
+type opEvalCtx struct {
+	pkt      *stack.PacketBuffer
+	hook     stack.NFHook
+	rule     *Rule
+	route    *stack.Route
+	outNICID tcpip.NICID // Output interface (nf_hook_state.out), or 0.
+	nftState *NFTables
+}
+
 // operation represents a single operation in a rule.
 type operation interface {
 	// GetExprName returns the name of the expression.
@@ -695,10 +755,21 @@ type operation interface {
 	// Dump dumps the parameters.
 	Dump() ([]byte, *syserr.AnnotatedError)
 
-	// evaluate evaluates the operation on the given packet and register set,
-	// changing the register set and possibly the packet in place. We pass the
-	// assigned rule to allow the operation to access parts of the NFTables state.
-	evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *Rule)
+	evaluate(regs *registerSet, evalCtx opEvalCtx)
+
+	// checkCompatibility returns if the operation is compatible with the context
+	// it is being bound to. It is called during rule registration to verify
+	// that the operation's requirements are met by the NFTables execution context.
+	checkCompatibility(cCtx *opCompatCtx) *syserr.AnnotatedError
+
+	// deepCopy returns a deep copy of the operation.
+	deepCopy() operation
+
+	// updateReferences updates any references/pointers to objects in the given table.
+	updateReferences(table *Table, sourceTable *Table, sourceOp operation)
+
+	// destroy performs cleanup for the operation.
+	destroy()
 }
 
 // Ensures all operations implement the Operation interface at compile time.
@@ -715,7 +786,109 @@ var (
 	_ operation = (*byteorder)(nil)
 	_ operation = (*metaLoad)(nil)
 	_ operation = (*metaSet)(nil)
+	_ operation = (*natOp)(nil)
+	_ operation = (*lookupOp)(nil)
+	_ operation = (*fib)(nil)
+	_ operation = (*ctGet)(nil)
+	_ operation = (*ctSet)(nil)
+	_ operation = (*masqOp)(nil)
+	// xtables operations
+	_ operation = (*compatAddrtypeMatch)(nil)
+	_ operation = (*compatCTMatch)(nil)
+	_ operation = (*compatNoopMatch)(nil)
+	_ operation = (*compatNATTarget)(nil)
+	_ operation = (*compatMASQTarget)(nil)
 )
+
+// OpType represents the type of operation.
+type OpType int
+
+const (
+	// OpTypeImmediate is the immediate operation type.
+	OpTypeImmediate OpType = iota
+	// OpTypeComparison is the comparison operation type.
+	OpTypeComparison
+	// OpTypeRanged is the ranged operation type.
+	OpTypeRanged
+	// OpTypePayload is the payload operation type.
+	OpTypePayload
+	// OpTypeBitwise is the bitwise operation type.
+	OpTypeBitwise
+	// OpTypeCounter is the counter operation type.
+	OpTypeCounter
+	// OpTypeLast is the last operation type.
+	OpTypeLast
+	// OpTypeRoute is the route operation type.
+	OpTypeRoute
+	// OpTypeByteorder is the byteorder operation type.
+	OpTypeByteorder
+	// OpTypeMeta is the meta operation type.
+	OpTypeMeta
+	// OpTypeNAT is the NAT operation type.
+	OpTypeNAT
+	// OpTypeLookup is the lookup operation type.
+	OpTypeLookup
+	// OpTypeFIB is the FIB operation type.
+	OpTypeFIB
+	// OpTypeCT is the conntrack operation type.
+	OpTypeCT
+	// OpTypeMasq is the masquerade operation type.
+	OpTypeMasq
+	// OpTypeMatch is the xtables match operation type.
+	OpTypeMatch
+	// OpTypeTarget is the xtables target operation type.
+	OpTypeTarget
+	// OpTypeUnknown is the unknown operation type.
+	OpTypeUnknown
+)
+
+var opTypeStrings = []string{
+	OpTypeImmediate:  "immediate",
+	OpTypeComparison: "cmp",
+	OpTypeRanged:     "ranged",
+	OpTypePayload:    "payload",
+	OpTypeBitwise:    "bitwise",
+	OpTypeCounter:    "counter",
+	OpTypeLast:       "last",
+	OpTypeRoute:      "route",
+	OpTypeByteorder:  "byteorder",
+	OpTypeMeta:       "meta",
+	OpTypeNAT:        "nat",
+	OpTypeLookup:     "lookup",
+	OpTypeFIB:        "fib",
+	OpTypeCT:         "ct",
+	OpTypeMasq:       "masq",
+	OpTypeMatch:      "match",
+	OpTypeTarget:     "target",
+	OpTypeUnknown:    "unknown",
+}
+
+var stringToOpType = func() map[string]OpType {
+	m := make(map[string]OpType)
+	for i, s := range opTypeStrings {
+		if _, ok := m[s]; ok {
+			panic(fmt.Sprintf("duplicate operation type string: %s", s))
+		}
+		m[s] = OpType(i)
+	}
+	return m
+}()
+
+// String returns a string representation of the operation type.
+func (o OpType) String() string {
+	if o >= 0 && o < OpTypeUnknown {
+		return opTypeStrings[o]
+	}
+	return "unknown"
+}
+
+// ToOpType converts a string to an operation type.
+func ToOpType(s string) OpType {
+	if o, ok := stringToOpType[s]; ok {
+		return o
+	}
+	return OpTypeUnknown
+}
 
 //
 // Register and Register-Related Implementations.
@@ -738,162 +911,11 @@ func isRegister(reg uint8) bool {
 	return isVerdictRegister(reg) || is16ByteRegister(reg) || is4ByteRegister(reg)
 }
 
-// registerData represents the data to be set in a register.
-type registerData interface {
-	// String returns a string representation of the register data.
-	String() string
-
-	// equal compares the register data to another.
-	equal(other registerData) bool
-
-	// validateRegister ensures the register is compatible with the data type,
-	// returning an error otherwise.
-	validateRegister(reg uint8) *syserr.AnnotatedError
-
-	// storeData sets the data in the destination register, panicking if the
-	// register is not valid for the data type.
-	// Note: assumes data is valid for register. This is used primarily during
-	// operation evaluation and the data type/register compatibility should have
-	// been checked during the operation init.
-	storeData(regs *registerSet, reg uint8)
-
-	Dump() ([]byte, *syserr.AnnotatedError)
-}
-
-// verdictData represents a verdict as data to be stored in a register.
-type verdictData struct {
-	data stack.NFVerdict
-}
-
-// newVerdictData creates a registerData for a verdict.
-func newVerdictData(verdict stack.NFVerdict) verdictData { return verdictData{data: verdict} }
-
-// String returns a string representation of the verdict data.
-func (rd verdictData) String() string {
-	return VerdictString(rd.data)
-}
-
-// equal compares the verdict data to another registerData object.
-func (rd verdictData) equal(other registerData) bool {
-	if other == nil {
-		return false
-	}
-	otherVD, ok := other.(verdictData)
-	if !ok {
-		return false
-	}
-	return rd.data == otherVD.data
-}
-
-// validateRegister ensures the register is compatible with verdictData.
-func (rd verdictData) validateRegister(reg uint8) *syserr.AnnotatedError {
-	if !isVerdictRegister(reg) {
-		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "verdict can only be stored in verdict register")
-	}
-	return nil
-}
-
-// storeData sets the data in the destination register to the verdict.
-func (rd verdictData) storeData(regs *registerSet, reg uint8) {
-	if err := rd.validateRegister(reg); err != nil {
-		panic(err)
-	}
-	regs.verdict = rd.data
-}
-
-func (rd verdictData) Dump() ([]byte, *syserr.AnnotatedError) {
-	nestedAttr := nlmsg.NestedAttr{}
-	nestedAttr.PutAttr(linux.NFTA_VERDICT_CODE, nlmsg.PutU32(uint32(rd.data.Code)))
-	if int32(rd.data.Code) == linux.NFT_JUMP || int32(rd.data.Code) == linux.NFT_GOTO {
-		nestedAttr.PutAttrString(linux.NFTA_VERDICT_CHAIN, rd.data.ChainName)
-	}
-	m := &nlmsg.Message{}
-	m.PutNestedAttr(linux.NFTA_DATA_VERDICT, nestedAttr)
-	return m.Buffer(), nil
-}
-
-// bytesData represents <= 16 bytes of data to be stored in a register.
-type bytesData struct {
-	data []byte
-}
-
-// newBytesData creates a registerData for <= 16 bytes of data.
-func newBytesData(bytes []byte) bytesData {
-	// TODO - b/421437663: Return errors instead of panicking.
-	// See net/netfilter/nf_tables_api.c:nft_value_init
-	if len(bytes) == 0 {
-		panic("bytes data cannot be empty")
-	}
-	if len(bytes) > linux.NFT_REG_SIZE {
-		panic(fmt.Errorf("bytes data cannot be more than %d bytes: %d", linux.NFT_REG_SIZE, len(bytes)))
-	}
-	return bytesData{data: bytes}
-}
-
-// String returns a string representation of the big endian bytes data.
-func (rd bytesData) String() string {
-	return fmt.Sprintf("%x", rd.data)
-}
-
-// equal compares the bytes data to another registerData object.
-func (rd bytesData) equal(other registerData) bool {
-	if other == nil {
-		return false
-	}
-	otherBD, ok := other.(bytesData)
-	if !ok {
-		return false
-	}
-	return slices.Equal(rd.data, otherBD.data)
-}
-
-// validateRegister ensures the register is compatible with this bytes data.
-func (rd bytesData) validateRegister(reg uint8) *syserr.AnnotatedError {
-	if isVerdictRegister(reg) {
-		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "data cannot be stored in verdict register")
-	}
-	if is4ByteRegister(reg) && len(rd.data) > linux.NFT_REG32_SIZE {
-		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("%d-byte data cannot be stored in %d-byte register", len(rd.data), linux.NFT_REG32_SIZE))
-	}
-	// 16-byte register can be used for any data (guaranteed to be <= 16 bytes)
-	return nil
-}
-
-// getRegisterBuffer is a helper function that gets the appropriate slice of the
-// register from the register set. The number of bytes returned is rounded up to
-// the nearest 4-byte multiple.
-// Note: does not support verdict data and assumes the register is valid for the
-// given data type.
-func getRegisterBuffer(regs *registerSet, reg uint8) []byte {
-	// Returns the entire 4-byte register
-	if is4ByteRegister(reg) {
-		start := (reg - linux.NFT_REG32_00) * linux.NFT_REG32_SIZE
-		return regs.data[start : start+linux.NFT_REG32_SIZE]
-	}
-	// Returns the entire 16-byte register
-	start := (reg - linux.NFT_REG_1) * linux.NFT_REG_SIZE
-	return regs.data[start : start+linux.NFT_REG_SIZE]
-}
-
-// storeData sets the data in the destination register to the bytes data.
-func (rd bytesData) storeData(regs *registerSet, reg uint8) {
-	if err := rd.validateRegister(reg); err != nil {
-		panic(err)
-	}
-	copy(getRegisterBuffer(regs, reg), rd.data)
-}
-
-func (rd bytesData) Dump() ([]byte, *syserr.AnnotatedError) {
-	m := &nlmsg.Message{}
-	m.PutAttr(linux.NFTA_DATA_VALUE, primitive.AsByteSlice(rd.data))
-	return m.Buffer(), nil
-}
-
 // registerSet represents the set of registers supported by the kernel.
 // Use registerData.storeData to set data in the registers.
 // Note: Corresponds to nft_regs from include/net/netfilter/nf_tables.h.
 type registerSet struct {
-	verdict stack.NFVerdict         // 16-byte verdict register
+	verdict Verdict                 // 16-byte verdict register
 	data    [registersByteSize]byte // 4 16-byte registers or 16 4-byte registers
 }
 
@@ -901,13 +923,13 @@ type registerSet struct {
 // registers set to 0.
 func newRegisterSet() registerSet {
 	return registerSet{
-		verdict: stack.NFVerdict{Code: VC(linux.NFT_CONTINUE)},
+		verdict: Verdict{Code: VC(linux.NFT_CONTINUE)},
 		data:    [registersByteSize]byte{0},
 	}
 }
 
 // Verdict returns the verdict data.
-func (regs *registerSet) Verdict() stack.NFVerdict {
+func (regs *registerSet) Verdict() Verdict {
 	return regs.verdict
 }
 
@@ -918,10 +940,10 @@ func (regs *registerSet) String() string {
 // NF Verdict Helper Functions
 
 // VerdictString returns a string representation of the verdict.
-func VerdictString(v stack.NFVerdict) string {
+func VerdictString(v Verdict) string {
 	out := VerdictCodeToString(v.Code)
-	if v.ChainName != "" {
-		out += fmt.Sprintf(" -> %s", v.ChainName)
+	if v.Chain != nil {
+		out += fmt.Sprintf(" -> %s", v.Chain.GetName())
 	}
 	return out
 }
@@ -970,6 +992,133 @@ var netlinkAFToStackAF = map[uint8]stack.AddressFamily{
 	linux.NFPROTO_IPV6:   stack.IP6,
 }
 
+// NftSetBackend is an interface for handling set operations.
+type NftSetBackend interface {
+	// Evaluate returns the index of the element in the set if found, otherwise -1.
+	// keyIdx is the index of the key in the register set.
+	Evaluate(regs *registerSet, keyIdx int) int
+
+	// Find returns the index of the element given the raw key data, otherwise -1.
+	Find(key []byte) int
+
+	// Add inserts an element to the set and returns the insertion index.
+	// If the element already exists,
+	// it returns the index of the existing element.
+	Add(e *nftSetElem, idx int) (int, *syserr.AnnotatedError)
+
+	// Remove removes an element from the set and returns the index of the
+	// removed element.
+	// If the element does not exist, it returns -1 and an error.
+	Remove(e *nftSetElem) (int, *syserr.AnnotatedError)
+
+	// Update updates the index of an element in the set backend.
+	Update(e *nftSetElem, idx int) *syserr.AnnotatedError
+
+	// RemoveAll removes all elements from the set backend.
+	RemoveAll() *syserr.AnnotatedError
+
+	// Clone returns a copy of the set backend.
+	Clone() NftSetBackend
+}
+
+// Set represents an nftables set.
+// Ref: include/net/netfilter/nf_tables.h:nft_set
+type nftSet struct {
+	// name represents the unique name for this set.
+	name string
+	// keyType represents the type of key; i.e. IPv4, IPv6, port, etc.
+	keyType uint32
+	// dataType represents the type of data; i.e. VERDICT or DATA.
+	dataType uint32
+	// objType represents the type of object that the set is storing.
+	objType uint32
+	// descSize represents the max number of elements.
+	// If 0, then the set has no bounds on the number of elements.
+	descSize uint32
+	// fieldLen represents the length of each sub-key.
+	fieldLen []uint8
+	// fieldCount represents the number of sub-keys.
+	fieldCount uint8
+	// bindings represents the list of lookupOps that use this set.
+	bindings []*lookupOp
+	// timeout represents the timeout for the elements in the set.
+	// TODO: b/505409691 - Add support for set timeout.
+	timeout uint64
+	// gcInterval represents the interval for garbage collection.
+	// GC gets rid of expired elements in the set.
+	// TODO: b/505409691 - Add support for gc interval.
+	gcInterval uint32
+	// policy passed by the user hints at
+	// whether the set should be memory or performance optimized.
+	// TODO: b/505409691 - Add support for set policy.
+	policy uint32
+	// udata represents the user data of the set.
+	udata []byte
+	// exprInfos represents the stateful nft expressions/ops;
+	// counter, limit, etc.
+	// that are directly associated with the individual set elements.
+	// TODO: b/505409691 - Add support for expressions other than the counters.
+	exprInfos []ExprInfo
+	// flags determines the set's configuration.
+	flags uint16
+	// dead marks the set as deleted.
+	dead uint8
+	// genmask links to nftables generation.
+	// We don't need to support this as we make a full copy of
+	// the set on each transaction; so each NFTables instance
+	// is it's own "generation".
+	genmask uint16
+	// keyLen is the length of the key,
+	// or the combined length of all the sub-keys.
+	keyLen uint8
+	// dataLen is the length of the data;
+	// in case of a verdict set, this is not required.
+	dataLen uint8
+	// handle is the NFTables unique identifier for this set.
+	handle uint64
+	// elements represents the stored key-value elements in the set.
+	elements []nftSetElem
+	// catchAllElem is a default element that is used when the key
+	// does not match any of the other elements.
+	catchAllElem *nftSetElem
+	// backend represents the backend object that handles the set operations.
+	backend NftSetBackend
+}
+
+// dataOrVerdict represents the data or verdict of the set element.
+type dataOrVerdict struct {
+	isVerdict bool
+	verdict   Verdict
+	data      []byte
+}
+
+// nftSetElem represents an element in an nftables set.
+// Ref: include/net/netfilter/nf_tables.h:nft_set_elem
+type nftSetElem struct {
+	// startKey represents the lower bound key for the element.
+	// For a simple set, this is the key itself.
+	// For a set range, this is the lower bound of the range.
+	startKey []byte
+	// endKey represents the upper bound key for the element.
+	// Only required for ranged sets.
+	// TODO: b/505409691 - Add support for ranged sets.
+	endKey []byte
+	// data represents the data or verdict of the set element.
+	data dataOrVerdict
+	// ops represents the Nftables ops(counter, limit, etc.)
+	// that are associated with the set element.
+	ops []operation
+	// timeout represents the timeout for the element.
+	// TODO: b/505409691 - Add support for set element timeout.
+	timeout uint64
+	// expiration represents the expiration time of the element.
+	// TODO: b/505409691 - Add support for set element expiration.
+	expiration uint64
+	// userData represents the user data that can be associated with the element.
+	// It's only for the user to see and has no affect on the set element.
+	userData []byte
+}
+
 // AFtoNetlinkAF converts a generic address family to a netfilter address family.
 // On error, we simply cast it to be a stack.AddressFamily and return an error to allow netfilter
 // sockets to handle it accordingly if needed.
@@ -981,101 +1130,106 @@ func AFtoNetlinkAF(af uint8) (stack.AddressFamily, *syserr.Error) {
 	return naf, nil
 }
 
-// nftDataInit creates a new registerData struct from the passed in data bytes.
-func nftDataInit(tab *Table, regType uint32, dataBytes nlmsg.AttrsView) (registerData, *syserr.AnnotatedError) {
-	dataAttrs, ok := NfParse(dataBytes)
+// parseVerdictAttrs parses and validates the verdict data from the data attributes.
+func parseVerdictAttrs(tab *Table, dataAttrs map[uint16]nlmsg.BytesView) (Verdict, *syserr.AnnotatedError) {
+	v := Verdict{}
+	vBytes, ok := dataAttrs[linux.NFTA_DATA_VERDICT]
 	if !ok {
-		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Failed to parse data bytes for nested expression data")
+		return v, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: NFTA_DATA_VERDICT attribute is not found")
 	}
-
-	if valueBytes, ok := dataAttrs[linux.NFTA_DATA_VALUE]; ok {
-		// Represents a value like an ip address or a string.
-		if regType != linux.NFT_DATA_VALUE {
-			return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("Nftables: Attribute NFTA_DATA_VALUE is not supported for register type %d", regType))
-		}
-
-		// TODO - b/434244017: Add stricter validation for value bytes.
-		return newBytesData(valueBytes), nil
-	} else if vBytes, ok := dataAttrs[linux.NFTA_DATA_VERDICT]; ok {
-		// Represents a verdict like NF_DROP or NF_ACCEPT.
-		if regType != linux.NFT_DATA_VERDICT {
-			return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("Nftables: Attribute NFTA_DATA_VERDICT is not supported for register type %d", regType))
-		}
-
-		verdict, err := validateVerdictData(tab, nlmsg.AttrsView(vBytes))
-		if err != nil {
-			return nil, err
-		}
-		return newVerdictData(verdict), nil
-	}
-
-	return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Attributes NFTA_DATA_VALUE or NFTA_DATA_VERDICT not found")
+	return parseAndValidateVerdictData(tab, nlmsg.AttrsView(vBytes))
 }
 
-// nftParseReg parses the register type and returns the register number.
-// Assumes that the register is in host byte order.
-func nftParseReg(reg uint32, regType uint32, regData registerData) (uint8, *syserr.AnnotatedError) {
-	dreg, err := nftMatchReg(reg)
-	if err != nil {
-		return 0, err
+func parseDataAttrs(dataAttrs map[uint16]nlmsg.BytesView) ([]byte, *syserr.AnnotatedError) {
+	vBytes, ok := dataAttrs[linux.NFTA_DATA_VALUE]
+	if !ok {
+		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: NFTA_DATA_VALUE attribute is not found")
 	}
-
-	return nftValidateRegister(dreg, regType, regData)
+	return nlmsg.AttrsView(vBytes), nil
 }
 
-// nftMatchReg matches the register type to the corresponding register number.
-// Assumes that the register is in host byte order.
-func nftMatchReg(reg uint32) (uint32, *syserr.AnnotatedError) {
-	switch reg {
-	case linux.NFT_REG_VERDICT, linux.NFT_REG_1, linux.NFT_REG_2, linux.NFT_REG_3, linux.NFT_REG_4:
-		return (reg * linux.NFT_REG_SIZE) / linux.NFT_REG32_SIZE, nil
-	case linux.NFT_REG32_00, linux.NFT_REG32_01, linux.NFT_REG32_02, linux.NFT_REG32_03,
-		linux.NFT_REG32_04, linux.NFT_REG32_05, linux.NFT_REG32_06, linux.NFT_REG32_07,
-		linux.NFT_REG32_08, linux.NFT_REG32_09, linux.NFT_REG32_10, linux.NFT_REG32_11,
-		linux.NFT_REG32_12, linux.NFT_REG32_13, linux.NFT_REG32_14, linux.NFT_REG32_15:
-
-		return reg + (linux.NFT_REG_SIZE / linux.NFT_REG32_SIZE) - linux.NFT_REG32_00, nil
-	default:
-		return 0, syserr.NewAnnotatedError(syserr.ErrRange, fmt.Sprintf("Nftables: Unsupported register type %d", reg))
+// validateDataRegister ensures that the data register and it's access is valid.
+func validateDataRegister(regStartIdx int, dataSizeBytes int) *syserr.AnnotatedError {
+	if dataSizeBytes == 0 {
+		return syserr.NewAnnotatedError(syserr.ErrRange, "data size cannot be zero")
 	}
+	// Although this check is not needed as the next check will catch this,
+	// added it just for readable error messages.
+	if regStartIdx >= registersByteSize {
+		return syserr.NewAnnotatedError(syserr.ErrRange, "register start index is invalid")
+	}
+	// Kernel code: net/netfilter/nf_tables_api.c:nft_validate_register_store
+	endIdx := regStartIdx + dataSizeBytes - 1
+	if endIdx >= registersByteSize {
+		return syserr.NewAnnotatedError(syserr.ErrRange, "data is too large for register set")
+	}
+	return nil
 }
 
-// nftValidateRegister validates the register type and returns the register number.
-func nftValidateRegister(reg uint32, regType uint32, data registerData) (uint8, *syserr.AnnotatedError) {
-	switch reg {
-	case linux.NFT_REG_VERDICT:
-		if regType != linux.NFT_DATA_VERDICT {
-			return 0, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("Nftables: Register type %d is not NFTA_DATA_VERDICT for a register NFT_REG_VERDICT", regType))
-		}
+// dumpDataAttr dumps the data attribute for the dump operation.
+func dumpDataAttr(data []byte) ([]byte, *syserr.AnnotatedError) {
+	m := &nlmsg.Message{}
+	m.PutAttr(linux.NFTA_DATA_VALUE, primitive.AsByteSlice(data))
+	return m.Buffer(), nil
+}
 
-		verdictData, ok := data.(verdictData)
-		if !ok {
-			return 0, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Register data is not a verdict data")
+// dumpVerdictDataAttr dumps the verdict data attribute for the dump operation.
+func dumpVerdictDataAttr(verdict Verdict) ([]byte, *syserr.AnnotatedError) {
+	nestedAttr := nlmsg.NestedAttr{}
+	nestedAttr.PutAttr(linux.NFTA_VERDICT_CODE, nlmsg.PutU32(uint32(verdict.Code)))
+	if int32(verdict.Code) == linux.NFT_JUMP || int32(verdict.Code) == linux.NFT_GOTO {
+		cn := ""
+		if verdict.Chain != nil {
+			cn = verdict.Chain.GetName()
 		}
-
-		// TODO - b/434244017: Add insertion-time validation of chains for jump and goto verdicts.
-		if int32(verdictData.data.Code) == linux.NFT_GOTO {
-			return 0, syserr.NewAnnotatedError(syserr.ErrNotSupported, "Nftables: Verdicts with goto codes are not yet supported")
-		}
-	default:
-		if regType != linux.NFT_DATA_VALUE {
-			return 0, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("Nftables: Register type %d is not supported for register %d", regType, reg))
-		}
-
-		if reg < (linux.NFT_REG_1 * linux.NFT_REG_SIZE / linux.NFT_REG32_SIZE) {
-			return 0, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("Nftables: Register %d with type %d is less than %d bytes", reg, regType, linux.NFT_REG_1*linux.NFT_REG_SIZE/linux.NFT_REG32_SIZE))
-		}
-
-		// TODO - b/434244017: Add error checking for the length of the expression data, ensuring it
-		// can fit within the specified register.
+		nestedAttr.PutAttrString(linux.NFTA_VERDICT_CHAIN, cn)
 	}
+	m := &nlmsg.Message{}
+	m.PutNestedAttr(linux.NFTA_DATA_VERDICT, nestedAttr)
+	return m.Buffer(), nil
+}
 
-	return uint8(reg), nil
+// regNumToIdx converts a register number to an index for the registerSet.data.
+// Also validates that the data register and it's access is valid.
+func regNumToIdx(reg uint8, dataLenBytes int) (int, *syserr.AnnotatedError) {
+	regIdx, ok := func() (int, bool) {
+		if is4ByteRegister(reg) {
+			return int((reg - linux.NFT_REG32_00) * linux.NFT_REG32_SIZE), true
+		}
+		if is16ByteRegister(reg) {
+			return int((reg - linux.NFT_REG_1) * linux.NFT_REG_SIZE), true
+		}
+		return -1, false
+	}()
+	if !ok {
+		return -1, syserr.NewAnnotatedError(syserr.ErrRange, fmt.Sprintf("Nftables: Unsupported register number: %d", reg))
+	}
+	if err := validateDataRegister(regIdx, dataLenBytes); err != nil {
+		return -1, err
+	}
+	return regIdx, nil
+}
+
+// formatRegIdxForDump formats the register index for the dump operation.
+// net/netfilter/nf_tables_api.c:nft_dump_register
+func formatRegIdxForDump(regIdx int) marshal.Marshallable {
+	if regIdx >= registersByteSize {
+		return nlmsg.PutU32(0)
+	}
+	if regIdx%linux.NFT_REG_SIZE == 0 {
+		val := uint32(regIdx/linux.NFT_REG_SIZE) + linux.NFT_REG_1
+		return nlmsg.PutU32(val)
+	}
+	if regIdx%linux.NFT_REG32_SIZE != 0 {
+		return nlmsg.PutU32(0)
+	}
+	val := uint32(regIdx/linux.NFT_REG32_SIZE) + linux.NFT_REG32_00
+	return nlmsg.PutU32(val)
 }
 
 // validateVerdictData validates the verdict data bytes and returns the data as a verdict.
-func validateVerdictData(tab *Table, bytes nlmsg.AttrsView) (stack.NFVerdict, *syserr.AnnotatedError) {
-	v := stack.NFVerdict{}
+func parseAndValidateVerdictData(tab *Table, bytes nlmsg.AttrsView) (Verdict, *syserr.AnnotatedError) {
+	v := Verdict{}
 	verdictAttrs, ok := NfParse(bytes)
 	if !ok {
 		return v, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Failed to parse verdict data")
@@ -1103,9 +1257,10 @@ func validateVerdictData(tab *Table, bytes nlmsg.AttrsView) (stack.NFVerdict, *s
 			if chain, err = tab.GetChain(chainNameBytes.String()); err != nil {
 				return v, err
 			}
-		} else if _, ok := verdictAttrs[linux.NFTA_VERDICT_CHAIN_ID]; ok {
-			// TODO - b/434243967: Add support for looking up chains via their transaction id.
-			return v, syserr.NewAnnotatedError(syserr.ErrNotSupported, "Nftables: Looking up chains via their id is not supported")
+		} else if chainID, ok := AttrNetToHost[uint32](linux.NFTA_VERDICT_CHAIN_ID, verdictAttrs); ok {
+			if chain, err = tab.GetChainByID(chainID); err != nil {
+				return v, err
+			}
 		} else {
 			return v, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Attributes for verdict data must contain a chain name or chain id")
 		}
@@ -1118,38 +1273,33 @@ func validateVerdictData(tab *Table, bytes nlmsg.AttrsView) (stack.NFVerdict, *s
 			return v, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Already Bound chains cannot be jump targets")
 		}
 
-		if chain.GetFlags()&linux.NFT_CHAIN_BINDING != 0 {
-			return v, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Chain binding must be set for chains to be used as jump targets")
-		}
-
 		if !chain.IncrementChainUse() {
 			return v, syserr.NewAnnotatedError(syserr.ErrTooManyOpenFiles, fmt.Sprintf("Nftables: Chain use exceeds the maximum number of chains that can jump to chain %s", chain.GetName()))
 		}
 
-		v.ChainName = chain.name
+		v.Chain = chain
+		v.Code = verdictCode
+		return v, nil
 	default:
 		return v, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("Nftables: Unsupported verdict code: %d", verdictCode))
 	}
-
-	// TODO - b/345684870: Potentially modify this to take a pointer to the chain it is jumping to.
-	// Would need to ensure that the chain cannot be removed while it is being pointed to (using use field).
 	v.Code = verdictCode
 	return v, nil
 }
 
 // deepCopyRule returns a deep copy of the Rule struct.
 func deepCopyRule(rule *Rule, chainCopy *Chain) *Rule {
-	return &Rule{
-		chain: chainCopy,
-		// Because the underlying op data within the slice cannot be
-		// modified, creating a shallow copy is sufficient. Even if the
-		// original struct is modified and an operation is dropped,
-		// the copy will hold a reference to the original operation,
-		// preventing it from being destroyed.
-		ops:    slices.Clone(rule.ops),
+	ruleCopy := &Rule{
+		chain:  chainCopy,
 		handle: rule.handle,
 		udata:  slices.Clone(rule.udata),
 	}
+
+	ruleCopy.ops = make([]operation, 0, len(rule.ops))
+	for _, op := range rule.ops {
+		ruleCopy.ops = append(ruleCopy.ops, op.deepCopy())
+	}
+	return ruleCopy
 }
 
 // deepCopyChain returns a deep copy of the Chain struct.
@@ -1162,8 +1312,12 @@ func deepCopyChain(chain *Chain, tableCopy *Table) *Chain {
 		handleToRule: make(map[uint64]*Rule),
 		userData:     slices.Clone(chain.userData),
 		chainUse:     chain.chainUse,
-		bound:        chain.bound,
 		comment:      chain.comment,
+	}
+
+	if chain.counter != nil {
+		pktBytes, pkts := chain.counter.Value()
+		chainCopy.counter = newChainCounter(pktBytes, pkts)
 	}
 
 	// LINT.IfChange(base_chain_info_copy)
@@ -1185,6 +1339,102 @@ func deepCopyChain(chain *Chain, tableCopy *Table) *Chain {
 	return chainCopy
 }
 
+func deepCopySetElement(elem *nftSetElem) *nftSetElem {
+	elemCopy := &nftSetElem{
+		startKey:   slices.Clone(elem.startKey),
+		endKey:     slices.Clone(elem.endKey),
+		data:       elem.data,
+		timeout:    elem.timeout,
+		expiration: elem.expiration,
+		ops:        make([]operation, 0, len(elem.ops)),
+		userData:   slices.Clone(elem.userData),
+	}
+	elemCopy.data.data = slices.Clone(elem.data.data)
+	for _, op := range elem.ops {
+		elemCopy.ops = append(elemCopy.ops, op.deepCopy())
+	}
+	return elemCopy
+}
+
+// updateReferences updates all ops in the rule.
+func (r *Rule) updateReferences(table *Table, sourceTable *Table, sourceRule *Rule) {
+	for i, op := range r.ops {
+		op.updateReferences(table, sourceTable, sourceRule.ops[i])
+	}
+}
+
+// updateReferences updates all rules in the chain.
+func (c *Chain) updateReferences(table *Table, sourceTable *Table, sourceChain *Chain) {
+	for i, rule := range c.rules {
+		rule.updateReferences(table, sourceTable, sourceChain.rules[i])
+	}
+}
+
+// updateReferences updates the verdict and ops within a set element.
+func (e *nftSetElem) updateReferences(table *Table, sourceTable *Table, sourceElem *nftSetElem) {
+	if e.data.isVerdict && e.data.verdict.Chain != nil {
+		e.data.verdict.Chain = table.chains[sourceElem.data.verdict.Chain.name]
+	}
+	for i, op := range e.ops {
+		op.updateReferences(table, sourceTable, sourceElem.ops[i])
+	}
+}
+
+// updateReferences updates the catchall element and array elements in the set.
+func (s *nftSet) updateReferences(table *Table, sourceTable *Table, sourceSet *nftSet) {
+	if s.catchAllElem != nil {
+		s.catchAllElem.updateReferences(table, sourceTable, sourceSet.catchAllElem)
+	}
+	for i := range s.elements {
+		s.elements[i].updateReferences(table, sourceTable, &sourceSet.elements[i])
+	}
+}
+
+// updateReferences calls updateReferences on all chains and sets in the table, passing the original table.
+func (t *Table) updateReferences(sourceTable *Table) {
+	for _, chain := range t.chains {
+		chain.updateReferences(t, sourceTable, sourceTable.chains[chain.name])
+	}
+	for _, set := range t.sets {
+		set.updateReferences(t, sourceTable, sourceTable.sets[set.name])
+	}
+}
+
+// deepCopySet returns a deep copy of the Set struct.
+func deepCopySet(set *nftSet, copyBindings bool) *nftSet {
+	setCopy := &nftSet{
+		name:       set.name,
+		keyType:    set.keyType,
+		dataType:   set.dataType,
+		objType:    set.objType,
+		descSize:   set.descSize,
+		fieldLen:   slices.Clone(set.fieldLen),
+		fieldCount: set.fieldCount,
+		timeout:    set.timeout,
+		gcInterval: set.gcInterval,
+		policy:     set.policy,
+		udata:      slices.Clone(set.udata),
+		exprInfos:  slices.Clone(set.exprInfos),
+		flags:      set.flags,
+		dead:       set.dead,
+		genmask:    set.genmask,
+		keyLen:     set.keyLen,
+		dataLen:    set.dataLen,
+		handle:     set.handle,
+		backend:    set.backend.Clone(),
+	}
+	if set.catchAllElem != nil {
+		setCopy.catchAllElem = deepCopySetElement(set.catchAllElem)
+	}
+	setCopy.elements = make([]nftSetElem, 0, len(set.elements))
+	for _, elem := range set.elements {
+		elemCopy := deepCopySetElement(&elem)
+		setCopy.elements = append(setCopy.elements, *elemCopy)
+	}
+
+	return setCopy
+}
+
 // deepCopyTable returns a deep copy of the Table struct.
 func deepCopyTable(table *Table, afFilter *addressFamilyFilter) *Table {
 	tableCopy := &Table{
@@ -1194,6 +1444,8 @@ func deepCopyTable(table *Table, afFilter *addressFamilyFilter) *Table {
 		chainHandles: make(map[uint64]*Chain),
 		flagSet:      make(map[TableFlag]struct{}),
 		handle:       table.handle,
+		sets:         make(map[string]*nftSet),
+		setHandles:   make(map[uint64]*nftSet),
 		owner:        table.owner,
 		userData:     slices.Clone(table.userData),
 	}
@@ -1203,19 +1455,24 @@ func deepCopyTable(table *Table, afFilter *addressFamilyFilter) *Table {
 		tableCopy.flagSet[flag] = struct{}{}
 	}
 
+	for setName, set := range table.sets {
+		// Bindings are updated in the rule deepCopy.
+		setCopy := deepCopySet(set, false /*=copyBindings*/)
+		tableCopy.sets[setName] = setCopy
+		tableCopy.setHandles[setCopy.handle] = setCopy
+	}
+
 	for chainName, chain := range table.chains {
 		chainCopy := deepCopyChain(chain, tableCopy)
 		tableCopy.chains[chainName] = chainCopy
 		tableCopy.chainHandles[chainCopy.handle] = chainCopy
 	}
+
 	return tableCopy
 }
 
 // DeepCopy returns a deep copy of the NFTables struct.
 // Assumes that the caller has already locked the mutex.
-// **********************************************************************
-// TODO: b/436922484: Add a transaction system to avoid deep copying the entire
-// NFTables structure.
 // **********************************************************************
 func (nf *NFTables) DeepCopy() *NFTables {
 	nftCopy := &NFTables{
@@ -1223,6 +1480,11 @@ func (nf *NFTables) DeepCopy() *NFTables {
 		startTime:          nf.startTime,
 		rng:                nf.rng,
 		tableHandleCounter: atomicbitops.Uint64{},
+		genid:              nf.genid,
+		connTrack:          nf.connTrack,
+		connTrackReaper:    nf.connTrackReaper,
+		natEnabled:         nf.natEnabled,
+		stack:              nf.stack,
 	}
 
 	nftCopy.tableHandleCounter.Store(nf.tableHandleCounter.Load())
@@ -1245,12 +1507,21 @@ func (nf *NFTables) DeepCopy() *NFTables {
 			nftCopy.filters[i].tableHandles[tableCopy.handle] = tableCopy
 		}
 
+		for _, tableCopy := range nftCopy.filters[i].tables {
+			tableCopy.updateReferences(filter.tables[tableCopy.name])
+		}
+
 		for hook, hfStack := range filter.hfStacks {
-			hfStackCopy := &hookFunctionStack{
-				hook: hfStack.hook,
-			}
+			hfStackCopy := &hookFunctionStack{}
 			for _, chain := range hfStack.baseChains {
-				hfStackCopy.baseChains = append(hfStackCopy.baseChains, nftCopy.filters[i].tables[chain.table.name].chains[chain.name])
+				chainCopy := nftCopy.filters[i].tables[chain.table.name].chains[chain.name]
+				hfStackCopy.baseChains = append(hfStackCopy.baseChains, chainCopy)
+				nftCopy.addChainToCache(chainCopy)
+			}
+			for _, chain := range hfStack.natBaseChains {
+				chainCopy := nftCopy.filters[i].tables[chain.table.name].chains[chain.name]
+				hfStackCopy.natBaseChains = append(hfStackCopy.natBaseChains, chainCopy)
+				nftCopy.addChainToCache(chainCopy)
 			}
 			nftCopy.filters[i].hfStacks[hook] = hfStackCopy
 		}
@@ -1258,9 +1529,21 @@ func (nf *NFTables) DeepCopy() *NFTables {
 	return nftCopy
 }
 
-// ReplaceNFTables replaces the tables of the NFTables struct
-// with the tables of the passed in NFTables struct.
-func (nf *NFTables) ReplaceNFTables(nftCopy *NFTables) {
-	nf.filters = nftCopy.filters
-	nf.genid++
+//
+// Verdict Implementation.
+// There are two types of verdicts:
+// 1. Netfilter (External) Verdicts: Drop, Accept, Stolen, Queue, Repeat, Stop
+// 		These are terminal verdicts that are returned to the kernel.
+// 2. Nftable (Internal) Verdicts:, Continue, Break, Jump, Goto, Return
+// 		These are internal verdicts that only exist within the nftables library.
+// Both share the same numeric space (uint32 Verdict Code).
+//
+
+// Verdict represents the result of evaluating a packet against a rule or chain.
+type Verdict struct {
+	// Code is the numeric code that represents the verdict issued.
+	Code uint32
+	// Chain is the resolved chain to continue evaluation if the verdict is
+	// Jump or Goto. It allows fast pointer traversal during packet ruleset processing.
+	Chain *Chain
 }

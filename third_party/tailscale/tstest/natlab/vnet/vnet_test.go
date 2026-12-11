@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -82,6 +83,47 @@ func TestPacketSideEffects(t *testing.T) {
 					check: all(
 						numPkts(1),
 						pktSubstr(" IP=2052::3 "),
+					),
+				},
+				{
+					// The secondary DNS server answers its own zone. A test that
+					// routes a domain here and gets this answer has proven the
+					// split-DNS route was honored.
+					name: "split-dns-answers-own-zone",
+					pkt:  mkDNSReqTo(FakeSplitDNSIPv4(), SplitDNSName),
+					check: all(
+						numPkts(1),
+						pktSubstr("IP="+SplitDNSAddr),
+					),
+				},
+				{
+					// Single labels too: the parser produces them with no dots
+					// at all, so they key the zone map like any other name.
+					name: "split-dns-answers-bare-name",
+					pkt:  mkDNSReqTo(FakeSplitDNSIPv4(), SplitDNSBareName),
+					check: all(
+						numPkts(1),
+						pktSubstr("IP="+SplitDNSBareAddr),
+					),
+				},
+				{
+					// An upstream rcode, for tests that need one. The answer
+					// section stays empty.
+					name: "split-dns-refuses-refused-name",
+					pkt:  mkDNSReqTo(FakeSplitDNSIPv4(), SplitDNSRefusedName),
+					check: all(
+						numPkts(1),
+						pktSubstr("ResponseCode=Query Refused"),
+					),
+				},
+				{
+					// The default DNS server must NOT answer the split zone;
+					// that's what makes the answer above meaningful.
+					name: "default-dns-does-not-answer-split-zone",
+					pkt:  mkDNSReqTo(FakeDNSIPv4(), SplitDNSName),
+					check: all(
+						numPkts(1),
+						noPktSubstr("IP="+SplitDNSAddr),
 					),
 				},
 				{
@@ -194,6 +236,10 @@ func TestPacketSideEffects(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Silence the periodic unsolicited Router Advertisements
+			// before registering sinks; otherwise a background RA can
+			// race with the synchronous packet-count assertions below.
+			s.StopUnsolicitedRAsForTest()
 			defer s.Close()
 
 			for _, tt := range tt.tests {
@@ -282,6 +328,38 @@ func mkAllNodesPing(srcMAC MAC, srcIP netip.Addr) []byte {
 	}
 	icmp.SetNetworkLayerForChecksum(ip)
 	return mkEth(macAllNodes, srcMAC, ethType6, mustPacket(ip, icmp))
+}
+
+// mkDNSReqTo builds an A-record query for name over IPv4, sent to the given DNS
+// server address. It's like mkDNSReq but lets a test aim at the secondary
+// (split-DNS) server and ask for an arbitrary name.
+func mkDNSReqTo(dst netip.Addr, name string) []byte {
+	eth := &layers.Ethernet{
+		SrcMAC:       nodeMac(1).HWAddr(),
+		DstMAC:       routerMac(1).HWAddr(),
+		EthernetType: layers.EthernetTypeIPv4,
+	}
+	ip := &layers.IPv4{
+		Version:  4,
+		Protocol: layers.IPProtocolUDP,
+		SrcIP:    clientIPv4(1).AsSlice(),
+		TTL:      64,
+		DstIP:    dst.AsSlice(),
+	}
+	udp := &layers.UDP{
+		SrcPort: 12345,
+		DstPort: 53,
+	}
+	udp.SetNetworkLayerForChecksum(ip)
+	dns := &layers.DNS{
+		ID: 790,
+		Questions: []layers.DNSQuestion{{
+			Name:  []byte(name),
+			Type:  layers.DNSTypeA,
+			Class: layers.DNSClassIN,
+		}},
+	}
+	return mustPacket(eth, ip, udp, dns)
 }
 
 // mkDNSReq makes a DNS request to "control.tailscale" using the source IPs as
@@ -429,6 +507,37 @@ func (se *sideEffects) logf(format string, args ...any) {
 	se.logs = append(se.logs, fmt.Sprintf(format, args...))
 }
 
+// sendUDPToRouter sends payload from node 1 to the router's LAN IP on dstPort
+// and returns the payload of the router's reply.
+func sendUDPToRouter(t *testing.T, s *Server, dstPort uint16, payload []byte) []byte {
+	t.Helper()
+	se := newSideEffects(s)
+	routerIP := s.nodes[0].net.lanIP4.Addr()
+	eth := &layers.Ethernet{SrcMAC: nodeMac(1).HWAddr(), DstMAC: routerMac(1).HWAddr()}
+	ip := mkIPLayer(layers.IPProtocolUDP, clientIPv4(1), routerIP)
+	udp := &layers.UDP{SrcPort: 40000, DstPort: layers.UDPPort(dstPort)}
+	if err := s.handleEthernetFrameFromVM(mustPacket(eth, ip, udp, gopacket.Payload(payload))); err != nil {
+		t.Fatal(err)
+	}
+	if len(se.got) != 1 {
+		t.Fatalf("got %d reply packets, want 1; logs:\n%s", len(se.got), strings.Join(se.logs, "\n"))
+	}
+	pkt := gopacket.NewPacket(se.got[0].eth, layers.LayerTypeEthernet, gopacket.Default)
+	ip4, _ := pkt.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+	res, _ := pkt.Layer(layers.LayerTypeUDP).(*layers.UDP)
+	if ip4 == nil || res == nil {
+		t.Fatalf("reply is not IPv4/UDP:\n%v", pkt)
+	}
+	if src, _ := netip.AddrFromSlice(ip4.SrcIP); src != routerIP || uint16(res.SrcPort) != dstPort {
+		// The client drops replies that don't come from the gateway's port.
+		t.Errorf("reply from %v:%d, want %v:%d", src, res.SrcPort, routerIP, dstPort)
+	}
+	if dst, _ := netip.AddrFromSlice(ip4.DstIP); dst != clientIPv4(1) || res.DstPort != udp.SrcPort {
+		t.Errorf("reply to %v:%d, want %v:%d", dst, res.DstPort, clientIPv4(1), udp.SrcPort)
+	}
+	return res.Payload
+}
+
 // all aggregates several side effects checkers into one.
 func all(checks ...func(*sideEffects) error) func(*sideEffects) error {
 	return func(se *sideEffects) error {
@@ -468,6 +577,21 @@ func pktSubstr(sub string) func(*sideEffects) error {
 			}
 		}
 		return fmt.Errorf("packet summary with substring %q not found", sub)
+	}
+}
+
+// noPktSubstr returns a side effect checker func that checks that no received
+// packet's summary contains the given substring. It's the counterpart to
+// pktSubstr, for asserting an answer was *not* given.
+func noPktSubstr(sub string) func(*sideEffects) error {
+	return func(se *sideEffects) error {
+		for _, pkt := range se.got {
+			pkt := gopacket.NewPacket(pkt.eth, layers.LayerTypeEthernet, gopacket.Lazy)
+			if got := pkt.String(); strings.Contains(got, sub) {
+				return fmt.Errorf("packet summary unexpectedly contains %q: %s", sub, got)
+			}
+		}
+		return nil
 	}
 }
 
@@ -558,7 +682,7 @@ func TestProtocolQEMU(t *testing.T) {
 		go s.ServeUnixConn(conn.(*net.UnixConn), ProtocolQEMU)
 	}
 
-	sendBetweenClients(t, clientc, s, mkLenPrefixed)
+	sendBetweenClients(t, clientc, s, ProtocolQEMU)
 }
 
 // TestProtocolUnixDgram tests the protocol that macOS Virtualization.framework
@@ -601,11 +725,11 @@ func TestProtocolUnixDgram(t *testing.T) {
 		clientc[i] = c
 	}
 
-	sendBetweenClients(t, clientc, s, nil)
+	sendBetweenClients(t, clientc, s, ProtocolUnixDGRAM)
 }
 
 // sendBetweenClients is a test helper that tries to send an ethernet frame from
-// one client to another.
+// one client to another using the given vnet wire protocol.
 //
 // It first makes the two clients send a packet to a fictitious node 3, which
 // forces their src MACs to be registered with a networkWriter internally so
@@ -615,12 +739,11 @@ func TestProtocolUnixDgram(t *testing.T) {
 // effect here, so this does it manually.
 //
 // It also then waits for them to be registered.
-//
-// wrap is an optional function that wraps the packet before sending it.
-func sendBetweenClients(t testing.TB, clientc [2]*net.UnixConn, s *Server, wrap func([]byte) []byte) {
+func sendBetweenClients(t testing.TB, clientc [2]*net.UnixConn, s *Server, proto Protocol) {
 	t.Helper()
-	if wrap == nil {
-		wrap = func(b []byte) []byte { return b }
+	wrap := func(b []byte) []byte { return b }
+	if proto == ProtocolQEMU {
+		wrap = mkLenPrefixed
 	}
 	for i, c := range clientc {
 		must.Get(c.Write(wrap(mkEth(nodeMac(3), nodeMac(i+1), testingEthertype, []byte("hello")))))
@@ -637,18 +760,41 @@ func sendBetweenClients(t testing.TB, clientc [2]*net.UnixConn, s *Server, wrap 
 	t.Logf("writing % 02x", pkt)
 	must.Get(clientc[0].Write(pkt))
 
-	// vnet sends an unsolicited Router Advertisement at writer-register time
-	// on v6-enabled networks; loop until we see the test packet, skipping any
-	// noise that arrived first.
-	buf := make([]byte, 2048)
+	// vnet sends a Router Advertisement at writer-register time on v6-enabled
+	// networks (and may also send periodic unsolicited RAs). Loop until we
+	// see the test packet, skipping any noise that arrived first.
+	//
+	// For the QEMU stream protocol the kernel is free to coalesce multiple
+	// length-prefixed frames into one Read, so the reader must parse the
+	// framing or it may swallow the test packet alongside an RA.
 	deadline := time.Now().Add(5 * time.Second)
+	clientc[1].SetReadDeadline(deadline)
+	readFrame := func() ([]byte, error) {
+		if proto == ProtocolUnixDGRAM {
+			buf := make([]byte, 2048)
+			n, err := clientc[1].Read(buf)
+			if err != nil {
+				return nil, err
+			}
+			return buf[:n], nil
+		}
+		var hdr [4]byte
+		if _, err := io.ReadFull(clientc[1], hdr[:]); err != nil {
+			return nil, err
+		}
+		n := binary.BigEndian.Uint32(hdr[:])
+		frame := make([]byte, 4+n)
+		copy(frame, hdr[:])
+		if _, err := io.ReadFull(clientc[1], frame[4:]); err != nil {
+			return nil, err
+		}
+		return frame, nil
+	}
 	for {
-		clientc[1].SetReadDeadline(deadline)
-		n, err := clientc[1].Read(buf)
+		got, err := readFrame()
 		if err != nil {
 			t.Fatalf("did not receive test packet: %v", err)
 		}
-		got := buf[:n]
 		if bytes.Equal(got, pkt) {
 			return
 		}

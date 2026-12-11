@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,13 +37,20 @@ import (
 
 	"tailscale.com/ipn"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/kubetypes"
+	"tailscale.com/types/key"
 	"tailscale.com/util/mak"
 )
 
 const (
 	vipTestIP = "5.6.7.8"
+
+	// tsNamespace is the namespace the operator is installed in for tests that don't override it.
+	tsNamespace = "tailscale"
+
+	optimisticLockErrorMsg = "the object has been modified; please apply your changes to the latest version and try again"
 )
 
 // confgOpts contains configuration options for creating cluster resources for
@@ -108,10 +116,16 @@ func expectedSTS(t *testing.T, cl client.Client, opts configOpts) *appsv1.Statef
 		ImagePullPolicy: "Always",
 	}
 	if opts.shouldEnableForwardingClusterTrafficViaIngress {
-		tsContainer.Env = append(tsContainer.Env, corev1.EnvVar{
-			Name:  "EXPERIMENTAL_ALLOW_PROXYING_CLUSTER_TRAFFIC_VIA_INGRESS",
-			Value: "true",
-		})
+		tsContainer.Env = append(tsContainer.Env,
+			corev1.EnvVar{
+				Name:  "EXPERIMENTAL_ALLOW_PROXYING_CLUSTER_TRAFFIC_VIA_INGRESS",
+				Value: "true",
+			},
+			corev1.EnvVar{
+				Name:  "TS_SERVE_ALLOW_ALL_INTERFACES",
+				Value: "true",
+			},
+		)
 	}
 	var annots map[string]string
 	var volumes []corev1.Volume
@@ -242,14 +256,14 @@ func expectedSTS(t *testing.T, cl client.Client, opts configOpts) *appsv1.Statef
 					},
 				},
 				Spec: corev1.PodSpec{
-					ServiceAccountName: "proxies",
+					ServiceAccountName: opts.stsName,
 					PriorityClassName:  opts.priorityClassName,
 					InitContainers: []corev1.Container{
 						{
 							Name:    "sysctler",
 							Image:   "tailscale/tailscale",
 							Command: []string{"/bin/sh", "-c"},
-							Args:    []string{"sysctl -w net.ipv4.ip_forward=1 && if sysctl net.ipv6.conf.all.forwarding; then sysctl -w net.ipv6.conf.all.forwarding=1; fi"},
+							Args:    []string{"echo 1 > /proc/sys/net/ipv4/ip_forward && if [ -e /proc/sys/net/ipv6/conf/all/forwarding ]; then echo 1 > /proc/sys/net/ipv6/conf/all/forwarding; fi"},
 							SecurityContext: &corev1.SecurityContext{
 								Privileged: new(true),
 							},
@@ -382,7 +396,7 @@ func expectedSTSUserspace(t *testing.T, cl client.Client, opts configOpts) *apps
 					},
 				},
 				Spec: corev1.PodSpec{
-					ServiceAccountName: "proxies",
+					ServiceAccountName: opts.stsName,
 					PriorityClassName:  opts.priorityClassName,
 					Containers:         []corev1.Container{tsContainer},
 					Volumes:            volumes,
@@ -438,7 +452,7 @@ func expectedMetricsService(opts configOpts) *corev1.Service {
 	}
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      metricsResourceName(opts.stsName),
+			Name:      tailscaled.MetricsResourceName(opts.stsName),
 			Namespace: opts.tailscaleNamespace,
 			Labels:    labels,
 		},
@@ -472,10 +486,11 @@ func expectedServiceMonitor(t *testing.T, opts configOpts) *unstructured.Unstruc
 	t.Helper()
 	smLabels := metricsLabels(opts)
 	if len(opts.serviceMonitorLabels) != 0 {
-		smLabels = mergeMapKeys(smLabels, opts.serviceMonitorLabels.Parse())
+		smLabels = opts.serviceMonitorLabels.Parse()
+		maps.Copy(smLabels, metricsLabels(opts))
 	}
-	name := metricsResourceName(opts.stsName)
-	sm := &ServiceMonitor{
+	name := tailscaled.MetricsResourceName(opts.stsName)
+	sm := &tailscaled.ServiceMonitor{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            name,
 			Namespace:       opts.tailscaleNamespace,
@@ -487,12 +502,12 @@ func expectedServiceMonitor(t *testing.T, opts configOpts) *unstructured.Unstruc
 			Kind:       "ServiceMonitor",
 			APIVersion: "monitoring.coreos.com/v1",
 		},
-		Spec: ServiceMonitorSpec{
+		Spec: tailscaled.ServiceMonitorSpec{
 			Selector: metav1.LabelSelector{MatchLabels: metricsLabels(opts)},
-			Endpoints: []ServiceMonitorEndpoint{{
+			Endpoints: []tailscaled.ServiceMonitorEndpoint{{
 				Port: "metrics",
 			}},
-			NamespaceSelector: ServiceMonitorNamespaceSelector{
+			NamespaceSelector: tailscaled.ServiceMonitorNamespaceSelector{
 				MatchNames: []string{opts.tailscaleNamespace},
 			},
 			JobLabel: "ts_prom_job",
@@ -503,7 +518,7 @@ func expectedServiceMonitor(t *testing.T, opts configOpts) *unstructured.Unstruc
 			},
 		},
 	}
-	u, err := serviceMonitorToUnstructured(sm)
+	u, err := tailscaled.ServiceMonitorToUnstructured(sm)
 	if err != nil {
 		t.Fatalf("error converting ServiceMonitor to unstructured: %v", err)
 	}
@@ -660,12 +675,6 @@ func mustCreate(t *testing.T, client client.Client, obj client.Object) {
 		t.Fatalf("creating %q: %v", obj.GetName(), err)
 	}
 }
-func mustCreateAll(t *testing.T, client client.Client, objs ...client.Object) {
-	t.Helper()
-	for _, obj := range objs {
-		mustCreate(t, client, obj)
-	}
-}
 
 func mustDeleteAll(t *testing.T, client client.Client, objs ...client.Object) {
 	t.Helper()
@@ -726,6 +735,11 @@ func expectEqual[T any, O ptrObject[T]](t *testing.T, client client.Client, want
 	// so just remove it from both got and want.
 	got.SetResourceVersion("")
 	want.SetResourceVersion("")
+	// controller-runtime v0.20+ populates TypeMeta on objects returned by the
+	// fake client. Strip it so tests can continue to build expected objects
+	// without setting Kind/APIVersion explicitly.
+	got.GetObjectKind().SetGroupVersionKind(schema.GroupVersionKind{})
+	want.GetObjectKind().SetGroupVersionKind(schema.GroupVersionKind{})
 	for _, modifier := range modifiers {
 		modifier(want)
 		modifier(got)
@@ -942,6 +956,21 @@ func (m *fakeDevices) Get(_ context.Context, id string) (*tailscale.Device, erro
 	return nil, tailscale.APIError{Status: http.StatusNotFound}
 }
 
+// setUnreportedDevice leaves only a machine key in state Secret name and registers a device with that key, as if
+// tailscaled registered with control but never reported its device ID.
+func setUnreportedDevice(t *testing.T, cl client.Client, tsClient *fakeTSClient, name, nodeID string) {
+	t.Helper()
+	mk := key.NewMachine()
+	mkText, err := mk.MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustUpdate(t, cl, tsNamespace, name, func(s *corev1.Secret) {
+		s.Data = map[string][]byte{string(ipn.MachineKeyStateKey): mkText}
+	})
+	tsClient.devices = append(tsClient.devices, tailscale.Device{NodeID: nodeID, MachineKey: mk.Public().String()})
+}
+
 func (c *fakeTSClient) Keys() tsclient.KeyResource {
 	return &fakeKeys{
 		keyRequests: &c.keyRequests,
@@ -982,6 +1011,11 @@ func removeTargetPortsFromSvc(svc *corev1.Service) {
 		newPorts = append(newPorts, corev1.ServicePort{Protocol: p.Protocol, Port: p.Port, Name: p.Name})
 	}
 	svc.Spec.Ports = newPorts
+}
+
+func removeClusterIPsFromSvc(svc *corev1.Service) {
+	svc.Spec.ClusterIP = ""
+	svc.Spec.ClusterIPs = nil
 }
 
 func removeAuthKeyIfExistsModifier(t *testing.T) func(s *corev1.Secret) {

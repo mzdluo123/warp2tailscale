@@ -39,7 +39,7 @@ upstream() {
   cp -R "$dir/." "$3/"
   chmod -R u+w "$3"
   git -C "$3" init -q
-  git -C "$3" add -A
+  git -C "$3" add -A -f
   git -C "$3" -c user.name=forks -c user.email=forks@localhost commit -qm upstream
 }
 
@@ -61,7 +61,7 @@ regen() {
     git -C "$up" -c user.name=forks -c user.email=forks@localhost commit -qm omitted
   fi
   (cd "$root/third_party/$name" && tar -cf - -T "$work/$name.fork") | (cd "$up" && tar -xf -)
-  git -C "$up" add -A
+  git -C "$up" add -A -f
   git -C "$up" diff --cached --name-only | xargs -r -n1 dirname | sort -u >"$work/$name.dirs"
   : >"$out/series"
   while IFS= read -r d; do
@@ -88,7 +88,7 @@ build() {
     rm -rf "$work/next/.git"
     cp -R "$work/next/." "$dest/"
     rm -rf "$work/next"
-    git -C "$dest" add -A
+    git -C "$dest" add -A -f
     git -C "$dest" -c user.name=forks -c user.email=forks@localhost commit -qm "upstream $next"
   fi
   if [[ -s $root/patches/$name/omitted.txt ]]; then

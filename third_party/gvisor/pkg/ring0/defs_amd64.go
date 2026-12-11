@@ -108,12 +108,30 @@ type kernelEntry struct {
 	// kernelCR3 is the cr3 used for sentry kernel.
 	kernelCR3 uintptr
 
+	// whether enable VMCALL
+	enableVMCALL uint64
+
 	// gdt is the CPU's descriptor table.
 	gdt descriptorTable
 
 	// tss is the CPU's task state.
 	tss TaskState64
+
+	// nmiStack and debugStack are dedicated interrupt stacks for NMIs and
+	// debug exceptions. See paranoidException in entry_amd64.s.
+	nmiStack   [paranoidStackSize]byte
+	debugStack [paranoidStackSize]byte
 }
+
+const (
+	// paranoidStackSize is the size of the NMI and debug exception stacks.
+	paranoidStackSize = 256
+
+	// Interrupt stack table indexes.
+	istDefault = 1
+	istNMI     = 2
+	istDebug   = 3
+)
 
 // CPUArchState contains CPU-specific arch state.
 type CPUArchState struct {
@@ -144,6 +162,7 @@ type CPUArchState struct {
 	hasXSAVE    bool
 	hasXSAVEOPT bool
 	hasFSGSBASE bool
+	xcr0Eax     uint32
 }
 
 // ErrorCode returns the last error code.
@@ -178,6 +197,14 @@ func (c *CPU) Vector() uintptr {
 //go:nosplit
 func (c *CPU) FaultAddr() uintptr {
 	return c.faultAddr
+}
+
+func (c *CPU) EnableVMCALL() {
+	c.enableVMCALL = 1
+}
+
+func (c *CPU) DisableVMCALL() {
+	c.enableVMCALL = 0
 }
 
 // SwitchArchOpts are embedded in SwitchOpts.

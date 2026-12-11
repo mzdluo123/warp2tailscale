@@ -5,7 +5,10 @@ package certs
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
+	"syscall"
 	"testing"
 	"time"
 
@@ -280,6 +283,106 @@ func TestEnsureCertLoops(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("timed out waiting for goroutine to finish")
 			case <-allDone:
+			}
+		})
+	}
+}
+
+func TestIsTransientCertErr(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"deadline", context.DeadlineExceeded, true},
+		{"canceled", context.Canceled, true},
+		{"wrapped_deadline", fmt.Errorf("wrap: %w", context.DeadlineExceeded), true},
+		{"connrefused", fmt.Errorf("dial: %w", syscall.ECONNREFUSED), true},
+		{"connreset", fmt.Errorf("read: %w", syscall.ECONNRESET), true},
+		{"random", errors.New("badNonce"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isTransientCertErr(tt.err); got != tt.want {
+				t.Errorf("isTransientCertErr(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNextRetryInterval(t *testing.T) {
+	const normal = 24 * time.Hour
+	tests := []struct {
+		name         string
+		err          error
+		retryAfter   time.Duration
+		startCount   int
+		wantCount    int
+		wantInterval time.Duration
+	}{
+		{"success", nil, 0, 5, 0, normal},
+		{"transient_no_advance", context.DeadlineExceeded, 0, 3, 3, retrySchedule[0]},
+		{"rate_limit_with_hint", errors.New("rate limited"), 17 * time.Minute, 0, 1, 17 * time.Minute},
+		{"rate_limit_no_hint", errors.New("rate limited"), 0, 0, 1, retrySchedule[0]},
+		{"other_advances", errors.New("badNonce"), 0, 0, 1, retrySchedule[0]},
+		{"other_clamps", errors.New("badNonce"), 0, len(retrySchedule) + 3, len(retrySchedule) + 4, retrySchedule[len(retrySchedule)-1]},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := tt.startCount
+			got := nextRetryInterval(tt.err, &c, normal, tt.retryAfter)
+			if c != tt.wantCount {
+				t.Errorf("retryCount = %d, want %d", c, tt.wantCount)
+			}
+			if got != tt.wantInterval {
+				t.Errorf("interval = %v, want %v", got, tt.wantInterval)
+			}
+		})
+	}
+}
+
+// TestAllCertsPresent checks that AllCertsPresent only reports true when every
+// HTTPS endpoint in the serve config has a cached cert, expired or not.
+func TestAllCertsPresent(t *testing.T) {
+	webConfig := func(domains ...string) *ipn.ServeConfig {
+		web := make(map[ipn.HostPort]*ipn.WebServerConfig)
+		for _, d := range domains {
+			web[ipn.HostPort(d+":443")] = &ipn.WebServerConfig{}
+		}
+		return &ipn.ServeConfig{
+			Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
+				"svc:my-app": {Web: web},
+			},
+		}
+	}
+	valid := &tailcfg.C2NTLSCertInfo{Valid: true}
+	expired := &tailcfg.C2NTLSCertInfo{Expired: true, Error: "cert expired"}
+	unreadable := &tailcfg.C2NTLSCertInfo{Error: "failed to read Secret"}
+	for name, tt := range map[string]struct {
+		sc      *ipn.ServeConfig
+		present map[string]*tailcfg.C2NTLSCertInfo
+		want    bool
+	}{
+		"nil_config":         {nil, nil, true},
+		"no_https_endpoints": {&ipn.ServeConfig{}, nil, true},
+		"single_present":     {webConfig("a.ts.net"), map[string]*tailcfg.C2NTLSCertInfo{"a.ts.net": valid}, true},
+		"single_missing":     {webConfig("a.ts.net"), nil, false},
+		"one_of_two_missing": {webConfig("a.ts.net", "b.ts.net"), map[string]*tailcfg.C2NTLSCertInfo{"a.ts.net": valid}, false},
+		"all_present":        {webConfig("a.ts.net", "b.ts.net"), map[string]*tailcfg.C2NTLSCertInfo{"a.ts.net": valid, "b.ts.net": valid}, true},
+		"expired":            {webConfig("a.ts.net"), map[string]*tailcfg.C2NTLSCertInfo{"a.ts.net": expired}, true},
+		"unreadable":         {webConfig("a.ts.net"), map[string]*tailcfg.C2NTLSCertInfo{"a.ts.net": unreadable}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cm := &CertManager{
+				lc: &localclient.FakeLocalClient{CertStatusResults: tt.present},
+			}
+			got, err := cm.AllCertsPresent(context.Background(), tt.sc)
+			if err != nil {
+				t.Fatalf("AllCertsPresent() error = %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("AllCertsPresent() = %v, want %v", got, tt.want)
 			}
 		})
 	}

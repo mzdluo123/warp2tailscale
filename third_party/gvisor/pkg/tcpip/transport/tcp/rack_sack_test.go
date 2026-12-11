@@ -58,7 +58,9 @@ func TestRACKDisjointSACKBlocks(t *testing.T) {
 func TestRACKLossOrderAtSameTransmitTime(t *testing.T) {
 	const mss = 1200
 	base := seqnum.Value(0xfffffc00)
-	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
+	st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
+	defer st.Close()
+	s := &sender{ep: &Endpoint{stack: st, scoreboard: NewSACKScoreboard(mss, base)}}
 	s.rc.init(s, base)
 	var segs [3]segment
 	for i := range segs {
@@ -201,7 +203,7 @@ func TestBBRSelectiveACKWithoutRACK(t *testing.T) {
 	s.writeList.set = make(map[*segment]struct{})
 	for _, off := range []int{0, 1000} {
 		size := mss + off
-		seg := newOutgoingSegment(e.TransportEndpointInfo.ID, clock, buffer.MakeWithData(make([]byte, size)))
+		seg := newOutgoingSegment(e.TransportEndpointInfo.ID, clock, buffer.MakeWithData(make([]byte, size)), 0)
 		seg.sequenceNumber, seg.flags, seg.xmitCount = base.Add(seqnum.Size(off)), header.TCPFlagAck, 1
 		seg.delivery = deliverySnapshot{sent: clock.NowMonotonic(), lastACK: clock.NowMonotonic(), valid: true}
 		s.writeList.PushBack(seg)

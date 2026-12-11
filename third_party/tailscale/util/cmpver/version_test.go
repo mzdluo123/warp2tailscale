@@ -92,6 +92,12 @@ func TestCompare(t *testing.T) {
 			want: 1,
 		},
 		{
+			name: "tailscale-three-digits",
+			v1:   "1.100.2",
+			v2:   "1.55.0",
+			want: 1,
+		},
+		{
 			// Though ۱ and ۲ both satisfy unicode.IsNumber, our previous use
 			// of strconv.ParseUint with these characters would have lead us to
 			// panic. We're now only looking at ascii numbers, so test these are
@@ -100,6 +106,27 @@ func TestCompare(t *testing.T) {
 			v1:   "۱۱", // 2x EXTENDED ARABIC-INDIC DIGIT ONE
 			v2:   "۲",  // 1x EXTENDED ARABIC-INDIC DIGIT TWO
 			want: -1,
+		},
+
+		{
+			// Numbers too large for a uint64 must compare by value
+			// instead of panicking.
+			name: "number-exceeds-uint64",
+			v1:   "1.18446744073709551616",
+			v2:   "1.18446744073709551615",
+			want: 1,
+		},
+		{
+			name: "very-long-numbers",
+			v1:   "99999999999999999999999999999999",
+			v2:   "100000000000000000000000000000000",
+			want: -1,
+		},
+		{
+			name: "leading-zeros",
+			v1:   "1.0007.00",
+			v2:   "1.7.0",
+			want: 0,
 		},
 
 		// A few specific OS version tests below.

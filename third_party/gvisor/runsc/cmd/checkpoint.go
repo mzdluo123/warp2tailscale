@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"github.com/google/subcommands"
-	"gvisor.dev/gvisor/pkg/sentry/control"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
@@ -32,12 +34,17 @@ import (
 
 // Checkpoint implements subcommands.Command for the "checkpoint" command.
 type Checkpoint struct {
+	containerLoader
 	imagePath                 string
 	leaveRunning              bool
 	compression               CheckpointCompression
 	excludeCommittedZeroPages bool
+	cudaCheckpointPath        string
+	cudaCheckpointSequential  bool
 	saveRestoreExecArgv       string
 	saveRestoreExecTimeout    time.Duration
+	splitFSCheckpointPaths    pathVar
+	stateEngine               optionalStateEnginePolicy
 
 	// direct indicates whether O_DIRECT should be used for writing the
 	// checkpoint pages file. It bypasses the kernel page cache. It is beneficial
@@ -45,8 +52,6 @@ type Checkpoint struct {
 	// For example, if the checkpoint files will be stored on a network block
 	// device, which will be detached after the checkpoint is done.
 	direct bool
-
-	checkpointExtra
 }
 
 // Name implements subcommands.Command.Name.
@@ -69,15 +74,29 @@ func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.imagePath, "image-path", "", "directory path to saved container image")
 	f.BoolVar(&c.leaveRunning, "leave-running", false, "restart the container after checkpointing")
 	f.Var(newCheckpointCompressionValue(statefile.CompressionLevelDefault, &c.compression), "compression", "compress checkpoint image on disk. Values: none|flate-best-speed.")
-	f.BoolVar(&c.excludeCommittedZeroPages, "exclude-committed-zero-pages", false, "exclude committed zero-filled pages from checkpoint")
+	f.BoolVar(&c.excludeCommittedZeroPages, "exclude-committed-zero-pages", true, "exclude committed zero-filled pages from checkpoint")
 	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint pages file")
+	f.StringVar(&c.cudaCheckpointPath, "cuda-checkpoint-path", "", "path to the cuda-checkpoint binary in the container")
+	f.BoolVar(&c.cudaCheckpointSequential, "cuda-checkpoint-sequential", false, "run cuda-checkpoint sequentially in the container")
 	f.StringVar(&c.saveRestoreExecArgv, "save-restore-exec-argv", "", "argv (split by spaces) for a save/restore binary that's automatically executed in the sandbox before saving and after restoring. If the execution fails, the save/restore process will fail.")
-	f.DurationVar(&c.saveRestoreExecTimeout, "save-restore-exec-timeout", control.DefaultSaveRestoreExecTimeout, "timeout for the binary pointed to by save-restore-exec-argv.")
+	f.DurationVar(&c.saveRestoreExecTimeout, "save-restore-exec-timeout", controlapi.DefaultSaveRestoreExecTimeout, "timeout for the binary pointed to by save-restore-exec-argv.")
+	// Must match the default prefix applied by sandbox.Sandbox.Checkpoint.
+	c.splitFSCheckpointPaths.defaultPrefix = checkpointfiles.FSCheckpointDir
+	f.Var(&c.splitFSCheckpointPaths, "fs-checkpoint-paths", `[<prefix>=][<container>:]<path> target to include in the filesystem checkpoint (can be repeated). <prefix> defaults to "fs". The files are written to --image-path as <prefix>_*, or into a <prefix>/ subdirectory if <prefix> ends with "/". Paths containing "=" require an explicit prefix. For capturing all of tmpfs, the path should be "all-tmpfs".`)
+	f.Var(&c.stateEngine, "state-engine", "override the sandbox's boot-time state serialization engine for this checkpoint. Values: wire|graph.")
 
 	// Unimplemented flags necessary for compatibility with docker.
 	var wp string
 	f.StringVar(&wp, "work-path", "", "ignored")
-	c.setFlagsExtra(f)
+}
+
+// FetchSpec implements util.SubCommand.FetchSpec.
+func (c *Checkpoint) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
+	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
+	if err != nil {
+		return "", nil, fmt.Errorf("loading container: %w", err)
+	}
+	return cont.ID, cont.Spec, nil
 }
 
 // Execute implements subcommands.Command.Execute.
@@ -87,10 +106,9 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		return subcommands.ExitUsageError
 	}
 
-	id := f.Arg(0)
 	conf := args[0].(*config.Config)
 
-	cont, err := container.Load(conf.RootDir, container.FullID{ContainerID: id}, container.LoadOpts{})
+	cont, err := c.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
 	if err != nil {
 		util.Fatalf("loading container: %v", err)
 	}
@@ -108,11 +126,14 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		Resume:                     c.leaveRunning,
 		Direct:                     c.direct,
 		ExcludeCommittedZeroPages:  c.excludeCommittedZeroPages,
+		CudaCheckpointPath:         c.cudaCheckpointPath,
+		CudaCheckpointSequential:   c.cudaCheckpointSequential,
 		SaveRestoreExecArgv:        c.saveRestoreExecArgv,
 		SaveRestoreExecTimeout:     c.saveRestoreExecTimeout,
-		SaveRestoreExecContainerID: id,
+		SaveRestoreExecContainerID: cont.ID,
+		SplitFSCheckpointPaths:     c.splitFSCheckpointPaths.targets,
+		StateEngine:                c.stateEngine.ptr(),
 	}
-	c.setCheckpointOptsExtra(&opts)
 
 	if err := cont.Checkpoint(conf, c.imagePath, opts); err != nil {
 		util.Fatalf("checkpoint failed: %v", err)
@@ -156,4 +177,42 @@ func (g CheckpointCompression) String() string {
 // Level returns corresponding statefile.CompressionLevel value.
 func (g CheckpointCompression) Level() statefile.CompressionLevel {
 	return statefile.CompressionLevel(g)
+}
+
+type optionalStateEnginePolicy struct {
+	set   bool
+	value config.StateEnginePolicy
+}
+
+// String implements flag.Value.
+func (o *optionalStateEnginePolicy) String() string {
+	if !o.set {
+		return ""
+	}
+	return o.value.String()
+}
+
+// Set implements flag.Value.
+func (o *optionalStateEnginePolicy) Set(v string) error {
+	if err := o.value.Set(v); err != nil {
+		return err
+	}
+	o.set = true
+	return nil
+}
+
+// Get implements flag.Getter.
+func (o *optionalStateEnginePolicy) Get() any {
+	if !o.set {
+		return nil
+	}
+	return o.value
+}
+
+func (o *optionalStateEnginePolicy) ptr() *config.StateEnginePolicy {
+	if !o.set {
+		return nil
+	}
+	v := o.value
+	return &v
 }

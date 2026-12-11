@@ -38,9 +38,9 @@ case ${1:-local} in
     go test ./...
     (cd third_party/quic-go && go test -run '^Test(ReceivedDatagram(OwnsPayload|RingWrapAndOverflow)|DatagramRingSelection|SendDatagramParts|ConnSendAndReceiveDatagram)$' . ./http3)
     (cd third_party/connect-ip-go && go test .)
-    go test -run '^Test(InjectedScatterPacket|CloseReleasesInjectedPacket|UDPReceiveIPv6Ownership)$' tailscale.com/net/tstun gvisor.dev/gvisor/pkg/tcpip/network/ipv6
+    go test -run '^Test(InjectedScatterPacket|CloseReleasesInjectedPacket|ReadInjectedBatch(DefersGSO|RespectsSlab)|CloseReleasesDeferredRead|UDPReceiveIPv6Ownership)$' tailscale.com/net/tstun gvisor.dev/gvisor/pkg/tcpip/network/ipv6
     go test tailscale.com/net/batching tailscale.com/wgengine/netstack/gro gvisor.dev/gvisor/pkg/buffer gvisor.dev/gvisor/pkg/tcpip/stack
-    go test -run "^TestReceiveBatchBindBuffers$" tailscale.com/wgengine/magicsock
+    go test -run '^Test(AlternateDirectPath|IPv4BindPortFallback)$' tailscale.com/wgengine/magicsock
     go test -count=1 -run "TestExitBrutal|TestExitTCP(Shutdown|DrainsAfterHalfClose)|TestFallback(TCPHandler|UDPPriority)|TestUDPConn|TestDialUDP" tailscale.com/tsnet
     go test -count=1 -v -run 'TestBrutal|TestBBR|TestDisconnect|TestEndpointBufferSelection' github.com/Diniboy1123/usque/bridge
     go test -count=1 gvisor.dev/gvisor/pkg/tcpip/transport/tcp

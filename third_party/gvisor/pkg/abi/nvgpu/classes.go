@@ -70,57 +70,88 @@ const (
 	NV50_P2P                         = 0x0000503b
 	NV50_THIRD_PARTY_P2P             = 0x0000503c
 	NV50_MEMORY_VIRTUAL              = 0x000050a0
+	NV_MNCC_SESSION                  = 0x000077cc
 	GT200_DEBUGGER                   = 0x000083de
+	MPS_COMPUTE                      = 0x0000900e
 	FERMI_TWOD_A                     = 0x0000902d
 	FERMI_CONTEXT_SHARE_A            = 0x00009067
 	GF100_DISP_SW                    = 0x00009072
 	GF100_ZBC_CLEAR                  = 0x00009096
+	GF100_SUBDEVICE_INFOROM          = 0x000090e7
 	GF100_PROFILER                   = 0x000090cc
+	NV_EVENT_BUFFER                  = 0x000090cd
+	NV01_MEMORY_DEVICELESS           = 0x000090ce
+	MAXWELL_PROFILER_CONTEXT         = 0x0000b1cc
+	MAXWELL_PROFILER_DEVICE          = 0x0000b2cc
+	NV_COUNTER_COLLECTION_UNIT       = 0x0000cbca
 	GF100_SUBDEVICE_MASTER           = 0x000090e6
 	FERMI_VASPACE_A                  = 0x000090f1
 	KEPLER_CHANNEL_GROUP_A           = 0x0000a06c
 	NVENC_SW_SESSION                 = 0x0000a0bc
 	KEPLER_INLINE_TO_MEMORY_B        = 0x0000a140
+	NVB8B0_VIDEO_DECODER             = 0x0000b8b0
+	NVB8D1_VIDEO_NVJPG               = 0x0000b8d1
+	NVB8FA_VIDEO_OFA                 = 0x0000b8fa
 	VOLTA_USERMODE_A                 = 0x0000c361
 	TURING_USERMODE_A                = 0x0000c461
 	TURING_CHANNEL_GPFIFO_A          = 0x0000c46f
-	NVB8B0_VIDEO_DECODER             = 0x0000b8b0 // Hopper
-	NVC4B0_VIDEO_DECODER             = 0x0000c4b0 // Turing
-	NVC6B0_VIDEO_DECODER             = 0x0000c6b0 // Ampere
-	NVC7B0_VIDEO_DECODER             = 0x0000c7b0 // Ampere
-	NVC9B0_VIDEO_DECODER             = 0x0000c9b0 // Ada
-	NVCDB0_VIDEO_DECODER             = 0x0000cdb0 // Blackwell
+	NVC4B0_VIDEO_DECODER             = 0x0000c4b0
 	NVC4B7_VIDEO_ENCODER             = 0x0000c4b7
-	NVC7B7_VIDEO_ENCODER             = 0x0000c7b7
-	NVC9B7_VIDEO_ENCODER             = 0x0000c9b7
+	NVC4D1_VIDEO_NVJPG               = 0x0000c4d1
 	AMPERE_CHANNEL_GPFIFO_A          = 0x0000c56f
 	TURING_A                         = 0x0000c597
 	TURING_DMA_COPY_A                = 0x0000c5b5
 	TURING_COMPUTE_A                 = 0x0000c5c0
 	HOPPER_USERMODE_A                = 0x0000c661
-	BLACKWELL_USERMODE_A             = 0x0000c761
 	AMPERE_A                         = 0x0000c697
+	NVC6B0_VIDEO_DECODER             = 0x0000c6b0
 	AMPERE_DMA_COPY_A                = 0x0000c6b5
 	AMPERE_COMPUTE_A                 = 0x0000c6c0
+	NVC6FA_VIDEO_OFA                 = 0x0000c6fa
+	BLACKWELL_USERMODE_A             = 0x0000c761
+	AMPERE_B                         = 0x0000c797
+	NVC7B0_VIDEO_DECODER             = 0x0000c7b0
 	AMPERE_DMA_COPY_B                = 0x0000c7b5
+	NVC7B7_VIDEO_ENCODER             = 0x0000c7b7
 	AMPERE_COMPUTE_B                 = 0x0000c7c0
+	NVC7FA_VIDEO_OFA                 = 0x0000c7fa
 	HOPPER_CHANNEL_GPFIFO_A          = 0x0000c86f
 	HOPPER_DMA_COPY_A                = 0x0000c8b5
 	BLACKWELL_CHANNEL_GPFIFO_A       = 0x0000c96f
+	ADA_A                            = 0x0000c997
+	NVC9B0_VIDEO_DECODER             = 0x0000c9b0
 	BLACKWELL_DMA_COPY_A             = 0x0000c9b5
+	NVC9B7_VIDEO_ENCODER             = 0x0000c9b7
+	ADA_COMPUTE_A                    = 0x0000c9c0
+	NVC9D1_VIDEO_NVJPG               = 0x0000c9d1
+	NVC9FA_VIDEO_OFA                 = 0x0000c9fa
 	BLACKWELL_CHANNEL_GPFIFO_B       = 0x0000ca6f
 	BLACKWELL_DMA_COPY_B             = 0x0000cab5
-	ADA_A                            = 0x0000c997
-	ADA_COMPUTE_A                    = 0x0000c9c0
 	NV_CONFIDENTIAL_COMPUTE          = 0x0000cb33
 	HOPPER_A                         = 0x0000cb97
 	HOPPER_SEC2_WORK_LAUNCH_A        = 0x0000cba2
 	HOPPER_COMPUTE_A                 = 0x0000cbc0
 	BLACKWELL_INLINE_TO_MEMORY_A     = 0x0000cd40
 	BLACKWELL_A                      = 0x0000cd97
+	NVCDB0_VIDEO_DECODER             = 0x0000cdb0
 	BLACKWELL_COMPUTE_A              = 0x0000cdc0
+	NVCDD1_VIDEO_NVJPG               = 0x0000cdd1
+	NVCDFA_VIDEO_OFA                 = 0x0000cdfa
 	BLACKWELL_B                      = 0x0000ce97
+	NVCEB0_VIDEO_DECODER             = 0x0000ceb0
+	NVCEB7_VIDEO_ENCODER             = 0x0000ceb7
 	BLACKWELL_COMPUTE_B              = 0x0000cec0
+	NVCEFA_VIDEO_OFA                 = 0x0000cefa
+	NVCFB0_VIDEO_DECODER             = 0x0000cfb0
+	NVCFB7_VIDEO_ENCODER             = 0x0000cfb7
+	NVCFD1_VIDEO_NVJPG               = 0x0000cfd1
+	NVCFFA_VIDEO_OFA                 = 0x0000cffa
+	NVD1B0_VIDEO_DECODER             = 0x0000d1b0
+	NVD1B7_VIDEO_ENCODER             = 0x0000d1b7
+	NVD1FA_VIDEO_OFA                 = 0x0000d1fa
+	NVD2B0_VIDEO_DECODER             = 0x0000d2b0
+	NVD2D1_VIDEO_NVJPG               = 0x0000d2d1
+	NVD2FA_VIDEO_OFA                 = 0x0000d2fa
 )
 
 // From src/common/sdk/nvidia/inc/class/cl0000.h:
@@ -272,6 +303,28 @@ type NV_MEMORY_ALLOCATION_PARAMS_V545 struct {
 	_        uint32
 }
 
+// NV_EVENT_BUFFER_ALLOC_PARAMETERS is the alloc params type for NV_EVENT_BUFFER,
+// from src/common/sdk/nvidia/inc/class/cl90cd.h.
+//
+// +marshal
+type NV_EVENT_BUFFER_ALLOC_PARAMETERS struct {
+	_                    structs.HostLayout
+	BufferHeader         P64
+	RecordBuffer         P64
+	RecordSize           uint32
+	RecordCount          uint32
+	VardataBuffer        P64
+	VardataBufferSize    uint32
+	RecordsFreeThreshold uint32
+	NotificationHandle   uint64
+	VardataFreeThreshold uint32
+	HSubDevice           Handle
+	Flags                uint32
+	HBufferHeader        Handle
+	HRecordBuffer        Handle
+	HVardataBuffer       Handle
+}
+
 // NV503B_BAR1_P2P_DMA_INFO from src/common/sdk/nvidia/inc/class/cl503b.h.
 //
 // +marshal
@@ -300,6 +353,25 @@ type NV503B_ALLOC_PARAMETERS struct {
 	P2lBar1P2PDmaInfo          NV503B_BAR1_P2P_DMA_INFO
 }
 
+// NV503B_FABRIC_P2P_DMA_INFO from src/common/sdk/nvidia/inc/class/cl503b.h.
+//
+// +marshal
+type NV503B_FABRIC_P2P_DMA_INFO struct {
+	_   structs.HostLayout
+	Gpa uint64
+}
+
+// NV503B_ALLOC_PARAMETERS_V590 is the updated version of
+// NV503B_ALLOC_PARAMETERS since 590.44.01.
+//
+// +marshal
+type NV503B_ALLOC_PARAMETERS_V590 struct {
+	_ structs.HostLayout
+	NV503B_ALLOC_PARAMETERS
+	L2pFabricP2PInfo NV503B_FABRIC_P2P_DMA_INFO
+	P2lFabricP2PInfo NV503B_FABRIC_P2P_DMA_INFO
+}
+
 // NV503C_ALLOC_PARAMETERS is the alloc params type for NV50_THIRD_PARTY_P2P,
 // from src/common/sdk/nvidia/inc/class/cl503c.h.
 //
@@ -307,6 +379,15 @@ type NV503B_ALLOC_PARAMETERS struct {
 type NV503C_ALLOC_PARAMETERS struct {
 	_     structs.HostLayout
 	Flags uint32
+}
+
+// NV77CC_ALLOC_PARAMETERS is the alloc params type for NV_MNCC_SESSION,
+// from src/common/sdk/nvidia/inc/class/cl77cc.h.
+//
+// +marshal
+type NV77CC_ALLOC_PARAMETERS struct {
+	_             structs.HostLayout
+	CapDescriptor uint64
 }
 
 // NV83DE_ALLOC_PARAMETERS is the alloc params type for GT200_DEBUGGER,
@@ -372,6 +453,17 @@ type NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS struct {
 	Pad0                        [3]byte
 }
 
+// NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS_V615 is the updated version of
+// NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS since 615.71.09.
+//
+// +marshal
+type NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS_V615 struct {
+	_ structs.HostLayout
+	NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS
+	Reserved      uint32
+	InternalFlags uint32
+}
+
 // NV_MEMORY_DESC_PARAMS is from
 // src/common/sdk/nvidia/inc/alloc/alloc_channel.h.
 //
@@ -387,6 +479,9 @@ type NV_MEMORY_DESC_PARAMS struct {
 // NV_BSP_ALLOCATION_PARAMETERS is the alloc params type for
 // NV*VIDEO_DECODER, from src/common/sdk/nvidia/inc/nvos.h.
 //
+// It is also used to represent the following driver structs:
+// - NV_NVDEC_ALLOCATION_PARAMETERS
+//
 // +marshal
 type NV_BSP_ALLOCATION_PARAMETERS struct {
 	_                         structs.HostLayout
@@ -397,6 +492,9 @@ type NV_BSP_ALLOCATION_PARAMETERS struct {
 
 // NV_MSENC_ALLOCATION_PARAMETERS is the alloc params type for
 // NV*_VIDEO_ENCODER, from src/common/sdk/nvidia/inc/nvos.h.
+//
+// It is also used to represent the following driver structs:
+// - NV_NVENC_ALLOCATION_PARAMETERS
 //
 // +marshal
 type NV_MSENC_ALLOCATION_PARAMETERS struct {
@@ -450,6 +548,44 @@ type NV_CHANNEL_ALLOC_PARAMS_V570 struct {
 	NV_CHANNEL_ALLOC_PARAMS
 	TPCConfigID uint32
 	_           uint32
+}
+
+// NV_CHANNEL_ALLOC_PARAMS_V610 is the updated version of
+// NV_CHANNEL_ALLOC_PARAMS since 610.43.02.
+//
+// +marshal
+type NV_CHANNEL_ALLOC_PARAMS_V610 struct {
+	_                   structs.HostLayout
+	HObjectError        Handle
+	HObjectBuffer       Handle
+	GPFIFOOffset        uint64
+	GPFIFOEntries       uint32
+	Flags               uint32
+	HContextShare       Handle
+	HVASpace            Handle
+	HHandleVASpace      Handle
+	HUserdMemory        [NV_MAX_SUBDEVICES]Handle
+	_                   uint32
+	UserdOffset         [NV_MAX_SUBDEVICES]uint64
+	EngineType          uint32
+	CID                 uint32
+	SubDeviceID         uint32
+	HObjectECCError     Handle
+	InstanceMem         NV_MEMORY_DESC_PARAMS
+	UserdMem            NV_MEMORY_DESC_PARAMS
+	RamfcMem            NV_MEMORY_DESC_PARAMS
+	MthdbufMem          NV_MEMORY_DESC_PARAMS
+	HPhysChannelGroup   Handle
+	InternalFlags       uint32
+	ErrorNotifierMem    NV_MEMORY_DESC_PARAMS
+	ECCErrorNotifierMem NV_MEMORY_DESC_PARAMS
+	ProcessID           uint32
+	SubProcessID        uint32
+	EncryptIv           [CC_CHAN_ALLOC_IV_SIZE_DWORD]uint32
+	DecryptIv           [CC_CHAN_ALLOC_IV_SIZE_DWORD]uint32
+	HmacNonce           [CC_CHAN_ALLOC_NONCE_SIZE_DWORD]uint32
+	TPCConfigID         uint32
+	_                   uint32
 }
 
 // NVB0B5_ALLOCATION_PARAMETERS is the alloc param type for TURING_DMA_COPY_A,
@@ -602,6 +738,20 @@ type NV00FB_ALLOCATION_PARAMETERS struct {
 	ID         uint64
 }
 
+// HasPOsEvent is a type constraint for allocation parameter structs containing
+// an optional pOsEvent field. Despite being P64-typed by the driver, pOsEvent
+// is a file descriptor whose numerical value is resolved by the driver. So it
+// must be translated from a sandbox FD to a host FD. See
+// src/nvidia/src/kernel/mem_mgr/mem_multicast_fabric.c:_memMulticastFabricDescriptorEnqueueWait()
+// => src/nvidia/arch/nvalloc/unix/src/os.c:osUserHandleToKernelPtr().
+//
+// This is necessary because, as of this writing (Go 1.20), there is no way to
+// enable field access using a Go type constraint.
+type HasPOsEvent interface {
+	GetPOsEvent() P64
+	SetPOsEvent(P64)
+}
+
 // NV00FD_ALLOCATION_PARAMETERS is the alloc param type for NV_MEMORY_MULTICAST_FABRIC
 // from src/common/sdk/nvidia/inc/class/cl00fd.h
 //
@@ -614,7 +764,18 @@ type NV00FD_ALLOCATION_PARAMETERS struct {
 	AllocFlags uint32
 	NumGPUs    uint32
 	_          uint32
-	POsEvent   P64
+	// POsEvent is an optional file descriptor; see HasPOsEvent.
+	POsEvent P64
+}
+
+// GetPOsEvent implements HasPOsEvent.GetPOsEvent.
+func (p *NV00FD_ALLOCATION_PARAMETERS) GetPOsEvent() P64 {
+	return p.POsEvent
+}
+
+// SetPOsEvent implements HasPOsEvent.SetPOsEvent.
+func (p *NV00FD_ALLOCATION_PARAMETERS) SetPOsEvent(posEvent P64) {
+	p.POsEvent = posEvent
 }
 
 // NV00FD_ALLOCATION_PARAMETERS_V545 is the updated version of
@@ -627,6 +788,34 @@ type NV00FD_ALLOCATION_PARAMETERS_V545 struct {
 	Index     uint16
 	_         [6]byte
 	NV00FD_ALLOCATION_PARAMETERS
+}
+
+// NV00FD_ALLOCATION_PARAMETERS_V590 is the updated version of
+// NV00FD_ALLOCATION_PARAMETERS since 590.44.01.
+//
+// +marshal
+type NV00FD_ALLOCATION_PARAMETERS_V590 struct {
+	_          structs.HostLayout
+	ExpPacket  NV_EXPORT_MEM_PACKET
+	Index      uint16
+	_          [6]byte
+	Alignment  uint64
+	AllocSize  uint64
+	PageSize   uint64
+	AllocFlags uint32
+	NumGPUs    uint32
+	// POsEvent is an optional file descriptor; see HasPOsEvent.
+	POsEvent P64
+}
+
+// GetPOsEvent implements HasPOsEvent.GetPOsEvent.
+func (p *NV00FD_ALLOCATION_PARAMETERS_V590) GetPOsEvent() P64 {
+	return p.POsEvent
+}
+
+// SetPOsEvent implements HasPOsEvent.SetPOsEvent.
+func (p *NV00FD_ALLOCATION_PARAMETERS_V590) SetPOsEvent(posEvent P64) {
+	p.POsEvent = posEvent
 }
 
 // NV_MEMORY_MAPPER_ALLOCATION_PARAMS is the alloc param type for
@@ -680,4 +869,54 @@ type NVA0BC_ALLOC_PARAMETERS struct {
 	VResolution uint32
 	Version     uint32
 	HMem        Handle
+}
+
+// NV_NVJPG_ALLOCATION_PARAMETERS is the alloc params type for
+// NVxxD1_VIDEO_NVJPG classes, from src/common/sdk/nvidia/inc/nvos.h.
+//
+// +marshal
+type NV_NVJPG_ALLOCATION_PARAMETERS struct {
+	_                         structs.HostLayout
+	Size                      uint32
+	ProhibitMultipleInstances uint32
+	EngineInstance            uint32
+}
+
+// NV_OFA_ALLOCATION_PARAMETERS is the alloc params type for
+// NVxxFA_VIDEO_OFA classes, from src/common/sdk/nvidia/inc/nvos.h.
+//
+// +marshal
+type NV_OFA_ALLOCATION_PARAMETERS struct {
+	_                         structs.HostLayout
+	Size                      uint32
+	ProhibitMultipleInstances uint32
+}
+
+// NV_OFA_ALLOCATION_PARAMETERS_V545 is the updated version of
+// NV_OFA_ALLOCATION_PARAMETERS since 545.23.06.
+//
+// +marshal
+type NV_OFA_ALLOCATION_PARAMETERS_V545 struct {
+	_ structs.HostLayout
+	NV_OFA_ALLOCATION_PARAMETERS
+	EngineInstance uint32
+}
+
+// NVB1CC_ALLOC_PARAMETERS is the alloc params type for MAXWELL_PROFILER_CONTEXT,
+// from src/common/sdk/nvidia/inc/class/clb1cc.h.
+//
+// +marshal
+type NVB1CC_ALLOC_PARAMETERS struct {
+	_          structs.HostLayout
+	HSubDevice Handle
+}
+
+// NVB2CC_ALLOC_PARAMETERS is the alloc params type for MAXWELL_PROFILER_DEVICE,
+// from src/common/sdk/nvidia/inc/class/clb2cc.h.
+//
+// +marshal
+type NVB2CC_ALLOC_PARAMETERS struct {
+	_              structs.HostLayout
+	HClientTarget  Handle
+	HContextTarget Handle
 }

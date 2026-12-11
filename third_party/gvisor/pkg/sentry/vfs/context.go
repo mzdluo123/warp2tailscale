@@ -18,6 +18,7 @@ import (
 	goContext "context"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 )
 
 // contextID is this package's type for context.Context.Value keys.
@@ -30,9 +31,13 @@ const (
 	// CtxRoot is a Context.Value key for a VFS root.
 	CtxRoot
 
-	// CtxRestoreFilesystemFDMap is a Context.Value key for a map[string]int
-	// mapping filesystem unique IDs (cf. gofer.InternalFilesystemOptions.UniqueID)
-	// to host FDs.
+	// CtxWorkingDirectory is a Context.Value key for a VFS working directory.
+	// Only contexts associated with a task have one.
+	CtxWorkingDirectory
+
+	// CtxRestoreFilesystemFDMap is a Context.Value key for a
+	// map[checkpoint.ResourceID]int mapping filesystem unique IDs (cf.
+	// gofer.InternalFilesystemOptions.UniqueID) to host FDs.
 	CtxRestoreFilesystemFDMap
 )
 
@@ -49,8 +54,8 @@ func MountNamespaceFromContext(ctx goContext.Context) *MountNamespace {
 
 // RestoreFilesystemFDMapFromContext returns the RestoreFilesystemFDMap used
 // by ctx. If ctx is not associated with a RestoreFilesystemFDMap, returns nil.
-func RestoreFilesystemFDMapFromContext(ctx goContext.Context) map[RestoreID]int {
-	fdmap, ok := ctx.Value(CtxRestoreFilesystemFDMap).(map[RestoreID]int)
+func RestoreFilesystemFDMapFromContext(ctx goContext.Context) map[checkpoint.ResourceID]int {
+	fdmap, ok := ctx.Value(CtxRestoreFilesystemFDMap).(map[checkpoint.ResourceID]int)
 	if !ok {
 		return nil
 	}
@@ -91,6 +96,18 @@ func RootFromContext(ctx goContext.Context) VirtualDentry {
 	return VirtualDentry{}
 }
 
+// WorkingDirectoryFromContext returns the VFS working directory used by ctx.
+// It takes a reference on the returned VirtualDentry. A working directory is
+// only returned when it is known to agree with ctx's root; otherwise, as for
+// mounts originating within the sentry, WorkingDirectoryFromContext returns a
+// zero-value VirtualDentry.
+func WorkingDirectoryFromContext(ctx goContext.Context) VirtualDentry {
+	if v := ctx.Value(CtxWorkingDirectory); v != nil {
+		return v.(VirtualDentry)
+	}
+	return VirtualDentry{}
+}
+
 type rootContext struct {
 	context.Context
 	root VirtualDentry
@@ -110,6 +127,9 @@ func (rc rootContext) Value(key any) any {
 	case CtxRoot:
 		rc.root.IncRef()
 		return rc.root
+	case CtxWorkingDirectory:
+		// The wrapped context's working directory need not be under this root.
+		return VirtualDentry{}
 	default:
 		return rc.Context.Value(key)
 	}

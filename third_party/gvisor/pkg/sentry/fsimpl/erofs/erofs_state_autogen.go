@@ -8,28 +8,60 @@ import (
 	"gvisor.dev/gvisor/pkg/state"
 )
 
-func (r *dentryRefs) StateTypeName() string {
-	return "pkg/sentry/fsimpl/erofs.dentryRefs"
+func (l *dentryList) StateTypeName() string {
+	return "pkg/sentry/fsimpl/erofs.dentryList"
 }
 
-func (r *dentryRefs) StateFields() []string {
+func (l *dentryList) StateFields() []string {
 	return []string{
-		"refCount",
+		"head",
+		"tail",
 	}
 }
 
-func (r *dentryRefs) beforeSave() {}
+func (l *dentryList) beforeSave() {}
 
 // +checklocksignore
-func (r *dentryRefs) StateSave(stateSinkObject state.Sink) {
-	r.beforeSave()
-	stateSinkObject.Save(0, &r.refCount)
+func (l *dentryList) StateSave(stateSinkObject state.Sink) {
+	l.beforeSave()
+	stateSinkObject.Save(0, &l.head)
+	stateSinkObject.Save(1, &l.tail)
 }
 
+func (l *dentryList) afterLoad(context.Context) {}
+
 // +checklocksignore
-func (r *dentryRefs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &r.refCount)
-	stateSourceObject.AfterLoad(func() { r.afterLoad(ctx) })
+func (l *dentryList) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &l.head)
+	stateSourceObject.Load(1, &l.tail)
+}
+
+func (e *dentryEntry) StateTypeName() string {
+	return "pkg/sentry/fsimpl/erofs.dentryEntry"
+}
+
+func (e *dentryEntry) StateFields() []string {
+	return []string{
+		"next",
+		"prev",
+	}
+}
+
+func (e *dentryEntry) beforeSave() {}
+
+// +checklocksignore
+func (e *dentryEntry) StateSave(stateSinkObject state.Sink) {
+	e.beforeSave()
+	stateSinkObject.Save(0, &e.next)
+	stateSinkObject.Save(1, &e.prev)
+}
+
+func (e *dentryEntry) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (e *dentryEntry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &e.next)
+	stateSourceObject.Load(1, &e.prev)
 }
 
 func (fd *directoryFD) StateTypeName() string {
@@ -51,7 +83,7 @@ func (fd *directoryFD) StateSave(stateSinkObject state.Sink) {
 	fd.beforeSave()
 	stateSinkObject.Save(0, &fd.fileDescription)
 	stateSinkObject.Save(1, &fd.DirectoryFileDescriptionDefaultImpl)
-	stateSinkObject.Save(2, &fd.off)
+	stateSinkObject.SaveInt64(2, &fd.off)
 }
 
 func (fd *directoryFD) afterLoad(context.Context) {}
@@ -60,7 +92,7 @@ func (fd *directoryFD) afterLoad(context.Context) {}
 func (fd *directoryFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &fd.fileDescription)
 	stateSourceObject.Load(1, &fd.DirectoryFileDescriptionDefaultImpl)
-	stateSourceObject.Load(2, &fd.off)
+	stateSourceObject.LoadInt64(2, &fd.off)
 }
 
 func (fstype *FilesystemType) StateTypeName() string {
@@ -97,7 +129,13 @@ func (fs *filesystem) StateFields() []string {
 		"root",
 		"image",
 		"mf",
+		"zeroPage",
+		"useReadForIO",
 		"inodeBuckets",
+		"cachedDentries",
+		"cachedDentriesLen",
+		"maxCachedDentries",
+		"released",
 	}
 }
 
@@ -107,26 +145,43 @@ func (fs *filesystem) beforeSave() {}
 func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	fs.beforeSave()
 	stateSinkObject.Save(0, &fs.vfsfs)
-	stateSinkObject.Save(1, &fs.mopts)
+	stateSinkObject.SaveString(1, &fs.mopts)
 	stateSinkObject.Save(2, &fs.iopts)
-	stateSinkObject.Save(3, &fs.devMinor)
+	stateSinkObject.SaveUint32(3, &fs.devMinor)
 	stateSinkObject.Save(4, &fs.root)
 	stateSinkObject.Save(5, &fs.image)
 	stateSinkObject.Save(6, &fs.mf)
-	stateSinkObject.Save(7, &fs.inodeBuckets)
+	stateSinkObject.Save(7, &fs.zeroPage)
+	stateSinkObject.SaveBool(8, &fs.useReadForIO)
+	stateSinkObject.Save(9, &fs.inodeBuckets)
+	stateSinkObject.Save(10, &fs.cachedDentries)
+	stateSinkObject.SaveUint64(11, &fs.cachedDentriesLen)
+	stateSinkObject.SaveUint64(12, &fs.maxCachedDentries)
+	stateSinkObject.Save(13, &fs.released)
 }
 
 // +checklocksignore
 func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &fs.vfsfs)
-	stateSourceObject.Load(1, &fs.mopts)
+	stateSourceObject.LoadString(1, &fs.mopts)
 	stateSourceObject.Load(2, &fs.iopts)
-	stateSourceObject.Load(3, &fs.devMinor)
+	stateSourceObject.LoadUint32(3, &fs.devMinor)
 	stateSourceObject.Load(4, &fs.root)
 	stateSourceObject.Load(5, &fs.image)
 	stateSourceObject.Load(6, &fs.mf)
-	stateSourceObject.Load(7, &fs.inodeBuckets)
-	stateSourceObject.AfterLoad(func() { fs.afterLoad(ctx) })
+	stateSourceObject.Load(7, &fs.zeroPage)
+	stateSourceObject.LoadBool(8, &fs.useReadForIO)
+	stateSourceObject.Load(9, &fs.inodeBuckets)
+	stateSourceObject.Load(10, &fs.cachedDentries)
+	stateSourceObject.LoadUint64(11, &fs.cachedDentriesLen)
+	stateSourceObject.LoadUint64(12, &fs.maxCachedDentries)
+	stateSourceObject.Load(13, &fs.released)
+	stateSourceObject.AfterLoadTo(fs)
+}
+
+// +checklocksignore
+func (fs *filesystem) StateAfterLoad(ctx context.Context) {
+	fs.afterLoad(ctx)
 }
 
 func (i *InternalFilesystemOptions) StateTypeName() string {
@@ -186,6 +241,7 @@ func (i *inode) StateTypeName() string {
 func (i *inode) StateFields() []string {
 	return []string{
 		"Inode",
+		"MappableNoHugepages",
 		"inodeRefs",
 		"fs",
 		"mappings",
@@ -200,11 +256,12 @@ func (i *inode) beforeSave() {}
 func (i *inode) StateSave(stateSinkObject state.Sink) {
 	i.beforeSave()
 	stateSinkObject.Save(0, &i.Inode)
-	stateSinkObject.Save(1, &i.inodeRefs)
-	stateSinkObject.Save(2, &i.fs)
-	stateSinkObject.Save(3, &i.mappings)
-	stateSinkObject.Save(4, &i.locks)
-	stateSinkObject.Save(5, &i.watches)
+	stateSinkObject.Save(1, &i.MappableNoHugepages)
+	stateSinkObject.Save(2, &i.inodeRefs)
+	stateSinkObject.Save(3, &i.fs)
+	stateSinkObject.Save(4, &i.mappings)
+	stateSinkObject.Save(5, &i.locks)
+	stateSinkObject.Save(6, &i.watches)
 }
 
 func (i *inode) afterLoad(context.Context) {}
@@ -212,11 +269,12 @@ func (i *inode) afterLoad(context.Context) {}
 // +checklocksignore
 func (i *inode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &i.Inode)
-	stateSourceObject.Load(1, &i.inodeRefs)
-	stateSourceObject.Load(2, &i.fs)
-	stateSourceObject.Load(3, &i.mappings)
-	stateSourceObject.Load(4, &i.locks)
-	stateSourceObject.Load(5, &i.watches)
+	stateSourceObject.Load(1, &i.MappableNoHugepages)
+	stateSourceObject.Load(2, &i.inodeRefs)
+	stateSourceObject.Load(3, &i.fs)
+	stateSourceObject.Load(4, &i.mappings)
+	stateSourceObject.Load(5, &i.locks)
+	stateSourceObject.Load(6, &i.watches)
 }
 
 func (d *dentry) StateTypeName() string {
@@ -226,11 +284,13 @@ func (d *dentry) StateTypeName() string {
 func (d *dentry) StateFields() []string {
 	return []string{
 		"vfsd",
-		"dentryRefs",
+		"refs",
 		"parent",
 		"name",
 		"inode",
 		"childMap",
+		"cached",
+		"dentryEntry",
 	}
 }
 
@@ -241,24 +301,40 @@ func (d *dentry) StateSave(stateSinkObject state.Sink) {
 	d.beforeSave()
 	parentValue := d.saveParent()
 	_ = (*dentry)(parentValue)
-	stateSinkObject.SaveValue(2, parentValue)
 	stateSinkObject.Save(0, &d.vfsd)
-	stateSinkObject.Save(1, &d.dentryRefs)
-	stateSinkObject.Save(3, &d.name)
+	stateSinkObject.Save(1, &d.refs)
+	stateSinkObject.SaveString(3, &d.name)
 	stateSinkObject.Save(4, &d.inode)
 	stateSinkObject.Save(5, &d.childMap)
+	stateSinkObject.SaveBool(6, &d.cached)
+	stateSinkObject.Save(7, &d.dentryEntry)
+	stateSinkObject.SaveValue(2, parentValue)
 }
-
-func (d *dentry) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (d *dentry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &d.vfsd)
-	stateSourceObject.Load(1, &d.dentryRefs)
-	stateSourceObject.Load(3, &d.name)
+	stateSourceObject.Load(1, &d.refs)
+	stateSourceObject.LoadString(3, &d.name)
 	stateSourceObject.Load(4, &d.inode)
 	stateSourceObject.Load(5, &d.childMap)
-	stateSourceObject.LoadValue(2, new(*dentry), func(y any) { d.loadParent(ctx, y.(*dentry)) })
+	stateSourceObject.LoadBool(6, &d.cached)
+	stateSourceObject.Load(7, &d.dentryEntry)
+	stateSourceObject.LoadValueTo(2, (**dentry)(nil), d)
+	stateSourceObject.AfterLoadTo(d)
+}
+
+// +checklocksignore
+func (d *dentry) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 2:
+		d.loadParent(ctx, stateValue.(*dentry))
+	}
+}
+
+// +checklocksignore
+func (d *dentry) StateAfterLoad(ctx context.Context) {
+	d.afterLoad(ctx)
 }
 
 func (fd *fileDescription) StateTypeName() string {
@@ -313,7 +389,12 @@ func (r *inodeRefs) StateSave(stateSinkObject state.Sink) {
 // +checklocksignore
 func (r *inodeRefs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.refCount)
-	stateSourceObject.AfterLoad(func() { r.afterLoad(ctx) })
+	stateSourceObject.AfterLoadTo(r)
+}
+
+// +checklocksignore
+func (r *inodeRefs) StateAfterLoad(ctx context.Context) {
+	r.afterLoad(ctx)
 }
 
 func (fd *regularFileFD) StateTypeName() string {
@@ -333,7 +414,7 @@ func (fd *regularFileFD) beforeSave() {}
 func (fd *regularFileFD) StateSave(stateSinkObject state.Sink) {
 	fd.beforeSave()
 	stateSinkObject.Save(0, &fd.fileDescription)
-	stateSinkObject.Save(1, &fd.off)
+	stateSinkObject.SaveInt64(1, &fd.off)
 }
 
 func (fd *regularFileFD) afterLoad(context.Context) {}
@@ -341,7 +422,7 @@ func (fd *regularFileFD) afterLoad(context.Context) {}
 // +checklocksignore
 func (fd *regularFileFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &fd.fileDescription)
-	stateSourceObject.Load(1, &fd.off)
+	stateSourceObject.LoadInt64(1, &fd.off)
 }
 
 func (mf *imageMemmapFile) StateTypeName() string {
@@ -376,16 +457,17 @@ func (mf *imageMemmapFile) StateLoad(ctx context.Context, stateSourceObject stat
 }
 
 func init() {
-	state.Register((*dentryRefs)(nil))
-	state.Register((*directoryFD)(nil))
-	state.Register((*FilesystemType)(nil))
-	state.Register((*filesystem)(nil))
-	state.Register((*InternalFilesystemOptions)(nil))
-	state.Register((*inodeBucket)(nil))
-	state.Register((*inode)(nil))
-	state.Register((*dentry)(nil))
-	state.Register((*fileDescription)(nil))
-	state.Register((*inodeRefs)(nil))
-	state.Register((*regularFileFD)(nil))
-	state.Register((*imageMemmapFile)(nil))
+	state.RegisterNoHooks((*dentryList)(nil))
+	state.RegisterNoHooks((*dentryEntry)(nil))
+	state.RegisterNoHooks((*directoryFD)(nil))
+	state.RegisterNoHooks((*FilesystemType)(nil))
+	state.RegisterStruct((*filesystem)(nil))
+	state.RegisterNoHooks((*InternalFilesystemOptions)(nil))
+	state.RegisterNoHooks((*inodeBucket)(nil))
+	state.RegisterNoHooks((*inode)(nil))
+	state.RegisterStruct((*dentry)(nil))
+	state.RegisterNoHooks((*fileDescription)(nil))
+	state.RegisterStruct((*inodeRefs)(nil))
+	state.RegisterNoHooks((*regularFileFD)(nil))
+	state.RegisterNoHooks((*imageMemmapFile)(nil))
 }

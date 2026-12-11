@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 var (
@@ -32,10 +33,15 @@ func cmdTestwrapper(t *testing.T, args ...string) *exec.Cmd {
 	cmd := exec.Command(buildPath, args...)
 	// Tests of testwrapper run with a small per-test budget so they don't
 	// take 10 minutes when checking permanent-failure behavior.
+	// Clear the summary env vars so a child testwrapper doesn't write stray output.
 	cmd.Env = append(os.Environ(),
 		"TS_TESTWRAPPER_BUDGET=2s",
 		"TS_TESTWRAPPER_MIN_RETRIES=2",
 		"GITHUB_REPOSITORY=tailscale/tailscale",
+		"GITHUB_STEP_SUMMARY=",
+		"TS_TESTWRAPPER_RESULTS_SUMMARY=",
+		"TS_TESTWRAPPER_RESULTS_JSON=",
+		"TS_TESTWRAPPER_RESULTS_PKG=",
 	)
 	return cmd
 }
@@ -390,6 +396,39 @@ func TestTimeout(t *testing.T) {
 	}
 }
 
+// TestIdleWatchdog checks that testwrapper kills a go test that produces no
+// output, simulating a hang outside the test binary with a slow -exec wrapper.
+func TestIdleWatchdog(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script -exec wrapper")
+	}
+	t.Parallel()
+
+	dir := t.TempDir()
+	testfile := filepath.Join(dir, "idle_test.go")
+	if err := os.WriteFile(testfile, []byte("package idle_test\n\nimport \"testing\"\n\nfunc TestIdle(t *testing.T) {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(dir, "slowexec.sh")
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nsleep 30\nexec \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := cmdTestwrapper(t, "-exec", wrapper, "-timeout=1s", testfile)
+	cmd.Env = append(cmd.Env, "TS_TESTWRAPPER_IDLE_MARGIN=1s")
+	start := time.Now()
+	out, err := cmd.CombinedOutput()
+	if code, ok := errExitCode(err); !ok || code != 1 {
+		t.Fatalf("testwrapper: expected exit code 1 but got: %v; output was:\n%s", err, out)
+	}
+	if want := "no output from go test in 2s"; !bytes.Contains(out, []byte(want)) {
+		t.Fatalf("testwrapper: expected output containing %q but got:\n%s", want, out)
+	}
+	if d := time.Since(start); d > 25*time.Second {
+		t.Errorf("testwrapper took %v; want it killed well before the 30s -exec sleep", d)
+	}
+}
+
 func TestCached(t *testing.T) {
 	t.Parallel()
 
@@ -450,9 +489,123 @@ func TestCached(t *testing.T) {}
 	}
 }
 
+// TestMaxRetryTime verifies the suite-wide retry deadline
+// (TS_TESTWRAPPER_MAX_RETRY_TIME) is a hard backstop: when the remaining time
+// is smaller than a single attempt's timeout, testwrapper skips the retry
+// entirely — even below minRetries — and reports the test as a permanent
+// failure. Because computePerAttemptTimeout floors each attempt at 30s, any
+// deadline under 30s deterministically cuts off the first retry with no timing
+// race.
+func TestMaxRetryTime(t *testing.T) {
+	t.Parallel()
+
+	testfile := filepath.Join(t.TempDir(), "maxretrytime_test.go")
+	code := []byte(`package maxretrytime_test
+
+import "testing"
+
+func TestAlwaysFail(t *testing.T) {
+	t.Fatal("always fails")
+}
+`)
+	if err := os.WriteFile(testfile, code, 0o644); err != nil {
+		t.Fatalf("writing package: %s", err)
+	}
+
+	cmd := cmdTestwrapper(t, "-v", testfile)
+	cmd.Env = append(cmd.Env, "TS_TESTWRAPPER_MAX_RETRY_TIME=1ms")
+	out, err := cmd.CombinedOutput()
+	if code, ok := errExitCode(err); !ok || code != 1 {
+		t.Fatalf("testwrapper %s: expected exit code 1, got %v; output:\n%s", testfile, err, out)
+	}
+	if !bytes.Contains(out, []byte("permanent test failures JSON:")) {
+		t.Errorf("missing permanent test failures JSON line in output:\n%s", out)
+	}
+	if !bytes.Contains(out, []byte("would exceed the remaining max retry time")) {
+		t.Errorf("missing retry-deadline skip message in output:\n%s", out)
+	}
+	// The deadline overrides minRetries, so no retry attempt should run: the
+	// test executes exactly once (the first pass).
+	if got := bytes.Count(out, []byte("[retry ")); got != 0 {
+		t.Errorf("expected no retry attempts, but %d were made; output:\n%s", got, out)
+	}
+	if runs := bytes.Count(out, []byte("=== RUN   TestAlwaysFail")); runs != 1 {
+		t.Errorf("expected TestAlwaysFail to run exactly once, ran %d times; output:\n%s", runs, out)
+	}
+
+	if testing.Verbose() {
+		t.Logf("success - output:\n%s", out)
+	}
+}
+
 func errExitCode(err error) (int, bool) {
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 		return exit.ExitCode(), true
 	}
 	return 0, false
+}
+
+// TestResultsSummary checks the Windows results panel/JSON is written only when gated on.
+func TestResultsSummary(t *testing.T) {
+	t.Parallel()
+
+	testfile := filepath.Join(t.TempDir(), "results_test.go")
+	code := []byte(`package results_test
+
+import "testing"
+
+func TestPass(t *testing.T) {}
+
+func TestSkip(t *testing.T) { t.Skip("nope") }
+
+func TestSub(t *testing.T) {
+	t.Run("a", func(t *testing.T) {})
+	t.Run("b", func(t *testing.T) { t.Skip() })
+}
+`)
+	if err := os.WriteFile(testfile, code, 0o644); err != nil {
+		t.Fatalf("writing package: %s", err)
+	}
+
+	run := func(t *testing.T, gate bool) (summary, jsonOut string) {
+		t.Helper()
+		dir := t.TempDir()
+		summaryPath := filepath.Join(dir, "summary.md")
+		jsonPath := filepath.Join(dir, "results.json")
+		cmd := cmdTestwrapper(t, testfile)
+		cmd.Env = append(cmd.Env, "GITHUB_STEP_SUMMARY="+summaryPath)
+		summaryVal, jsonVal, pkgVal := "", "", ""
+		if gate {
+			summaryVal, jsonVal, pkgVal = "1", jsonPath, testfile
+		}
+		cmd.Env = append(cmd.Env,
+			"TS_TESTWRAPPER_RESULTS_SUMMARY="+summaryVal,
+			"TS_TESTWRAPPER_RESULTS_JSON="+jsonVal,
+			"TS_TESTWRAPPER_RESULTS_PKG="+pkgVal,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("testwrapper: %v\n%s", err, out)
+		}
+		s, _ := os.ReadFile(summaryPath)
+		j, _ := os.ReadFile(jsonPath)
+		return string(s), string(j)
+	}
+
+	summary, jsonOut := run(t, true)
+	for _, want := range []string{"Windows integration test results", "`TestPass`", "`TestSkip`", "`TestSub`", "2 passed, 0 failed, 1 skipped"} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("summary missing %q; got:\n%s", want, summary)
+		}
+	}
+	if !strings.Contains(jsonOut, `"Test":"TestSkip"`) || !strings.Contains(jsonOut, `"Outcome":"skip"`) {
+		t.Errorf("results JSON missing skip entry; got:\n%s", jsonOut)
+	}
+
+	summaryOff, jsonOff := run(t, false)
+	if strings.Contains(summaryOff, "integration test results") {
+		t.Errorf("results panel written when gate unset:\n%s", summaryOff)
+	}
+	if jsonOff != "" {
+		t.Errorf("results JSON written when gate unset:\n%s", jsonOff)
+	}
 }

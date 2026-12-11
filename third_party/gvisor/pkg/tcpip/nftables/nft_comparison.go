@@ -17,12 +17,12 @@ package nftables
 import (
 	"bytes"
 	"fmt"
+	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // comparison is an operation that compares the data in a register to a given
@@ -30,9 +30,9 @@ import (
 // if the comparison is false.
 // Note: comparison operations are not supported for the verdict register.
 type comparison struct {
-	data bytesData // Data to compare the source register to.
-	sreg uint8     // Number of the source register.
-	cop  cmpOp     // Comparison operator.
+	data    []byte // Data to compare the source register to.
+	sregIdx int    // Index of the source register in registerSet.data.
+	cop     cmpOp  // Comparison operator.
 }
 
 // cmpOp is the comparison operator for a Comparison operation.
@@ -73,25 +73,37 @@ func newComparison(sreg uint8, op int, data []byte) (*comparison, *syserr.Annota
 	if isVerdictRegister(sreg) {
 		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "comparison operation does not support verdict register as source register")
 	}
-	bytesData := newBytesData(data)
-	if err := bytesData.validateRegister(sreg); err != nil {
+	sregIdx, err := regNumToIdx(sreg, len(data))
+	if err != nil {
 		return nil, err
 	}
 	cop := cmpOp(op)
 	if err := validateComparisonOp(cop); err != nil {
 		return nil, err
 	}
-	return &comparison{sreg: sreg, cop: cop, data: bytesData}, nil
+	return &comparison{sregIdx: sregIdx, cop: cop, data: data}, nil
 }
 
-// evaluate for Comparison compares the data in the source register to the given
+func (op *comparison) deepCopy() operation {
+	opCopy := *op
+	opCopy.data = slices.Clone(op.data)
+	return &opCopy
+}
+
+// updateReferences implements operation.updateReferences.
+func (op *comparison) updateReferences(table *Table, sourceTable *Table, sourceOp operation) {}
+
+// destroy implements operation.destroy.
+func (op *comparison) destroy() {}
+
+// evaluate for comparison compares the data in the source register to the given
 // data and breaks from the rule if the comparison is false.
-func (op comparison) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *Rule) {
+func (op comparison) evaluate(regs *registerSet, evalCtx opEvalCtx) {
 	// Gets the data to compare to.
-	data := op.data.data
+	data := op.data
 
 	// Gets the data from the source register.
-	regBuf := getRegisterBuffer(regs, op.sreg)[:len(data)]
+	regBuf := regs.data[op.sregIdx : op.sregIdx+len(data)]
 
 	// Compares bytes from left to right for all bytes in the comparison data.
 	dif := bytes.Compare(regBuf, data)
@@ -114,23 +126,28 @@ func (op comparison) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *
 	}
 	if !result {
 		// Comparison is false, so break from the rule.
-		regs.verdict = stack.NFVerdict{Code: VC(linux.NFT_BREAK)}
+		regs.verdict = Verdict{Code: VC(linux.NFT_BREAK)}
 	}
 }
 func (op comparison) GetExprName() string {
-	return "cmp"
+	return OpTypeComparison.String()
 }
 
 func (op comparison) Dump() ([]byte, *syserr.AnnotatedError) {
 	m := &nlmsg.Message{}
-	m.PutAttr(linux.NFTA_CMP_SREG, nlmsg.PutU32(uint32(op.sreg)))
+	m.PutAttr(linux.NFTA_CMP_SREG, formatRegIdxForDump(op.sregIdx))
 	m.PutAttr(linux.NFTA_CMP_OP, nlmsg.PutU32(uint32(op.cop)))
-	regDump, err := op.data.Dump()
+	regDump, err := dumpDataAttr(op.data)
 	if err != nil {
 		return nil, err
 	}
 	m.PutAttr(linux.NFTA_CMP_DATA, primitive.AsByteSlice(regDump))
 	return m.Buffer(), nil
+}
+
+// checkCompatibility implements operation.checkCompatibility.
+func (op comparison) checkCompatibility(cCtx *opCompatCtx) *syserr.AnnotatedError {
+	return nil
 }
 
 var cmpAttrPolicy = []NlaPolicy{
@@ -140,9 +157,11 @@ var cmpAttrPolicy = []NlaPolicy{
 }
 
 func initComparison(tab *Table, exprInfo ExprInfo) (*comparison, *syserr.AnnotatedError) {
-	attrs, ok := NfParseWithPolicy(exprInfo.ExprData, cmpAttrPolicy)
-	if !ok {
-		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Failed to parse comparison expression data")
+	attrs, err := NfParseWithOpts(exprInfo.ExprData, &NfParseOpts{
+		Policy: cmpAttrPolicy,
+	})
+	if err != nil {
+		return nil, err
 	}
 	sreg, ok := AttrNetToHost[uint32](linux.NFTA_CMP_SREG, attrs)
 	if !ok {

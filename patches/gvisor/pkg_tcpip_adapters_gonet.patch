@@ -1,8 +1,8 @@
 diff --git a/pkg/tcpip/adapters/gonet/gonet.go b/pkg/tcpip/adapters/gonet/gonet.go
-index 1a14663bef77b71a7645c337ffa9596fd938c966..8fecce8dd363e8b83ce23c77c47a72ff498ef991 100644
+index cc2df7a5f02c48ce281298b64cd0ec472ca12646..a46e65976c8f8ed31b45a206ab1e3b7d5dea58c5 100644
 --- a/pkg/tcpip/adapters/gonet/gonet.go
 +++ b/pkg/tcpip/adapters/gonet/gonet.go
-@@ -711,3 +711,59 @@ func (c *UDPConn) LocalAddr() net.Addr {
+@@ -739,3 +739,59 @@ func (c *UDPConn) LocalAddr() net.Addr {
  	}
  	return fullToUDPAddr(a)
  }

@@ -54,6 +54,7 @@ func (tunDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, opt
 	fd := &tunFD{}
 	if err := fd.vfsfd.Init(fd, opts.Flags, auth.CredentialsFromContext(ctx), mnt, vfsd, &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		SpecialFile:       true,
 	}); err != nil {
 		return nil, err
 	}
@@ -102,7 +103,7 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 		flags, err := netstack.LinuxToTUNFlags(linuxFlags)
 		if err != nil {
 			if warnRateLimiter.Allow() {
-				ctx.Warningf("Unsuported tun flags: %x", linuxFlags)
+				ctx.Warningf("Unsupported tun flags: %x", linuxFlags)
 			}
 		}
 		return 0, fd.device.SetIff(ctx, stack.Stack, req.Name(), flags)

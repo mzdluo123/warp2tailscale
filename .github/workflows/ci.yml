@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: "0"
+  # Use the toolchain from setup-go everywhere, including third_party modules
+  # whose go.mod names an older language version.
+  GOTOOLCHAIN: local
+
+jobs:
+  first-party:
+    name: Build, vet and test (first-party)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l cmd internal scripts)
+          if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
+      - name: Build
+        run: |
+          go build ./...
+          go build -tags mvptest ./cmd/exitnode
+          go vet -tags 'linux exitbench' ./scripts/warpbench
+      - name: Vet
+        run: go vet ./cmd/... ./internal/...
+      - name: Test with the race detector
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./cmd/... ./internal/...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./cmd/... ./internal/...
+
+  forks:
+    name: Patched dependency tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # The same subset as `scripts/test-mvp.sh local`: the TCP stack (BBR,
+      # Brutal, RACK, SACK), packet ownership, tsnet exit paths and WARP.
+      - name: gVisor TCP stack
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 gvisor.dev/gvisor/pkg/tcpip/transport/tcp gvisor.dev/gvisor/pkg/tcpip/network/ipfragment
+      - name: gVisor, Tailscale and WARP data paths
+        run: |
+          go test -run '^Test(InjectedScatterPacket|CloseReleasesInjectedPacket|UDPReceiveIPv6Ownership)$' tailscale.com/net/tstun gvisor.dev/gvisor/pkg/tcpip/network/ipv6
+          go test tailscale.com/net/batching tailscale.com/wgengine/netstack/gro gvisor.dev/gvisor/pkg/buffer gvisor.dev/gvisor/pkg/tcpip/stack
+          go test -run '^TestReceiveBatchBindBuffers$' tailscale.com/wgengine/magicsock
+          go test -count=1 -run 'TestExitBrutal|TestExitTCP(Shutdown|DrainsAfterHalfClose)|TestFallback(TCPHandler|UDPPriority)|TestUDPConn|TestDialUDP' tailscale.com/tsnet
+          go test -count=1 -run 'TestBrutal|TestBBR|TestDisconnect|TestEndpointBufferSelection' github.com/Diniboy1123/usque/bridge
+      - name: quic-go and CONNECT-IP
+        run: |
+          (cd third_party/quic-go && go test -run '^Test(ReceivedDatagram(OwnsPayload|RingWrapAndOverflow)|DatagramRingSelection|SendDatagramParts|ConnSendAndReceiveDatagram)$' . ./http3)
+          (cd third_party/connect-ip-go && go test .)
+
+  patches:
+    name: Fork patches match third_party
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Rebuild every fork from upstream plus patches
+        run: bash scripts/forks.sh verify
+
+  govulncheck:
+    name: govulncheck (informational)
+    runs-on: ubuntu-latest
+    # Findings in the vendored forks need an upstream rebase, so report them
+    # without blocking unrelated changes.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

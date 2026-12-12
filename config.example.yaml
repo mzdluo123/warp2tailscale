@@ -18,6 +18,8 @@ dns:
 proxy:
   enabled: false
   listen: ":1080"
+  # HTTP Basic and SOCKS5 use speed:<rate>. Extra copies share that rate.
+  brutal_copy_mode: none  # none, repair (retransmissions only), redundant (all data)
   max_brutal_mbps: 1000  # per requested rate; 0 uses the global ceiling of 1,000,000 Mbps
   max_brutal_mbps_per_peer: 0  # sum of one device's distinct active rates; 0 uses max_brutal_mbps
   max_brutal_groups_per_peer: 0  # distinct rates one device may hold open; 0 uses 4

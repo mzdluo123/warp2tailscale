@@ -16,10 +16,14 @@ package specutils
 
 import (
 	"fmt"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/runsc/config"
@@ -42,21 +46,14 @@ const (
 	AnnotationNVProxy = "dev.gvisor.internal.nvproxy"
 )
 
-// NVProxyEnabled checks both the nvproxy annotation and conf.NVProxy to see if nvproxy is enabled.
+// NVProxyEnabled returns true if nvproxy should be enabled.
 func NVProxyEnabled(spec *specs.Spec, conf *config.Config) bool {
-	if conf.NVProxy {
-		return true
-	}
-	return AnnotationToBool(spec, AnnotationNVProxy)
+	return conf.NVProxy || AnnotationToBool(spec, AnnotationNVProxy) || GPUFunctionalityRequested(spec, conf)
 }
 
 // GPUFunctionalityRequested returns true if the container should have access
-// to GPU functionality.
+// to GPU functionality based on the spec.
 func GPUFunctionalityRequested(spec *specs.Spec, conf *config.Config) bool {
-	if !NVProxyEnabled(spec, conf) {
-		// nvproxy disabled.
-		return false
-	}
 	// In GKE, the nvidia_gpu device plugin injects NVIDIA devices into
 	// spec.Linux.Devices when GPUs are allocated to a container.
 	if spec.Linux != nil {
@@ -66,7 +63,7 @@ func GPUFunctionalityRequested(spec *specs.Spec, conf *config.Config) bool {
 			}
 		}
 	}
-	return gpuFunctionalityRequestedViaHook(spec, conf)
+	return GPUFunctionalityRequestedViaHook(spec, conf)
 }
 
 // GPUFunctionalityRequestedViaHook returns true if the container should have
@@ -75,16 +72,8 @@ func GPUFunctionalityRequested(spec *specs.Spec, conf *config.Config) bool {
 // - Docker when using `--gpus` flag from the CLI.
 // - nvidia-container-runtime when using its legacy mode.
 func GPUFunctionalityRequestedViaHook(spec *specs.Spec, conf *config.Config) bool {
-	if !NVProxyEnabled(spec, conf) {
-		// nvproxy disabled.
-		return false
-	}
-	return gpuFunctionalityRequestedViaHook(spec, conf)
-}
-
-// Precondition: NVProxyEnabled(spec, conf).
-func gpuFunctionalityRequestedViaHook(spec *specs.Spec, conf *config.Config) bool {
-	if !isNvidiaHookPresent(spec, conf) {
+	kind := findNvidiaHook(spec, conf)
+	if kind == nvidiaHookNone {
 		return false
 	}
 	// In Docker mode, GPU access is only requested if NVIDIA_VISIBLE_DEVICES is
@@ -92,34 +81,72 @@ func gpuFunctionalityRequestedViaHook(spec *specs.Spec, conf *config.Config) boo
 	if spec.Process == nil {
 		return false
 	}
-	nvd, _ := EnvVar(spec.Process.Env, nvidiaVisibleDevsEnv)
+	nvd := nvidiaVisibleDevsEnvVar(spec.Process.Env, kind)
 	// A value of "none" means "no GPU device, but still access to driver
 	// functionality", so it is not a value we check for here.
 	return nvd != "" && nvd != "void"
 }
 
-func isNvidiaHookPresent(spec *specs.Spec, conf *config.Config) bool {
-	if conf.NVProxyDocker {
-		// This has the effect of injecting the nvidia-container-runtime-hook.
-		return true
-	}
+type nvidiaHookKind uint8
 
+const (
+	nvidiaHookNone nvidiaHookKind = iota
+	nvidiaHookLegacy
+	nvidiaHookCDI
+)
+
+func findNvidiaHook(spec *specs.Spec, conf *config.Config) nvidiaHookKind {
 	if spec.Hooks != nil {
+		for _, h := range spec.Hooks.CreateContainer {
+			if strings.HasSuffix(h.Path, "/nvidia-cdi-hook") {
+				return nvidiaHookCDI
+			}
+		}
 		for _, h := range spec.Hooks.Prestart {
 			if strings.HasSuffix(h.Path, "/nvidia-container-runtime-hook") {
-				return true
+				return nvidiaHookLegacy
 			}
 		}
 	}
-	return false
+	if conf.NVProxyDocker {
+		// This has the effect of injecting the nvidia-container-runtime-hook.
+		return nvidiaHookLegacy
+	}
+	return nvidiaHookNone
+}
+
+func nvidiaVisibleDevsEnvVar(envs []string, kind nvidiaHookKind) string {
+	if kind != nvidiaHookCDI {
+		nvd, _ := EnvVar(envs, nvidiaVisibleDevsEnv)
+		return nvd
+	}
+	// After
+	// https://github.com/NVIDIA/nvidia-container-toolkit/commit/88ad42ccd16a3ba6fd7867511d4070aa8111b8fa,
+	// when Docker communicates with nvidia-container-toolkit via CDI, the
+	// latter always appends a "NVIDIA_VISIBLE_DEVICES=void" environment
+	// variable to the container spec, which we want to ignore.
+	const prefix = nvidiaVisibleDevsEnv + "="
+	nvds := make([]string, 0, 2)
+	for _, env := range envs {
+		if strings.HasPrefix(env, prefix) {
+			nvds = append(nvds, env[len(prefix):])
+		}
+	}
+	if len(nvds) == 0 {
+		return ""
+	}
+	if len(nvds) > 1 && nvds[len(nvds)-1] == "void" {
+		return nvds[len(nvds)-2]
+	}
+	return nvds[len(nvds)-1]
 }
 
 // ParseNvidiaVisibleDevices parses NVIDIA_VISIBLE_DEVICES env var and returns
 // the devices specified in it. This can be passed to nvidia-container-cli.
 //
-// Precondition: conf.NVProxyDocker && GPUFunctionalityRequested(spec, conf).
-func ParseNvidiaVisibleDevices(spec *specs.Spec) (string, error) {
-	nvd, _ := EnvVar(spec.Process.Env, nvidiaVisibleDevsEnv)
+// Precondition: GPUFunctionalityRequestedViaHook(spec, conf).
+func ParseNvidiaVisibleDevices(spec *specs.Spec, conf *config.Config) (string, error) {
+	nvd := nvidiaVisibleDevsEnvVar(spec.Process.Env, findNvidiaHook(spec, conf))
 	if nvd == "none" {
 		return "", nil
 	}
@@ -158,6 +185,12 @@ func NVProxyDriverCapsAllowed(conf *config.Config) (nvconf.DriverCaps, error) {
 	// as this was checked by `config.Config.validate`.
 	if hasAll {
 		allowedDriverCaps |= nvconf.AllContainerDriverCaps
+	}
+	// GPUDirect RDMA requires the privileged CapRDMA capability to export GPU
+	// memory to a dma-buf fd. There is no container-facing driver-capability
+	// flag for it, so enable it implicitly whenever RDMA passthrough is on.
+	if conf.RDMAProxy {
+		allowedDriverCaps |= nvconf.CapRDMA
 	}
 	return allowedDriverCaps, nil
 }
@@ -217,4 +250,28 @@ func IsLegacyCudaImage(spec *specs.Spec) bool {
 	cudaVersion, _ := EnvVar(spec.Process.Env, cudaVersionEnv)
 	requireCuda, _ := EnvVar(spec.Process.Env, requireCudaEnv)
 	return len(cudaVersion) > 0 && len(requireCuda) == 0
+}
+
+// removeNvproxyFrontendDevices removes regular Nvidia frontend devices from
+// both o and n, since we handle these by remapping.
+func removeNvproxyFrontendDevices(field, cName string, o, n []specs.LinuxDevice) ([]specs.LinuxDevice, []specs.LinuxDevice, error) {
+	nvidiaDeviceRegex := regexp.MustCompile(`^nvidia(\d+)$`)
+	shouldDelete := func(dev specs.LinuxDevice) bool {
+		basename := filepath.Base(dev.Path)
+		ms := nvidiaDeviceRegex.FindStringSubmatch(basename)
+		if ms == nil {
+			return false
+		}
+		minor, err := strconv.ParseUint(ms[1], 10, 32)
+		if err != nil {
+			return false
+		}
+		if minor > nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX {
+			return false
+		}
+		return dev.Major == nvgpu.NV_MAJOR_DEVICE_NUMBER && dev.Minor == int64(minor)
+	}
+	o = slices.DeleteFunc(slices.Clone(o), shouldDelete)
+	n = slices.DeleteFunc(slices.Clone(n), shouldDelete)
+	return o, n, nil
 }

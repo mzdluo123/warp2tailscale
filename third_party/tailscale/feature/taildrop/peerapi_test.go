@@ -21,6 +21,7 @@ import (
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tstest"
 	"tailscale.com/tstime"
 	"tailscale.com/types/logger"
@@ -481,7 +482,7 @@ func TestHandlePeerAPI(t *testing.T) {
 				},
 			}
 			if tt.debugCap {
-				selfNode.CapMap = tailcfg.NodeCapMap{tailcfg.CapabilityDebug: nil}
+				selfNode.CapMap = tailcfg.NodeCapMap{nodecap.Debug: nil}
 			}
 			var rootDir string
 			var fo FileOps
@@ -497,6 +498,7 @@ func TestHandlePeerAPI(t *testing.T) {
 				Logf:    e.logBuf.Logf,
 				fileOps: fo,
 			}.New()
+			t.Cleanup(e.taildrop.Shutdown)
 
 			ext := &fakeExtension{
 				logf:           e.logBuf.Logf,
@@ -544,6 +546,7 @@ func TestFileDeleteRace(t *testing.T) {
 		Logf:    t.Logf,
 		fileOps: must.Get(newFileOps(dir)),
 	}.New()
+	t.Cleanup(taildropMgr.Shutdown)
 
 	ph := &peerAPIHandler{
 		isSelf: true,

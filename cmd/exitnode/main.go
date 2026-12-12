@@ -24,6 +24,8 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
 
+	"warp2tailscale/internal/exit"
+	"warp2tailscale/internal/policy"
 	"warp2tailscale/internal/proxy"
 )
 
@@ -37,10 +39,16 @@ type config struct {
 		Enabled     bool
 		Listen      string
 		MaxMbps     float64       `yaml:"max_brutal_mbps"`
+		PeerMbps    float64       `yaml:"max_brutal_mbps_per_peer"`
+		PeerGroups  int           `yaml:"max_brutal_groups_per_peer"`
 		IdleTimeout time.Duration `yaml:"idle_timeout"`
 	}
 	Egress struct {
 		Mode string
+	}
+	DNS struct {
+		Upstreams    []string
+		CacheEntries int `yaml:"cache_entries"`
 	}
 	Logging struct {
 		QuietFlows bool `yaml:"quiet_flows"`
@@ -54,6 +62,7 @@ type config struct {
 		Send              int           `yaml:"send_buffer_bytes"`
 		Receive           int           `yaml:"receive_buffer_bytes"`
 		ShutdownGrace     time.Duration `yaml:"shutdown_grace_period"`
+		IdleTimeout       time.Duration `yaml:"idle_timeout"`
 	}
 	Tailscale struct {
 		Hostname      string
@@ -116,6 +125,19 @@ func (cfg config) egressMode() string {
 	return cfg.Egress.Mode
 }
 
+// dnsUpstreams parses dns.upstreams; an empty list selects the defaults.
+func (cfg config) dnsUpstreams() ([]netip.AddrPort, error) {
+	var out []netip.AddrPort
+	for _, u := range cfg.DNS.Upstreams {
+		ap, err := netip.ParseAddrPort(u)
+		if err != nil || !policy.Allowed(ap) {
+			return nil, fmt.Errorf("dns.upstreams: %q must be a public IP:port", u)
+		}
+		out = append(out, ap)
+	}
+	return out, nil
+}
+
 func (cfg config) validate() error {
 	switch cfg.egressMode() {
 	case egressWarp:
@@ -130,6 +152,12 @@ func (cfg config) validate() error {
 		return fmt.Errorf("unsupported egress.mode %q (expected warp or direct)", cfg.Egress.Mode)
 	}
 
+	if _, err := cfg.dnsUpstreams(); err != nil {
+		return err
+	}
+	if cfg.DNS.CacheEntries < -1 || cfg.DNS.CacheEntries > 1<<20 {
+		return errors.New("dns.cache_entries must be -1 (off), 0 (default) or up to 1048576")
+	}
 	if cfg.Proxy.Enabled {
 		host, port, err := net.SplitHostPort(cfg.Proxy.Listen)
 		n, perr := strconv.ParseUint(port, 10, 16)
@@ -146,8 +174,17 @@ func (cfg config) validate() error {
 	if m := cfg.Proxy.MaxMbps; m != 0 && !(m >= 0.5 && m <= 1e6) {
 		return errors.New("proxy.max_brutal_mbps must be 0 or 0.5..1000000")
 	}
+	if m := cfg.Proxy.PeerMbps; m != 0 && !(m >= 0.5 && m <= 1e6) {
+		return errors.New("proxy.max_brutal_mbps_per_peer must be 0 or 0.5..1000000")
+	}
+	if g := cfg.Proxy.PeerGroups; g < 0 || g > 64 {
+		return errors.New("proxy.max_brutal_groups_per_peer must be 0..64")
+	}
 	if cfg.Proxy.IdleTimeout < 0 {
 		return errors.New("proxy.idle_timeout must be nonnegative")
+	}
+	if cfg.TCP.IdleTimeout < 0 {
+		return errors.New("tcp.idle_timeout must be nonnegative")
 	}
 	if cfg.TCP.ShutdownGrace < 0 {
 		return errors.New("tcp.shutdown_grace_period must be nonnegative")
@@ -263,7 +300,10 @@ func run(ctx context.Context, cfg config) error {
 			<-proxyDone
 		}
 	}()
-	registerEgressHandlers(flowCtx, cfg, s, backend)
+	upstreams, _ := cfg.dnsUpstreams()
+	dns := exit.NewResolver(backend.dialTCP, upstreams, cfg.DNS.CacheEntries)
+	defer dns.Close()
+	registerEgressHandlers(flowCtx, cfg, s, backend, dns)
 	if _, e = s.Up(ctx); e != nil {
 		return e
 	}
@@ -283,9 +323,10 @@ func run(ctx context.Context, cfg config) error {
 		if err != nil {
 			return err
 		}
-		server := proxy.Server{
+		server := &proxy.Server{
 			DialTCP:      backend.dialTCP,
 			DialUDP:      backend.dialUDP,
+			DNS:          dns.Exchange,
 			Ready:        backend.ready,
 			ListenPacket: s.ListenPacket,
 			PeerID: func(ctx context.Context, src netip.AddrPort) string {
@@ -295,12 +336,13 @@ func run(ctx context.Context, cfg config) error {
 				}
 				return ""
 			},
-			MaxMbps:     cfg.Proxy.MaxMbps,
-			Gain:        gain,
-			IdleTimeout: cfg.Proxy.IdleTimeout,
-			DNSOnly:     cfg.Policy.UDP == "dns-only",
-			BlockQUIC:   cfg.Policy.BlockQUIC443,
-			Quiet:       cfg.Logging.QuietFlows,
+			MaxMbps:        cfg.Proxy.MaxMbps,
+			Gain:           gain,
+			IdleTimeout:    cfg.Proxy.IdleTimeout,
+			TCPIdleTimeout: cfg.TCP.IdleTimeout,
+			DNSOnly:        cfg.Policy.UDP == "dns-only",
+			BlockQUIC:      cfg.Policy.BlockQUIC443,
+			Quiet:          cfg.Logging.QuietFlows,
 		}
 		proxyDone = make(chan error, 1)
 		go func() { defer close(proxyDone); proxyDone <- server.Serve(flowCtx, ln) }()

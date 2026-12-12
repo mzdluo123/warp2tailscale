@@ -64,37 +64,56 @@ const (
 	TaskGoroutineStopped
 )
 
+// gostateBits is the width of the `TaskGoroutineState` bits in `Task`'s
+// `gostate` field. The remainder of the bits holds `Kernel.cpuClock`
+// nanoseconds. With gostateBits = 3, this is enough for 73 years.
+const gostateBits = 3
+
 // TaskGoroutineState returns the current state of the task goroutine.
 func (t *Task) TaskGoroutineState() TaskGoroutineState {
-	return TaskGoroutineState(t.gostate.Load())
+	return TaskGoroutineState(t.gostate.Load() & (1<<gostateBits - 1))
+}
+
+// ownTaskGoroutineState returns the current state of the task goroutine,
+// without using an atomic load. This is appropriate to do when running on
+// the task goroutine, since the task goroutine is the only writer.
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) ownTaskGoroutineState() TaskGoroutineState {
+	return TaskGoroutineState(t.gostate.RacyLoad() & (1<<gostateBits - 1))
 }
 
 // TaskGoroutineStateTime returns the current state of the task goroutine, and
 // the value of Kernel.CPUClockNow() when that state was last updated or
 // refreshed.
 func (t *Task) TaskGoroutineStateTime() (state TaskGoroutineState, time ktime.Time) {
-	for {
-		epoch := t.gostateSeq.BeginRead()
-		state = t.TaskGoroutineState()
-		time = ktime.FromNanoseconds(t.gostateTime.Load())
-		if t.gostateSeq.ReadOk(epoch) {
-			return
-		}
-	}
+	v := t.gostate.Load()
+	return TaskGoroutineState(v & (1<<gostateBits - 1)), ktime.FromNanoseconds(int64(v >> gostateBits))
+}
+
+// setGostate sets the task goroutine state, timestamped with the current
+// `Kernel.cpuClock`.
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) setGostate(state TaskGoroutineState) {
+	// StoreRelaxed due to this being on the syscall hot path, and all readers
+	// are expected to tolerate stale reads.
+	t.gostate.StoreRelaxed(uint64(t.k.cpuClock.Load())<<gostateBits | uint64(state))
 }
 
 // Preconditions: The caller must be running on the task goroutine.
 func (t *Task) accountTaskGoroutineEnter(state TaskGoroutineState) {
-	if oldState := t.TaskGoroutineState(); oldState != TaskGoroutineRunningSys {
+	if oldState := t.ownTaskGoroutineState(); oldState != TaskGoroutineRunningSys {
 		panic(fmt.Sprintf("Task goroutine switching from state %v (expected %v) to %v", oldState, TaskGoroutineRunningSys, state))
 	}
-	t.gostateSeq.BeginWrite()
-	t.gostate.Store(uint32(state))
-	t.touchGostateTime()
-	t.gostateSeq.EndWrite()
+	t.setGostate(state)
 	if state != TaskGoroutineRunningApp {
 		// Task is blocking/stopping.
 		t.k.decRunningTasks()
+	}
+	if state == TaskGoroutineBlockedUninterruptible {
+		// Task is entering uninterruptible sleep.
+		t.k.blockedTasks.Add(1)
 	}
 }
 
@@ -107,18 +126,21 @@ func (t *Task) accountTaskGoroutineLeave(state TaskGoroutineState) {
 		// Task is unblocking/continuing.
 		t.k.incRunningTasks()
 	}
-	if oldState := t.TaskGoroutineState(); oldState != state {
+	if state == TaskGoroutineBlockedUninterruptible {
+		// Task is leaving uninterruptible sleep.
+		t.k.blockedTasks.Add(-1)
+	}
+	if oldState := t.ownTaskGoroutineState(); oldState != state {
 		panic(fmt.Sprintf("Task goroutine switching from state %v (expected %v) to %v", oldState, state, TaskGoroutineRunningSys))
 	}
-	t.gostateSeq.BeginWrite()
-	t.gostate.Store(uint32(TaskGoroutineRunningSys))
-	t.touchGostateTime()
-	t.gostateSeq.EndWrite()
+	t.setGostate(TaskGoroutineRunningSys)
 }
 
+// touchGostateTime refreshes the timestamp of the current task goroutine state.
+//
 // Preconditions: The caller must be running on the task goroutine.
 func (t *Task) touchGostateTime() {
-	t.gostateTime.Store(t.k.cpuClock.Load())
+	t.setGostate(t.ownTaskGoroutineState())
 }
 
 // CPUClockNow returns the current value of the kernel CPU clock, which
@@ -177,6 +199,22 @@ func (tg *ThreadGroup) CPUStats() usage.CPUStats {
 		UserTime:          time.Duration(appNS),
 		SysTime:           time.Duration(sysNS),
 		VoluntarySwitches: tg.yieldCount.Load(),
+	}
+}
+
+// CPUStats returns the aggregate CPU usage statistics of all tasks in the
+// kernel (including tasks that have since exited), as accumulated by the CPU
+// clock ticker. It is used to implement the aggregate "cpu" line in
+// /proc/stat.
+func (k *Kernel) CPUStats() usage.CPUStats {
+	// The CPU clock ticker advances userCPUClock before userSysCPUClock, so
+	// it's possible for the former to transiently exceed the latter.
+	userNS := k.userCPUClock.Load()
+	userSysNS := k.userSysCPUClock.Load()
+	sysNS := max(userSysNS-userNS, 0)
+	return usage.CPUStats{
+		UserTime: time.Duration(userNS),
+		SysTime:  time.Duration(sysNS),
 	}
 }
 
@@ -271,12 +309,18 @@ func (k *Kernel) runCPUClockTicker() {
 		rand.Shuffle(numIncTasks, func(i, j int) {
 			incTasks[i], incTasks[j] = incTasks[j], incTasks[i]
 		})
+		// userTickInc counts ticks accounted as application (user) time;
+		// userSysTickInc counts ticks accounted as application+sentry time.
+		// These mirror the per-task appCPUClock and appSysCPUClock increments
+		// below and feed the kernel-wide CPU time accumulators.
+		var userTickInc, userSysTickInc int64
 		for _, t := range incTasks[:numIncTasks] {
 			switch t.TaskGoroutineState() {
 			case TaskGoroutineRunningApp:
 				t.appCPUClock.Add(linux.ClockTick)
 				t.tg.appCPUClockLast.Store(t)
 				t.tg.appCPUClock.Add(linux.ClockTick)
+				userTickInc++
 				if preempt {
 					t.p.Preempt()
 				}
@@ -285,7 +329,14 @@ func (k *Kernel) runCPUClockTicker() {
 				t.appSysCPUClock.Add(linux.ClockTick)
 				t.tg.appSysCPUClockLast.Store(t)
 				t.tg.appSysCPUClock.Add(linux.ClockTick)
+				userSysTickInc++
 			}
+		}
+		if userTickInc != 0 {
+			k.userCPUClock.Add(userTickInc * linux.ClockTick.Nanoseconds())
+		}
+		if userSysTickInc != 0 {
+			k.userSysCPUClock.Add(userSysTickInc * linux.ClockTick.Nanoseconds())
 		}
 
 		// Reset storage for the next iteration.
@@ -341,6 +392,8 @@ func (t *Task) StateStatus() string {
 }
 
 // CPUMask returns a copy of t's allowed CPU mask.
+//
+// +checklocksexclude:t.mu
 func (t *Task) CPUMask() sched.CPUSet {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -352,6 +405,9 @@ func (t *Task) CPUMask() sched.CPUSet {
 //
 // Preconditions: mask.Size() ==
 // sched.CPUSetSize(t.Kernel().ApplicationCores()).
+//
+// +checklocksexclude:t.mu
+// +checklocksexclude:t.tg.pidns.owner.mu
 func (t *Task) SetCPUMask(mask sched.CPUSet) error {
 	if want := sched.CPUSetSize(t.k.applicationCores); mask.Size() != want {
 		panic(fmt.Sprintf("Invalid CPUSet %v (expected %d bytes)", mask, want))
@@ -411,6 +467,8 @@ func assignCPU(allowed sched.CPUSet, tid ThreadID) (cpu int32) {
 }
 
 // Niceness returns t's niceness.
+//
+// +checklocksexclude:t.mu
 func (t *Task) Niceness() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -418,6 +476,8 @@ func (t *Task) Niceness() int {
 }
 
 // Priority returns t's priority.
+//
+// +checklocksexclude:t.mu
 func (t *Task) Priority() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -425,13 +485,60 @@ func (t *Task) Priority() int {
 }
 
 // SetNiceness sets t's niceness to n.
+// Values outside of [-20, 19] are clamped to fit within the range.
+//
+// +checklocksexclude:t.mu
 func (t *Task) SetNiceness(n int) {
+	if n < -20 {
+		n = -20
+	} else if n > 19 {
+		n = 19
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.niceness = n
 }
 
+// SetIOPrio sets t's ioprio.
+//
+// +checklocksexclude:t.mu
+func (t *Task) SetIOPrio(ioprio int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ioprio = ioprio
+}
+
+// GetIOPrio fetches t's ioprio.
+//
+// +checklocksexclude:t.mu
+func (t *Task) GetIOPrio() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ioprio
+}
+
+// SetScheduler sets t's scheduler.
+//
+// +checklocksexclude:t.mu
+func (t *Task) SetScheduler(scheduler uint) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.scheduler = scheduler
+}
+
+// GetScheduler fetches t's scheduler.
+//
+// +checklocksexclude:t.mu
+func (t *Task) GetScheduler() uint {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.scheduler
+}
+
 // NumaPolicy returns t's current numa policy.
+//
+// +checklocksexclude:t.mu
 func (t *Task) NumaPolicy() (policy linux.NumaPolicy, nodeMask uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -439,6 +546,8 @@ func (t *Task) NumaPolicy() (policy linux.NumaPolicy, nodeMask uint64) {
 }
 
 // SetNumaPolicy sets t's numa policy.
+//
+// +checklocksexclude:t.mu
 func (t *Task) SetNumaPolicy(policy linux.NumaPolicy, nodeMask uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

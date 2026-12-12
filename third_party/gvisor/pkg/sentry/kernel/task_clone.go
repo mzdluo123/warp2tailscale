@@ -20,9 +20,11 @@ import (
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -30,14 +32,29 @@ import (
 )
 
 // SupportedCloneFlags is the bitwise OR of all the supported flags for clone.
-// TODO(b/290826530): Implement CLONE_INTO_CGROUP when cgroups v2 is
-// implemented.
 const SupportedCloneFlags = linux.CLONE_VM | linux.CLONE_FS | linux.CLONE_FILES | linux.CLONE_SYSVSEM |
-	linux.CLONE_THREAD | linux.CLONE_SIGHAND | linux.CLONE_CHILD_SETTID | linux.CLONE_NEWPID |
+	linux.CLONE_THREAD | linux.CLONE_SIGHAND | linux.CLONE_NEWPID |
 	linux.CLONE_CHILD_CLEARTID | linux.CLONE_CHILD_SETTID | linux.CLONE_PARENT |
 	linux.CLONE_PARENT_SETTID | linux.CLONE_SETTLS | linux.CLONE_NEWUSER | linux.CLONE_NEWUTS |
 	linux.CLONE_NEWIPC | linux.CLONE_NEWNET | linux.CLONE_PTRACE | linux.CLONE_UNTRACED |
-	linux.CLONE_IO | linux.CLONE_VFORK | linux.CLONE_DETACHED | linux.CLONE_NEWNS
+	linux.CLONE_IO | linux.CLONE_VFORK | linux.CLONE_DETACHED | linux.CLONE_NEWNS |
+	linux.CLONE_PIDFD | linux.CLONE_CLEAR_SIGHAND | linux.CLONE_INTO_CGROUP |
+	linux.CLONE_NEWCGROUP
+
+func failCloneAfterTaskCreation(nt *Task) {
+	// nt has been visible to the rest of the system since NewTask, so
+	// it may be blocking execve or a group stop, have been notified
+	// for group signal delivery, had children reparented to it, etc.
+	// Thus we can't just drop it on the floor. Instead, instruct the
+	// task goroutine to exit immediately, as quietly as possible.
+	nt.k.tasks.mu.Lock()
+	nt.exitTracerNotified = true
+	nt.exitTracerAcked = true
+	nt.exitParentNotified = true
+	nt.exitParentAcked = true
+	nt.k.tasks.mu.Unlock()
+	nt.runState = (*runExitMain)(nil)
+}
 
 // Clone implements the clone(2) syscall and returns the thread ID of the new
 // task in t's PID namespace. Clone may return both a non-zero thread ID and a
@@ -45,14 +62,26 @@ const SupportedCloneFlags = linux.CLONE_VM | linux.CLONE_FS | linux.CLONE_FILES 
 //
 // Preconditions: The caller must be running Task.doSyscallInvoke on the task
 // goroutine.
+//
+// +checklocksexclude:t.mu
+// +checklocksexclude:t.tg.pidns.owner.mu
+// +checklocksexclude:t.tg.signalHandlers.mu
 func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	if args.Flags&^SupportedCloneFlags != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	if !t.k.Cgroup2FS().EverMounted() && args.Flags&(linux.CLONE_NEWCGROUP|linux.CLONE_INTO_CGROUP) != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 	// Since signal actions may refer to application signal handlers by virtual
 	// address, any set of signal handlers must refer to the same address
 	// space.
 	if args.Flags&(linux.CLONE_SIGHAND|linux.CLONE_VM) == linux.CLONE_SIGHAND {
+		return 0, nil, linuxerr.EINVAL
+	}
+
+	// CLONE_SIGHAND and CLONE_CLEAR_SIGHAND are mutually exclusive.
+	if args.Flags&(linux.CLONE_SIGHAND|linux.CLONE_CLEAR_SIGHAND) == linux.CLONE_SIGHAND|linux.CLONE_CLEAR_SIGHAND {
 		return 0, nil, linuxerr.EINVAL
 	}
 	if args.SetTID != 0 {
@@ -84,6 +113,11 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		return 0, nil, linuxerr.EINVAL
 	}
 
+	// The CLONE_PARENT flag can't be used in clone calls by an init process.
+	if args.Flags&linux.CLONE_PARENT != 0 && t.tg.IsInitIn(t.PIDNamespace()) {
+		return 0, nil, linuxerr.EINVAL
+	}
+
 	// Pull task registers and FPU state, a cloned task will inherit the
 	// state of the current task.
 	if err := t.p.PullFullState(t.MemoryManager().AddressSpace(), t.Arch()); err != nil {
@@ -100,6 +134,8 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	// user_namespaces(7)
 	creds := t.Credentials()
 	userns := creds.UserNamespace
+	cu := cleanup.Make(func() {})
+	defer cu.Clean()
 	if args.Flags&linux.CLONE_NEWUSER != 0 {
 		var err error
 		// "EPERM (since Linux 3.9): CLONE_NEWUSER was specified in flags and
@@ -114,13 +150,16 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		if err != nil {
 			return 0, nil, err
 		}
+		userns.SetInode(nsfs.NewInode(t, t.k.nsfsMount, userns))
+	} else {
+		userns.IncRef()
 	}
-	if args.Flags&(linux.CLONE_NEWPID|linux.CLONE_NEWNET|linux.CLONE_NEWUTS|linux.CLONE_NEWIPC) != 0 && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, userns) {
+	cu.Add(func() {
+		userns.DecRef(t)
+	})
+	if args.Flags&(linux.CLONE_NEWPID|linux.CLONE_NEWNET|linux.CLONE_NEWUTS|linux.CLONE_NEWIPC|linux.CLONE_NEWCGROUP|linux.CLONE_NEWNS) != 0 && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, userns) {
 		return 0, nil, linuxerr.EPERM
 	}
-
-	cu := cleanup.Make(func() {})
-	defer cu.Clean()
 
 	utsns := t.utsns
 	if args.Flags&linux.CLONE_NEWUTS != 0 {
@@ -145,6 +184,20 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	}
 	cu.Add(func() {
 		ipcns.DecRef(t)
+	})
+
+	cgroupns := t.cgroupns
+	if args.Flags&linux.CLONE_NEWCGROUP != 0 {
+		// The new namespace is rooted at the calling task's current cgroup,
+		// even if the child is placed elsewhere via CLONE_INTO_CGROUP. See
+		// Linux's copy_cgroup_ns().
+		cgroupns = newCgroupNamespace(t.Cgroup2(), userns)
+		cgroupns.SetInode(nsfs.NewInode(t, t.k.nsfsMount, cgroupns))
+	} else {
+		cgroupns.IncRef()
+	}
+	cu.Add(func() {
+		cgroupns.DecRef(t)
 	})
 
 	netns := t.netns
@@ -203,8 +256,12 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 
 	mntns := t.mountNamespace
 	if args.Flags&linux.CLONE_NEWNS != 0 {
+		// CLONE_NEWNS forced a private Fork above. checklocks cannot infer
+		// ownership of the returned context before the child is created.
+		root := &fsContext.root // +checklocksignore
+		cwd := &fsContext.cwd   // +checklocksignore
 		var err error
-		mntns, err = t.k.vfs.CloneMountNamespace(t, userns, mntns, &fsContext.root, &fsContext.cwd, t.k)
+		mntns, err = t.k.vfs.CloneMountNamespace(t, userns, mntns, root, cwd, t.k)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -237,10 +294,23 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	if args.Flags&linux.CLONE_THREAD == 0 {
 		sh := t.tg.signalHandlers
 		if args.Flags&linux.CLONE_SIGHAND == 0 {
-			sh = sh.Fork()
+			if args.Flags&linux.CLONE_CLEAR_SIGHAND == 0 {
+				// copy the existing signal handlers
+				sh = sh.Fork()
+			} else {
+				// CLONE_CLEAR_SIGHAND: reset non-SIG_IGN handlers to SIG_DFL
+				sh = sh.Reset()
+			}
 		}
-		tg = t.k.NewThreadGroup(pidns, sh, linux.Signal(args.ExitSignal), tg.limits.GetCopy())
+		termSig := linux.Signal(args.ExitSignal)
+		if args.Flags&linux.CLONE_PARENT != 0 {
+			t.tg.pidns.owner.mu.RLock()
+			termSig = t.tg.terminationSignal
+			t.tg.pidns.owner.mu.RUnlock()
+		}
+		tg = t.k.NewThreadGroup(pidns, sh, termSig, tg.limits.GetCopy())
 		tg.oomScoreAdj = atomicbitops.FromInt32(t.tg.oomScoreAdj.Load())
+		tg.coredumpFilter = atomicbitops.FromUint32(t.tg.coredumpFilter.Load())
 		rseqAddr = t.rseqAddr
 		rseqSignature = t.rseqSignature
 	}
@@ -248,6 +318,10 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	uc := t.userCounters
 	if uc.uid != creds.RealKUID {
 		uc = t.k.GetUserCounters(creds.RealKUID)
+	}
+	childCreds := creds
+	if userns != creds.UserNamespace {
+		childCreds = creds.ForkIntoUserNamespace(userns)
 	}
 
 	cfg := &TaskConfig{
@@ -257,28 +331,35 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		TaskImage:        image,
 		FSContext:        fsContext,
 		FDTable:          fdTable,
-		Credentials:      creds,
+		Credentials:      childCreds,
 		NoNewPrivs:       t.GetNoNewPrivs(),
 		Niceness:         t.Niceness(),
 		NetworkNamespace: netns,
 		AllowedCPUMask:   t.CPUMask(),
 		UTSNamespace:     utsns,
 		IPCNamespace:     ipcns,
+		CgroupNamespace:  cgroupns,
 		MountNamespace:   mntns,
 		RSeqAddr:         rseqAddr,
 		RSeqSignature:    rseqSignature,
 		ContainerID:      t.ContainerID(),
 		UserCounters:     uc,
 		SessionKeyring:   sessionKeyring,
+		Personality:      t.personality.Load(),
 		Origin:           t.Origin,
+		cgroupFD:         args.Cgroup,
+		cloneIntoCgroup:  args.Flags&linux.CLONE_INTO_CGROUP != 0,
 	}
-	if args.Flags&linux.CLONE_THREAD == 0 {
+	if args.Flags&(linux.CLONE_THREAD|linux.CLONE_PARENT) == 0 {
 		cfg.Parent = t
 	} else {
 		cfg.InheritParent = t
 	}
+	if args.Flags&linux.CLONE_PIDFD != 0 {
+		cfg.makePIDFD = true
+	}
 	nt, err := t.tg.pidns.owner.NewTask(t, cfg)
-	// If NewTask succeeds, we transfer references to nt. If NewTask fails, it does
+	// If NewTask succeeds, we transfer references to nt. If cloneNewTask fails, it does
 	// the cleanup for us.
 	cu.Release()
 	if err != nil {
@@ -297,30 +378,47 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		nt.SetSignalStack(t.SignalStack())
 	}
 
-	if userns != creds.UserNamespace {
-		nt.creds.Store(creds.ForkIntoUserNamespace(userns))
-	}
-
 	// This has to happen last, because e.g. ptraceClone may send a SIGSTOP to
 	// nt that it must receive before its task goroutine starts running.
 	tid := nt.k.tasks.Root.IDOfTask(nt)
 	defer nt.Start(tid)
+
+	var pidFD int32 = -1
+	if args.Flags&linux.CLONE_PIDFD != 0 {
+		isThread := args.Flags&linux.CLONE_THREAD != 0
+		vfsfd, err := t.pidFDOpen(nt.pid, isThread, false /*nonblock*/)
+		if err != nil {
+			failCloneAfterTaskCreation(nt)
+			return 0, nil, err
+		}
+		defer vfsfd.DecRef(t)
+
+		fd, err := t.NewFDFrom(0, vfsfd, FDFlags{CloseOnExec: true})
+		if err != nil {
+			failCloneAfterTaskCreation(nt)
+			return 0, nil, err
+		}
+		pidFD = fd
+		if _, err := primitive.CopyInt32Out(t, hostarch.Addr(args.Pidfd), fd); err != nil {
+			failCloneAfterTaskCreation(nt)
+			if oldFile := t.FDTable().Remove(t, fd); oldFile != nil {
+				oldFile.DecRef(t)
+			}
+			return 0, nil, err
+		}
+	}
 
 	if seccheck.Global.Enabled(seccheck.PointClone) {
 		mask, info := getCloneSeccheckInfo(t, nt, args.Flags)
 		if err := seccheck.Global.SentToSinks(func(c seccheck.Sink) error {
 			return c.Clone(t, mask, info)
 		}); err != nil {
-			// nt has been visible to the rest of the system since NewTask, so
-			// it may be blocking execve or a group stop, have been notified
-			// for group signal delivery, had children reparented to it, etc.
-			// Thus we can't just drop it on the floor. Instead, instruct the
-			// task goroutine to exit immediately, as quietly as possible.
-			nt.exitTracerNotified = true
-			nt.exitTracerAcked = true
-			nt.exitParentNotified = true
-			nt.exitParentAcked = true
-			nt.runState = (*runExitMain)(nil)
+			failCloneAfterTaskCreation(nt)
+			if pidFD != -1 {
+				if oldFile := t.FDTable().Remove(t, pidFD); oldFile != nil {
+					oldFile.DecRef(t)
+				}
+			}
 			return 0, nil, err
 		}
 	}
@@ -329,9 +427,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	// be constrained to the same filters and system call ABI as the parent." -
 	// Documentation/prctl/seccomp_filter.txt
 	if ts := t.seccomp.Load(); ts != nil {
-		seccompCopy := ts.copy()
-		seccompCopy.populateCache(nt)
-		nt.seccomp.Store(seccompCopy)
+		nt.seccomp.Store(ts.copy())
 	} else {
 		nt.seccomp.Store(nil)
 	}
@@ -463,100 +559,247 @@ func (r *runSyscallAfterVforkStop) execute(t *Task) taskRunState {
 	return (*runSyscallExit)(nil)
 }
 
-// Setns reassociates thread with the specified namespace.
-func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
-	d, ok := fd.Dentry().Impl().(*kernfs.Dentry)
-	if !ok {
-		return linuxerr.EINVAL
+type namespaceSet struct {
+	childPIDNS *PIDNamespace
+	netNS      *inet.Namespace
+	utsNS      *UTSNamespace
+	ipcNS      *IPCNamespace
+	cgroupNS   *CgroupNamespace
+	mountNS    *vfs.MountNamespace
+	userNS     *auth.UserNamespace
+
+	fsContext *FSContext
+}
+
+func (nss *namespaceSet) release(t *Task) {
+	if nss.childPIDNS != nil {
+		nss.childPIDNS.DecRef(t)
 	}
-	i, ok := d.Inode().(*nsfs.Inode)
-	if !ok {
-		return linuxerr.EINVAL
+	if nss.netNS != nil {
+		nss.netNS.DecRef(t)
+	}
+	if nss.utsNS != nil {
+		nss.utsNS.DecRef(t)
+	}
+	if nss.ipcNS != nil {
+		nss.ipcNS.DecRef(t)
+	}
+	if nss.cgroupNS != nil {
+		nss.cgroupNS.DecRef(t)
+	}
+	if nss.mountNS != nil {
+		nss.mountNS.DecRef(t)
+	}
+	if nss.userNS != nil {
+		nss.userNS.DecRef(t)
 	}
 
-	switch ns := i.Namespace().(type) {
-	case *inet.Namespace:
-		if flags != 0 && flags != linux.CLONE_NEWNET {
-			return linuxerr.EINVAL
-		}
-		if !t.HasCapabilityIn(linux.CAP_SYS_ADMIN, ns.UserNamespace()) || !t.HasSelfCapability(linux.CAP_SYS_ADMIN) {
-			return linuxerr.EPERM
-		}
-		oldNS := t.NetworkNamespace()
-		ns.IncRef()
-		t.mu.Lock()
-		t.netns = ns
-		t.mu.Unlock()
-		oldNS.DecRef(t)
-		return nil
-	case *IPCNamespace:
-		if flags != 0 && flags != linux.CLONE_NEWIPC {
-			return linuxerr.EINVAL
-		}
-		if !t.HasCapabilityIn(linux.CAP_SYS_ADMIN, ns.UserNamespace()) || !t.HasSelfCapability(linux.CAP_SYS_ADMIN) {
-			return linuxerr.EPERM
-		}
-		oldNS := t.IPCNamespace()
-		ns.IncRef()
-		t.mu.Lock()
-		t.ipcns = ns
-		t.mu.Unlock()
-		oldNS.DecRef(t)
-		return nil
-	case *vfs.MountNamespace:
-		if flags != 0 && flags != linux.CLONE_NEWNS {
-			return linuxerr.EINVAL
-		}
-		if !t.HasCapabilityIn(linux.CAP_SYS_ADMIN, ns.Owner) || !t.HasSelfCapability(linux.CAP_SYS_CHROOT) || !t.HasSelfCapability(linux.CAP_SYS_ADMIN) {
-			return linuxerr.EPERM
-		}
-		oldFSContext := t.FSContext()
-		// The current task has to be an exclusive owner of its fs context.
-		if oldFSContext.ReadRefs() != 1 {
-			return linuxerr.EINVAL
-		}
-		fsContext := oldFSContext.Fork()
-		fsContext.root.DecRef(t)
-		fsContext.cwd.DecRef(t)
-		vd := ns.Root(t)
-		fsContext.root = vd
-		vd.IncRef()
-		fsContext.cwd = vd
+	if nss.fsContext != nil {
+		nss.fsContext.DecRef(t)
+	}
+}
 
-		oldNS := t.mountNamespace
-		ns.IncRef()
-		t.mu.Lock()
-		t.mountNamespace = ns
-		t.fsContext.Store(fsContext)
-		t.mu.Unlock()
-		oldNS.DecRef(t)
-		oldFSContext.DecRef(t)
-		return nil
-	case *UTSNamespace:
-		if flags != 0 && flags != linux.CLONE_NEWUTS {
-			return linuxerr.EINVAL
+// +checklocksexclude:target.mu
+func (nss *namespaceSet) initFromTask(t *Task, target *Task, flags int32) error {
+	supported := uint32(linux.CLONE_NEWPID | linux.CLONE_NEWNET | linux.CLONE_NEWUTS | linux.CLONE_NEWIPC | linux.CLONE_NEWNS | linux.CLONE_NEWUSER)
+	if target.k.Cgroup2FS().EverMounted() {
+		supported |= linux.CLONE_NEWCGROUP
+	}
+	if (uint32(flags) & ^supported) != 0 || flags == 0 {
+		return linuxerr.EINVAL
+	}
+	if !t.CanTrace(target, false) {
+		return linuxerr.EPERM
+	}
+
+	if flags&linux.CLONE_NEWPID != 0 {
+		nss.childPIDNS = target.tg.pidns
+		if nss.childPIDNS == nil {
+			return linuxerr.ESRCH
 		}
-		if !t.HasCapabilityIn(linux.CAP_SYS_ADMIN, ns.UserNamespace()) || !t.HasSelfCapability(linux.CAP_SYS_ADMIN) {
-			return linuxerr.EPERM
+		// We need to lock the TaskSet mutex to avoid racing with a dying target tg: if we lose
+		// that race, we might end up resuscitating a dead pidns (we'd actually end up panicking
+		// the refcounting code). Namespaces other than the pidns kind are cleared for an exiting task.
+		// A more fundamental difference is that all but the pidns reside in the struct Task, whereas
+		// a pidns resides in the struct ThreadGroup and is immutable and never cleared.
+		target.tg.pidns.owner.mu.RLock()
+		if target.ExitState() >= TaskExitInitiated {
+			nss.childPIDNS = nil
+			target.tg.pidns.owner.mu.RUnlock()
+			return linuxerr.ESRCH
 		}
-		oldNS := t.UTSNamespace()
-		ns.IncRef()
-		t.mu.Lock()
-		t.utsns = ns
-		t.mu.Unlock()
-		oldNS.DecRef(t)
-		return nil
+		nss.childPIDNS.IncRef()
+		target.tg.pidns.owner.mu.RUnlock()
+	}
+
+	target.mu.Lock()
+	defer target.mu.Unlock()
+
+	if flags&linux.CLONE_NEWUSER != 0 {
+		// User namespaces are stored in credentials, which outlive the other
+		// namespace fields cleared during task exit.
+		if target.ExitState() >= TaskExitInitiated {
+			return linuxerr.ESRCH
+		}
+		nss.userNS = target.Credentials().UserNamespace
+		nss.userNS.IncRef()
+	}
+	if flags&linux.CLONE_NEWNET != 0 {
+		nss.netNS = target.netns
+		if nss.netNS == nil {
+			return linuxerr.ESRCH
+		}
+		nss.netNS.IncRef()
+	}
+	if flags&linux.CLONE_NEWUTS != 0 {
+		nss.utsNS = target.utsns
+		if nss.utsNS == nil {
+			return linuxerr.ESRCH
+		}
+		nss.utsNS.IncRef()
+	}
+	if flags&linux.CLONE_NEWIPC != 0 {
+		nss.ipcNS = target.ipcns
+		if nss.ipcNS == nil {
+			return linuxerr.ESRCH
+		}
+		nss.ipcNS.IncRef()
+	}
+	if flags&linux.CLONE_NEWCGROUP != 0 {
+		nss.cgroupNS = target.cgroupns
+		if nss.cgroupNS == nil {
+			return linuxerr.ESRCH
+		}
+		nss.cgroupNS.IncRef()
+	}
+	if flags&linux.CLONE_NEWNS != 0 {
+		nss.mountNS = target.mountNamespace
+		if nss.mountNS == nil {
+			return linuxerr.ESRCH
+		}
+		nss.mountNS.IncRef()
+	}
+
+	return nil
+}
+
+func (nss *namespaceSet) initFromNS(ns vfs.Namespace, flags int32) error {
+	switch ns := ns.(type) {
 	case *PIDNamespace:
 		if flags != 0 && flags != linux.CLONE_NEWPID {
 			return linuxerr.EINVAL
 		}
-		if !t.HasCapabilityIn(linux.CAP_SYS_ADMIN, ns.UserNamespace()) || !t.HasSelfCapability(linux.CAP_SYS_ADMIN) {
+		nss.childPIDNS = ns
+		ns.IncRef()
+	case *inet.Namespace:
+		if flags != 0 && flags != linux.CLONE_NEWNET {
+			return linuxerr.EINVAL
+		}
+		nss.netNS = ns
+		ns.IncRef()
+	case *UTSNamespace:
+		if flags != 0 && flags != linux.CLONE_NEWUTS {
+			return linuxerr.EINVAL
+		}
+		nss.utsNS = ns
+		ns.IncRef()
+	case *IPCNamespace:
+		if flags != 0 && flags != linux.CLONE_NEWIPC {
+			return linuxerr.EINVAL
+		}
+		nss.ipcNS = ns
+		ns.IncRef()
+	case *CgroupNamespace:
+		if flags != 0 && flags != linux.CLONE_NEWCGROUP {
+			return linuxerr.EINVAL
+		}
+		nss.cgroupNS = ns
+		ns.IncRef()
+	case *vfs.MountNamespace:
+		if flags != 0 && flags != linux.CLONE_NEWNS {
+			return linuxerr.EINVAL
+		}
+		nss.mountNS = ns
+		ns.IncRef()
+	case *auth.UserNamespace:
+		if flags != 0 && flags != linux.CLONE_NEWUSER {
+			return linuxerr.EINVAL
+		}
+		nss.userNS = ns
+		ns.IncRef()
+	default:
+		return linuxerr.EINVAL
+	}
+
+	return nil
+}
+
+// Setns reassociates task t with the specified namespace(s).
+//
+// If fd is a pidfd, callers must not hold the referenced task's mutex.
+// checklocks cannot name that task through fd.
+func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
+	if !t.k.Cgroup2FS().EverMounted() && flags&linux.CLONE_NEWCGROUP != 0 {
+		return linuxerr.EINVAL
+	}
+	var nss namespaceSet
+	defer nss.release(t)
+
+	target, err := PIDFDTask(fd)
+	switch err {
+	case nil:
+		// fd is a pidfd pointing to a healthy task.
+		if err := nss.initFromTask(t, target, flags); err != nil {
+			return err
+		}
+	case linuxerr.EBADF:
+		// fd is not a pidfd, try treating it as an nsfd.
+		d, ok := fd.Dentry().Impl().(*kernfs.Dentry)
+		if !ok {
+			return linuxerr.EINVAL // Linux returns EINVAL in this case.
+		}
+		i, ok := d.Inode().(*nsfs.Inode)
+		if !ok {
+			return linuxerr.EINVAL // Linux returns EINVAL in this case.
+		}
+		if _, ok := i.Namespace().(*CgroupNamespace); ok && !t.k.Cgroup2FS().EverMounted() {
+			return linuxerr.EINVAL
+		}
+		if err := nss.initFromNS(i.Namespace(), flags); err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+
+	creds := t.Credentials()
+	checkCreds := creds
+	if nss.userNS != nil {
+		if nss.userNS == creds.UserNamespace {
+			return linuxerr.EINVAL
+		}
+		t.tg.signalHandlers.mu.Lock()
+		if t.tg.tasksCount != 1 {
+			t.tg.signalHandlers.mu.Unlock()
+			return linuxerr.EINVAL
+		}
+		t.tg.signalHandlers.mu.Unlock()
+		if t.FSContext().ReadRefs() != 1 {
+			return linuxerr.EINVAL
+		}
+		if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, nss.userNS) {
 			return linuxerr.EPERM
 		}
+		checkCreds = creds.ForkIntoUserNamespace(nss.userNS)
+	}
 
+	if nss.childPIDNS != nil {
+		if !checkCreds.HasCapabilityIn(linux.CAP_SYS_ADMIN, nss.childPIDNS.UserNamespace()) || !checkCreds.HasSelfCapability(linux.CAP_SYS_ADMIN) {
+			return linuxerr.EPERM
+		}
 		// Allow setting the current or a child pid namespace.
 		current := t.PIDNamespace()
-		ancestor := ns
+		ancestor := nss.childPIDNS
 		for ; ancestor != nil; ancestor = ancestor.parent {
 			if ancestor == current {
 				break
@@ -565,19 +808,84 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 		if ancestor == nil {
 			return linuxerr.EINVAL
 		}
-
-		oldNS := t.childPIDNamespace
-		ns.IncRef()
-		t.mu.Lock()
-		t.childPIDNamespace = ns
-		t.mu.Unlock()
-		if oldNS != nil {
-			oldNS.DecRef(t)
-		}
-		return nil
-	default:
-		return linuxerr.EINVAL
 	}
+
+	if nss.netNS != nil {
+		if !checkCreds.HasCapabilityIn(linux.CAP_SYS_ADMIN, nss.netNS.UserNamespace()) || !checkCreds.HasSelfCapability(linux.CAP_SYS_ADMIN) {
+			return linuxerr.EPERM
+		}
+	}
+
+	if nss.utsNS != nil {
+		if !checkCreds.HasCapabilityIn(linux.CAP_SYS_ADMIN, nss.utsNS.UserNamespace()) || !checkCreds.HasSelfCapability(linux.CAP_SYS_ADMIN) {
+			return linuxerr.EPERM
+		}
+	}
+
+	if nss.ipcNS != nil {
+		if !checkCreds.HasCapabilityIn(linux.CAP_SYS_ADMIN, nss.ipcNS.UserNamespace()) || !checkCreds.HasSelfCapability(linux.CAP_SYS_ADMIN) {
+			return linuxerr.EPERM
+		}
+	}
+
+	if nss.cgroupNS != nil {
+		if !checkCreds.HasCapabilityIn(linux.CAP_SYS_ADMIN, nss.cgroupNS.UserNamespace()) || !checkCreds.HasSelfCapability(linux.CAP_SYS_ADMIN) {
+			return linuxerr.EPERM
+		}
+	}
+
+	if nss.mountNS != nil {
+		if !checkCreds.HasCapabilityIn(linux.CAP_SYS_ADMIN, nss.mountNS.UserNamespace()) || !checkCreds.HasSelfCapability(linux.CAP_SYS_CHROOT) || !checkCreds.HasSelfCapability(linux.CAP_SYS_ADMIN) {
+			return linuxerr.EPERM
+		}
+		oldFSContext := t.FSContext()
+		// The current task has to be an exclusive owner of its fs context.
+		if oldFSContext.ReadRefs() != 1 {
+			return linuxerr.EINVAL
+		}
+		nss.fsContext = oldFSContext.Fork()
+		// This Fork remains private until the namespace swap below.
+		// checklocks cannot infer ownership of the returned context.
+		oldRoot := nss.fsContext.root // +checklocksignore
+		oldCwd := nss.fsContext.cwd   // +checklocksignore
+		oldRoot.DecRef(t)
+		oldCwd.DecRef(t)
+		vd := nss.mountNS.Root(t)
+		nss.fsContext.root = vd // +checklocksignore
+		vd.IncRef()
+		nss.fsContext.cwd = vd // +checklocksignore
+	}
+
+	// Swap to new namespaces.
+	// Store replaced resources in nss so that they're cleaned up by the deferred function.
+	t.mu.Lock()
+	if nss.userNS != nil {
+		t.creds.Store(checkCreds)
+		nss.userNS = creds.UserNamespace
+	}
+	if nss.childPIDNS != nil {
+		t.childPIDNamespace, nss.childPIDNS = nss.childPIDNS, t.childPIDNamespace
+	}
+	if nss.netNS != nil {
+		t.netns, nss.netNS = nss.netNS, t.netns
+	}
+	if nss.utsNS != nil {
+		t.utsns, nss.utsNS = nss.utsNS, t.utsns
+	}
+	if nss.ipcNS != nil {
+		t.ipcns, nss.ipcNS = nss.ipcNS, t.ipcns
+	}
+	if nss.cgroupNS != nil {
+		t.cgroupns, nss.cgroupNS = nss.cgroupNS, t.cgroupns
+	}
+	if nss.mountNS != nil {
+		t.mountNamespace, nss.mountNS = nss.mountNS, t.mountNamespace
+		tmp := t.FSContext()
+		t.fsContext.Store(nss.fsContext)
+		nss.fsContext = tmp
+	}
+	t.mu.Unlock()
+	return nil
 }
 
 // Unshare changes the set of resources t shares with other tasks, as specified
@@ -608,6 +916,9 @@ func (t *Task) Unshare(flags int32) error {
 	if flags&(linux.CLONE_VM|linux.CLONE_SIGHAND) != 0 {
 		return linuxerr.EINVAL
 	}
+	if !t.k.Cgroup2FS().EverMounted() && flags&linux.CLONE_NEWCGROUP != 0 {
+		return linuxerr.EINVAL
+	}
 	if flags&linux.CLONE_THREAD != 0 {
 		t.tg.signalHandlers.mu.Lock()
 		if t.tg.tasksCount != 1 {
@@ -621,22 +932,32 @@ func (t *Task) Unshare(flags int32) error {
 
 	// Prepare new execution context.
 	creds := t.Credentials()
+	originalUserNS := creds.UserNamespace
 	var (
-		newFSContext  *FSContext
-		newFDTable    *FDTable
-		newCreds      bool
-		newChildPIDNS *PIDNamespace
-		newNetNS      *inet.Namespace
-		newUTSNS      *UTSNamespace
-		newIPCNS      *IPCNamespace
-		newMountNS    *vfs.MountNamespace
+		newFSContext          *FSContext
+		oldFSContextToDestroy *FSContext
+		newFDTable            *FDTable
+		newCreds              bool
+		newUserNS             *auth.UserNamespace
+		newChildPIDNS         *PIDNamespace
+		newNetNS              *inet.Namespace
+		newUTSNS              *UTSNamespace
+		newIPCNS              *IPCNamespace
+		newCgroupNS           *CgroupNamespace
+		newMountNS            *vfs.MountNamespace
 	)
 	defer func() {
 		if newFSContext != nil {
-			newFSContext.destroy(t)
+			newFSContext.DecRef(t)
+		}
+		if oldFSContextToDestroy != nil {
+			oldFSContextToDestroy.destroy(t)
 		}
 		if newFDTable != nil {
 			newFDTable.DecRef(t)
+		}
+		if newUserNS != nil {
+			newUserNS.DecRef(t)
 		}
 		if newNetNS != nil {
 			newNetNS.DecRef(t)
@@ -646,6 +967,9 @@ func (t *Task) Unshare(flags int32) error {
 		}
 		if newIPCNS != nil {
 			newIPCNS.DecRef(t)
+		}
+		if newCgroupNS != nil {
+			newCgroupNS.DecRef(t)
 		}
 		if newMountNS != nil {
 			newMountNS.DecRef(t)
@@ -662,14 +986,15 @@ func (t *Task) Unshare(flags int32) error {
 			return linuxerr.EPERM
 		}
 		var err error
-		newUserNS, err := creds.NewChildUserNamespace()
+		newUserNS, err = creds.NewChildUserNamespace()
 		if err != nil {
 			return err
 		}
+		newUserNS.SetInode(nsfs.NewInode(t, t.k.nsfsMount, newUserNS))
 		creds = t.Credentials().ForkIntoUserNamespace(newUserNS)
 		newCreds = true
 	}
-	if flags&(linux.CLONE_NEWPID|linux.CLONE_NEWNET|linux.CLONE_NEWUTS|linux.CLONE_NEWIPC|linux.CLONE_NEWNS) != 0 {
+	if flags&(linux.CLONE_NEWPID|linux.CLONE_NEWNET|linux.CLONE_NEWUTS|linux.CLONE_NEWIPC|linux.CLONE_NEWCGROUP|linux.CLONE_NEWNS) != 0 {
 		if !creds.HasSelfCapability(linux.CAP_SYS_ADMIN) {
 			return linuxerr.EPERM
 		}
@@ -690,13 +1015,17 @@ func (t *Task) Unshare(flags int32) error {
 		newIPCNS.InitPosixQueues(t, t.k.VFS(), creds)
 		newIPCNS.SetInode(nsfs.NewInode(t, t.k.nsfsMount, newIPCNS))
 	}
+	if flags&linux.CLONE_NEWCGROUP != 0 {
+		newCgroupNS = newCgroupNamespace(t.Cgroup2(), creds.UserNamespace)
+		newCgroupNS.SetInode(nsfs.NewInode(t, t.k.nsfsMount, newCgroupNS))
+	}
 	if flags&linux.CLONE_NEWNS != 0 {
-		fsContext := newFSContext
-		if fsContext == nil {
-			fsContext = t.FSContext()
-		}
+		// CLONE_NEWNS forced a private Fork above, not published until
+		// unshareFromTask below. checklocks cannot infer that ownership.
+		root := &newFSContext.root // +checklocksignore
+		cwd := &newFSContext.cwd   // +checklocksignore
 		var err error
-		newMountNS, err = t.k.vfs.CloneMountNamespace(t, creds.UserNamespace, t.mountNamespace, &fsContext.root, &fsContext.cwd, t.k)
+		newMountNS, err = t.k.vfs.CloneMountNamespace(t, creds.UserNamespace, t.mountNamespace, root, cwd, t.k)
 		if err != nil {
 			return err
 		}
@@ -704,20 +1033,22 @@ func (t *Task) Unshare(flags int32) error {
 
 	// Switch to new execution context. Store replaced resources in new* so
 	// that they're cleaned up by the deferred function.
-	if newCreds {
-		t.creds.Store(creds)
-	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if newCreds {
+		t.creds.Store(creds)
+		newUserNS = originalUserNS
+	}
 	if newFSContext != nil {
 		oldFSContext := t.FSContext()
-		// unshareFromTask() lowers the old fs context's ref count, but its for us to
-		// destroy it if there are no other references.
+		// unshareFromTask() lowers the old fs context's ref count, but it's
+		// for us to destroy it if there are no other references.
 		if oldFSContext.unshareFromTask(t, newFSContext) {
-			newFSContext = oldFSContext
-		} else {
-			newFSContext = nil
+			oldFSContextToDestroy = oldFSContext
 		}
+		// newFSContext is now installed into the task.
+		// Clear it so the deferred cleanup doesn't decref it.
+		newFSContext = nil
 	}
 	if newFDTable != nil {
 		t.fdTable, newFDTable = newFDTable, t.fdTable
@@ -733,6 +1064,9 @@ func (t *Task) Unshare(flags int32) error {
 	}
 	if newIPCNS != nil {
 		t.ipcns, newIPCNS = newIPCNS, t.ipcns
+	}
+	if newCgroupNS != nil {
+		t.cgroupns, newCgroupNS = newCgroupNS, t.cgroupns
 	}
 	if newMountNS != nil {
 		t.mountNamespace, newMountNS = newMountNS, t.mountNamespace

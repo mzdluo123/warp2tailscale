@@ -1,31 +1,35 @@
 package handshake
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
 	"crypto/tls"
 	"fmt"
 	"testing"
 
 	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/quic-go/quic-go/internal/qerr"
 
 	"github.com/stretchr/testify/require"
 )
 
 func getSealerAndOpener(t *testing.T, cs cipherSuite, v protocol.Version) (LongHeaderSealer, LongHeaderOpener) {
 	t.Helper()
-	key := make([]byte, 16)
+	trafficSecret := make([]byte, cs.Hash.Size())
 	hpKey := make([]byte, 16)
-	rand.Read(key)
+	rand.Read(trafficSecret)
 	rand.Read(hpKey)
-	block, err := aes.NewCipher(key)
-	require.NoError(t, err)
-	aead, err := cipher.NewGCM(block)
-	require.NoError(t, err)
+	aead := createAEAD(cs, trafficSecret, v)
+	return newLongHeaderSealer(aead, newHeaderProtector(cs, hpKey, true, v)),
+		newLongHeaderOpener(aead, newHeaderProtector(cs, hpKey, true, v))
+}
 
-	return newLongHeaderSealer(&xorNonceAEAD{aead: aead}, newHeaderProtector(cs, hpKey, true, v)),
-		newLongHeaderOpener(&xorNonceAEAD{aead: aead}, newHeaderProtector(cs, hpKey, true, v))
+func TestLongHeaderAEADLimitReached(t *testing.T) {
+	_, opener := getSealerAndOpener(t, getCipherSuite(tls.TLS_AES_128_GCM_SHA256), protocol.Version1)
+	opener.(*longHeaderOpener).invalidPackets = protocol.InvalidPacketLimitLongHeader - 2
+	_, err := opener.Open(nil, []byte("foobar"), 1, []byte("ad"))
+	require.ErrorIs(t, err, ErrDecryptionFailed)
+	_, err = opener.Open(nil, []byte("foobar"), 2, []byte("ad"))
+	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached})
 }
 
 func TestEncryptAndDecryptMessage(t *testing.T) {
@@ -44,31 +48,14 @@ func TestEncryptAndDecryptMessage(t *testing.T) {
 
 				// incorrect associated data
 				_, err = opener.Open(nil, encrypted, 0x1337, []byte("wrong ad"))
-				require.Equal(t, ErrDecryptionFailed, err)
+				require.ErrorIs(t, err, ErrDecryptionFailed)
 
 				// incorrect packet number
 				_, err = opener.Open(nil, encrypted, 0x42, ad)
-				require.Equal(t, ErrDecryptionFailed, err)
+				require.ErrorIs(t, err, ErrDecryptionFailed)
 			})
 		}
 	}
-}
-
-func TestDecodePacketNumber(t *testing.T) {
-	msg := []byte("Lorem ipsum dolor sit amet")
-	ad := []byte("Donec in velit neque.")
-
-	sealer, opener := getSealerAndOpener(t, getCipherSuite(tls.TLS_AES_128_GCM_SHA256), protocol.Version1)
-	encrypted := sealer.Seal(nil, msg, 0x1337, ad)
-
-	// can't decode the packet number if encryption failed
-	_, err := opener.Open(nil, encrypted[:len(encrypted)-1], 0x1337, ad)
-	require.Error(t, err)
-	require.Equal(t, protocol.PacketNumber(0x38), opener.DecodePacketNumber(0x38, protocol.PacketNumberLen1))
-
-	_, err = opener.Open(nil, encrypted, 0x1337, ad)
-	require.NoError(t, err)
-	require.Equal(t, protocol.PacketNumber(0x1338), opener.DecodePacketNumber(0x38, protocol.PacketNumberLen1))
 }
 
 func TestEncryptAndDecryptHeader(t *testing.T) {
@@ -87,7 +74,7 @@ func testEncryptAndDecryptHeader(t *testing.T, cs cipherSuite, v protocol.Versio
 	sealer, opener := getSealerAndOpener(t, cs, v)
 	var lastFourBitsDifferent int
 
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		sample := make([]byte, 16)
 		rand.Read(sample)
 		header := []byte{0xb5, 1, 2, 3, 4, 5, 6, 7, 8, 0xde, 0xad, 0xbe, 0xef}

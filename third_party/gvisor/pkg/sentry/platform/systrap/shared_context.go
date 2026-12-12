@@ -85,6 +85,9 @@ const (
 func (s *subprocess) getSharedContext() (*sharedContext, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.dead.Load() {
+		return nil, errDeadSubprocess
+	}
 
 	id, ok := s.threadContextPool.Get()
 	if !ok {
@@ -121,40 +124,52 @@ func (sc *sharedContext) isActiveInSubprocess(s *subprocess) bool {
 	return sc.subprocess == s
 }
 
-// NotifyInterrupt implements interrupt.Receiver.NotifyInterrupt.
-func (sc *sharedContext) NotifyInterrupt() {
+func (sc *sharedContext) interruptStub() (*thread, error) {
+	if sc.subprocess.dead.Load() {
+		return nil, errDeadSubprocess
+	}
 	// If this context is not being worked on right now we need to mark it as
 	// interrupted so the next executor does not start working on it.
 	atomic.StoreUint32(&sc.shared.Interrupt, 1)
-	if sc.threadID() == invalidThreadID {
-		return
+	// Read ThreadID exactly once to avoid TOCTOU — the guest can modify
+	// shared memory between reads.
+	threadID := atomic.LoadUint32(&sc.shared.ThreadID)
+	if threadID == invalidThreadID {
+		return nil, errNoStubThread
 	}
 	s := sc.subprocess
-	s.sysmsgThreadsMu.Lock()
-	defer s.sysmsgThreadsMu.Unlock()
-
-	threadID := atomic.LoadUint32(&sc.shared.ThreadID)
+	s.sysmsgThreadsMu.RLock()
+	defer s.sysmsgThreadsMu.RUnlock()
 	sysmsgThread, ok := s.sysmsgThreads[threadID]
 	if !ok {
 		// This is either an invalidThreadID or another garbage value; either way we
 		// don't know which thread to interrupt; best we can do is mark the context.
-		return
+		return nil, errNoStubThread
 	}
 
 	t := sysmsgThread.thread
-	if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(t.tgid), uintptr(t.tid), uintptr(platform.SignalInterrupt)); e != 0 {
-		if e == unix.ESRCH { // Stub thread already killed?
-			s.dead.Store(true)
-			if !sc.shared.State.CompareAndSwap(sysmsg.ContextStateNone, sysmsg.ContextStateUnexpectedDeath) {
-				s.syscallThread.thread.Warningf("failed to set context state to ContextStateUnexpectedDeath; context state was %v", sc.state())
-			}
-			s.syscallThreadMu.Lock()
-			defer s.syscallThreadMu.Unlock()
-			s.syscallThread.thread.Warningf("Cannot interrupt stub thread %sas it no longer exists; killing syscall thread.", *t.loadLogPrefix())
-			s.syscallThread.thread.kill()
-		} else {
-			panic(fmt.Sprintf("failed to interrupt the child process %d: %v", t.tid, e))
-		}
+	errno := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(t.tgid), uintptr(t.tid), uintptr(platform.SignalInterrupt))
+	switch errno {
+	case 0:
+		return t, nil
+	case unix.ESRCH:
+		return t, errStubThreadGone
+	default:
+		panic(fmt.Sprintf("failed to interrupt the child process %d: %v", t.tid, errno))
+	}
+}
+
+// killSubprocess marks the subprocess dead and kills its syscall thread.
+func (sc *sharedContext) killSubprocess() {
+	sc.subprocess.kill()
+}
+
+// NotifyInterrupt implements interrupt.Receiver.NotifyInterrupt.
+func (sc *sharedContext) NotifyInterrupt() {
+	t, err := sc.interruptStub()
+	if err == errStubThreadGone {
+		sc.subprocess.syscallThread.thread.Warningf("Cannot interrupt stub thread %sas it no longer exists; killing syscall thread.", *t.loadLogPrefix())
+		sc.killSubprocess()
 	}
 }
 
@@ -232,46 +247,100 @@ func (sc *sharedContext) resetLatencyMeasures() {
 }
 
 const (
-	contextPreemptTimeoutNsec = 10 * 1000 * 1000 // 10ms
-	contextCheckupTimeoutSec  = 5
-	stuckContextTimeout       = 30 * time.Second
+	contextPreemptTimeout = 10 * time.Millisecond
+	contextCheckupTimeout = 5 * time.Second
+	stuckContextTimeout   = 30 * time.Second
+	hostStallThreshold    = time.Second
 )
 
-var errDeadSubprocess = fmt.Errorf("subprocess died")
+var (
+	errDeadSubprocess        = fmt.Errorf("subprocess died")
+	errDeadSubprocessContext = &platform.ContextError{
+		Err:   errDeadSubprocess,
+		Errno: unix.ECHILD,
+	}
+	errNoStubThread   = fmt.Errorf("no stub thread to interrupt")
+	errStubThreadGone = fmt.Errorf("stub thread does not exist")
+	errStuckContext   = fmt.Errorf("systrap context is stuck")
+)
 
 func (sc *sharedContext) sleepOnState(state sysmsg.ContextState) error {
-	timeout := unix.Timespec{
-		Sec:  0,
-		Nsec: contextPreemptTimeoutNsec,
+	err := sc.sleepOnStateWithTimeout(state, stuckContextTimeout, contextCheckupTimeout)
+	switch err {
+	case errStuckContext:
+		log.TracebackAll(fmt.Sprintf("Systrap context is stuck; killing its subprocess. ThreadContext: %v", sc))
+		sc.killSubprocess()
+		return errDeadSubprocess
+	case errStubThreadGone, errNoStubThread:
+		log.Warningf("Stub thread no longer exists; killing subprocess. ThreadContext: %v", sc)
+		sc.killSubprocess()
+		return errDeadSubprocess
 	}
-	sentInterruptOnce := false
-	deadline := time.Now().Add(stuckContextTimeout)
+	return err
+}
+
+func (sc *sharedContext) sleepOnStateWithTimeout(state sysmsg.ContextState, stuckTimeout, checkupTimeout time.Duration) error {
+	sleep := contextPreemptTimeout
+	timeout := unix.NsecToTimespec(sleep.Nanoseconds())
+	interruptsSent := 0
+	var now, deadline time.Time
 	for sc.state() == state {
+		if sc.subprocess.dead.Load() {
+			return errDeadSubprocess
+		}
 		errno := sc.shared.SleepOnState(state, &timeout)
+		if errno == 0 && sc.state() != state {
+			return nil
+		}
+		if errno != 0 && errno != unix.ETIMEDOUT {
+			panic(fmt.Sprintf("error waiting for state: %v", errno))
+		}
+		// The clock is read only on wakeups that do not end the wait, so
+		// the stuck timeout starts at the first such wakeup.
+		prev := now
+		now = time.Now()
+		if prev.IsZero() {
+			deadline = now.Add(stuckTimeout)
+		} else if stall := now.Sub(prev) - sleep; stall > hostStallThreshold {
+			// Give the stub threads at least one checkup interval to
+			// respond once the sandbox runs again.
+			deadline = deadline.Add(stall)
+			if checkupDeadline := now.Add(checkupTimeout); checkupDeadline.After(deadline) {
+				deadline = checkupDeadline
+			}
+		}
 		if errno == 0 {
 			continue
-		}
-		if errno != unix.ETIMEDOUT {
-			panic(fmt.Sprintf("error waiting for state: %v", errno))
 		}
 		if !sc.subprocess.alive() {
 			return errDeadSubprocess
 		}
-		if time.Now().After(deadline) {
-			log.Warningf("Systrap task goroutine has been waiting on ThreadContext.State futex too long. ThreadContext: %v", sc)
+		if interruptsSent > 0 && now.After(deadline) {
+			// The context can recover between the futex timeout and here.
+			if sc.state() != state {
+				return nil
+			}
+			return errStuckContext
 		}
-		if sentInterruptOnce {
-			log.Warningf("The context is still running: %v", sc)
-			continue
-		}
-
 		if !sc.isAcked() || sc.subprocess.contextQueue.isEmpty() {
 			continue
 		}
-		sc.NotifyInterrupt()
-		sentInterruptOnce = true
-		timeout.Sec = contextCheckupTimeoutSec
-		timeout.Nsec = 0
+		if _, err := sc.interruptStub(); err != nil {
+			if sc.state() != state {
+				return nil
+			}
+			return err
+		}
+		if interruptsSent == 0 {
+			// Guarantee a full checkup interval if the first interrupt was
+			// sent close to the deadline.
+			if checkupDeadline := now.Add(checkupTimeout); checkupDeadline.After(deadline) {
+				deadline = checkupDeadline
+			}
+			sleep = checkupTimeout
+			timeout = unix.NsecToTimespec(sleep.Nanoseconds())
+		}
+		interruptsSent++
 	}
 	return nil
 }
@@ -295,18 +364,54 @@ type fastPathDispatcher struct {
 var dispatcher fastPathDispatcher
 
 const (
-	// deepSleepTimeout is the timeout after which both stub threads and the
-	// dispatcher consider whether to stop polling. They need to have elapsed
-	// this timeout twice in a row in order to stop, so the actual timeout
-	// can be considered to be (deepSleepTimeout*2). Falling asleep after two
-	// shorter timeouts instead of one long timeout is done in order to
-	// mitigate the effects of rdtsc inaccuracies.
+	// deepSleepTimeoutNS is the wall-clock duration after which both stub
+	// threads and the dispatcher consider whether to stop polling. They need to
+	// have elapsed this timeout twice in a row in order to stop, so the actual
+	// timeout can be considered to be (deepSleepTimeoutNS*2). Falling asleep
+	// after two shorter timeouts instead of one long timeout is done in order to
+	// mitigate the effects of cputicks() inaccuracies.
 	//
-	// The value is 20µs for 2GHz CPU. 40µs matches the sentry<->stub
+	// 20µs deep sleep means 40µs round trip, which matches the sentry<->stub
 	// round trip in the pure deep sleep case.
-	deepSleepTimeout = uint64(40000)
-	handshakeTimeout = uint64(1000)
+	deepSleepTimeoutNS = uint64(20000)
+
+	// handshakeTimeoutNS is the wall-clock duration after which the dispatcher
+	// kicks a stub thread that hasn't acknowledged a context yet.
+	handshakeTimeoutNS = uint64(500)
 )
+
+// deepSleepTimeout and handshakeTimeout are the deepSleepTimeoutNS and
+// handshakeTimeoutNS durations expressed in cputicks() units (the values
+// returned by the architecture's cycle counter: RDTSC on amd64, CNTVCT_EL0 on
+// arm64).
+//
+// They are zero until initSleepTimeouts() computes them, which happens before
+// any stub thread is created.
+//
+// The conversion is per-architecture because cputicks() advances at a
+// platform-specific fixed rate, unrelated to the CPU clock and not an
+// instruction/cycle counter: a ~GHz reference rate for the invariant TSC on
+// amd64, and CNTFRQ_EL0 for CNTVCT_EL0 on arm64, which varies widely across
+// parts -- from tens of MHz up to ~1GHz on newer cores. A single fixed tick
+// count therefore cannot express the same duration across platforms.
+var (
+	deepSleepTimeout uint64
+	handshakeTimeout uint64
+)
+
+// initSleepTimeouts converts deepSleepTimeoutNS and handshakeTimeoutNS from
+// wall-clock durations into cputicks() units using the measured frequency of
+// the cputicks() counter. It must be called once before any stub thread is
+// created.
+func initSleepTimeouts() {
+	// cputicksFreq() always returns a non-zero, arch-appropriate frequency:
+	// there is no meaningful cross-platform default, so each architecture is
+	// responsible for its own fallback.
+	freq := cputicksFreq()
+	const nsPerSec = uint64(1000000000)
+	deepSleepTimeout = max(1, freq*deepSleepTimeoutNS/nsPerSec)
+	handshakeTimeout = max(1, freq*handshakeTimeoutNS/nsPerSec)
+}
 
 // loop is processing contexts in the queue. Only one instance of it can be
 // running, because it has exclusive access to the list.

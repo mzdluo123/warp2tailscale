@@ -55,8 +55,8 @@ func (h *hierarchy) beforeSave() {}
 // +checklocksignore
 func (h *hierarchy) StateSave(stateSinkObject state.Sink) {
 	h.beforeSave()
-	stateSinkObject.Save(0, &h.id)
-	stateSinkObject.Save(1, &h.name)
+	stateSinkObject.SaveUint32(0, &h.id)
+	stateSinkObject.SaveString(1, &h.name)
 	stateSinkObject.Save(2, &h.controllers)
 	stateSinkObject.Save(3, &h.fs)
 }
@@ -65,8 +65,8 @@ func (h *hierarchy) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (h *hierarchy) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &h.id)
-	stateSourceObject.Load(1, &h.name)
+	stateSourceObject.LoadUint32(0, &h.id)
+	stateSourceObject.LoadString(1, &h.name)
 	stateSourceObject.Load(2, &h.controllers)
 	stateSourceObject.Load(3, &h.fs)
 }
@@ -77,6 +77,7 @@ func (r *CgroupRegistry) StateTypeName() string {
 
 func (r *CgroupRegistry) StateFields() []string {
 	return []string{
+		"v2fs",
 		"lastHierarchyID",
 		"lastCgroupID",
 		"controllers",
@@ -91,24 +92,141 @@ func (r *CgroupRegistry) beforeSave() {}
 // +checklocksignore
 func (r *CgroupRegistry) StateSave(stateSinkObject state.Sink) {
 	r.beforeSave()
-	stateSinkObject.Save(0, &r.lastHierarchyID)
-	stateSinkObject.Save(1, &r.lastCgroupID)
-	stateSinkObject.Save(2, &r.controllers)
-	stateSinkObject.Save(3, &r.hierarchies)
-	stateSinkObject.Save(4, &r.hierarchiesByName)
-	stateSinkObject.Save(5, &r.cgroups)
+	stateSinkObject.Save(0, &r.v2fs)
+	stateSinkObject.Save(1, &r.lastHierarchyID)
+	stateSinkObject.Save(2, &r.lastCgroupID)
+	stateSinkObject.Save(3, &r.controllers)
+	stateSinkObject.Save(4, &r.hierarchies)
+	stateSinkObject.Save(5, &r.hierarchiesByName)
+	stateSinkObject.Save(6, &r.cgroups)
 }
 
 func (r *CgroupRegistry) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (r *CgroupRegistry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &r.lastHierarchyID)
-	stateSourceObject.Load(1, &r.lastCgroupID)
-	stateSourceObject.Load(2, &r.controllers)
-	stateSourceObject.Load(3, &r.hierarchies)
-	stateSourceObject.Load(4, &r.hierarchiesByName)
-	stateSourceObject.Load(5, &r.cgroups)
+	stateSourceObject.Load(0, &r.v2fs)
+	stateSourceObject.Load(1, &r.lastHierarchyID)
+	stateSourceObject.Load(2, &r.lastCgroupID)
+	stateSourceObject.Load(3, &r.controllers)
+	stateSourceObject.Load(4, &r.hierarchies)
+	stateSourceObject.Load(5, &r.hierarchiesByName)
+	stateSourceObject.Load(6, &r.cgroups)
+}
+
+func (c *Cgroup2BPFProgram) StateTypeName() string {
+	return "pkg/sentry/kernel.Cgroup2BPFProgram"
+}
+
+func (c *Cgroup2BPFProgram) StateFields() []string {
+	return []string{
+		"Prog",
+		"Flags",
+	}
+}
+
+func (c *Cgroup2BPFProgram) beforeSave() {}
+
+// +checklocksignore
+func (c *Cgroup2BPFProgram) StateSave(stateSinkObject state.Sink) {
+	c.beforeSave()
+	stateSinkObject.Save(0, &c.Prog)
+	stateSinkObject.SaveUint32(1, &c.Flags)
+}
+
+func (c *Cgroup2BPFProgram) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (c *Cgroup2BPFProgram) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &c.Prog)
+	stateSourceObject.LoadUint32(1, &c.Flags)
+}
+
+func (c *Cgroup2BPFAttachmentSlot) StateTypeName() string {
+	return "pkg/sentry/kernel.Cgroup2BPFAttachmentSlot"
+}
+
+func (c *Cgroup2BPFAttachmentSlot) StateFields() []string {
+	return []string{
+		"Progs",
+		"Flags",
+		"Revision",
+	}
+}
+
+func (c *Cgroup2BPFAttachmentSlot) beforeSave() {}
+
+// +checklocksignore
+func (c *Cgroup2BPFAttachmentSlot) StateSave(stateSinkObject state.Sink) {
+	c.beforeSave()
+	stateSinkObject.Save(0, &c.Progs)
+	stateSinkObject.SaveUint8(1, &c.Flags)
+	stateSinkObject.SaveUint64(2, &c.Revision)
+}
+
+func (c *Cgroup2BPFAttachmentSlot) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (c *Cgroup2BPFAttachmentSlot) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &c.Progs)
+	stateSourceObject.LoadUint8(1, &c.Flags)
+	stateSourceObject.LoadUint64(2, &c.Revision)
+}
+
+func (c *Cgroup2BPF) StateTypeName() string {
+	return "pkg/sentry/kernel.Cgroup2BPF"
+}
+
+func (c *Cgroup2BPF) StateFields() []string {
+	return []string{
+		"Slots",
+	}
+}
+
+func (c *Cgroup2BPF) beforeSave() {}
+
+// +checklocksignore
+func (c *Cgroup2BPF) StateSave(stateSinkObject state.Sink) {
+	c.beforeSave()
+	stateSinkObject.Save(0, &c.Slots)
+}
+
+func (c *Cgroup2BPF) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (c *Cgroup2BPF) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &c.Slots)
+}
+
+func (ns *CgroupNamespace) StateTypeName() string {
+	return "pkg/sentry/kernel.CgroupNamespace"
+}
+
+func (ns *CgroupNamespace) StateFields() []string {
+	return []string{
+		"root",
+		"userns",
+		"inode",
+	}
+}
+
+func (ns *CgroupNamespace) beforeSave() {}
+
+// +checklocksignore
+func (ns *CgroupNamespace) StateSave(stateSinkObject state.Sink) {
+	ns.beforeSave()
+	stateSinkObject.Save(0, &ns.root)
+	stateSinkObject.Save(1, &ns.userns)
+	stateSinkObject.Save(2, &ns.inode)
+}
+
+func (ns *CgroupNamespace) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (ns *CgroupNamespace) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &ns.root)
+	stateSourceObject.Load(1, &ns.userns)
+	stateSourceObject.Load(2, &ns.inode)
 }
 
 func (f *FDFlags) StateTypeName() string {
@@ -126,14 +244,14 @@ func (f *FDFlags) beforeSave() {}
 // +checklocksignore
 func (f *FDFlags) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
-	stateSinkObject.Save(0, &f.CloseOnExec)
+	stateSinkObject.SaveBool(0, &f.CloseOnExec)
 }
 
 func (f *FDFlags) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (f *FDFlags) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.CloseOnExec)
+	stateSourceObject.LoadBool(0, &f.CloseOnExec)
 }
 
 func (d *descriptor) StateTypeName() string {
@@ -183,9 +301,9 @@ func (f *FDTable) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
 	descriptorTableValue := f.saveDescriptorTable()
 	_ = (map[int32]descriptor)(descriptorTableValue)
-	stateSinkObject.SaveValue(2, descriptorTableValue)
 	stateSinkObject.Save(0, &f.FDTableRefs)
 	stateSinkObject.Save(1, &f.k)
+	stateSinkObject.SaveValue(2, descriptorTableValue)
 }
 
 func (f *FDTable) afterLoad(context.Context) {}
@@ -194,7 +312,15 @@ func (f *FDTable) afterLoad(context.Context) {}
 func (f *FDTable) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &f.FDTableRefs)
 	stateSourceObject.Load(1, &f.k)
-	stateSourceObject.LoadValue(2, new(map[int32]descriptor), func(y any) { f.loadDescriptorTable(ctx, y.(map[int32]descriptor)) })
+	stateSourceObject.LoadValueTo(2, (*map[int32]descriptor)(nil), f)
+}
+
+// +checklocksignore
+func (f *FDTable) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 2:
+		f.loadDescriptorTable(ctx, stateValue.(map[int32]descriptor))
+	}
 }
 
 func (r *FDTableRefs) StateTypeName() string {
@@ -218,7 +344,12 @@ func (r *FDTableRefs) StateSave(stateSinkObject state.Sink) {
 // +checklocksignore
 func (r *FDTableRefs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.refCount)
-	stateSourceObject.AfterLoad(func() { r.afterLoad(ctx) })
+	stateSourceObject.AfterLoadTo(r)
+}
+
+// +checklocksignore
+func (r *FDTableRefs) StateAfterLoad(ctx context.Context) {
+	r.afterLoad(ctx)
 }
 
 func (f *FSContext) StateTypeName() string {
@@ -243,8 +374,8 @@ func (f *FSContext) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &f.FSContextRefs)
 	stateSinkObject.Save(1, &f.root)
 	stateSinkObject.Save(2, &f.cwd)
-	stateSinkObject.Save(3, &f.umask)
-	stateSinkObject.Save(4, &f.preventSharing)
+	stateSinkObject.SaveUint(3, &f.umask)
+	stateSinkObject.SaveBool(4, &f.preventSharing)
 }
 
 func (f *FSContext) afterLoad(context.Context) {}
@@ -254,8 +385,8 @@ func (f *FSContext) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 	stateSourceObject.Load(0, &f.FSContextRefs)
 	stateSourceObject.Load(1, &f.root)
 	stateSourceObject.Load(2, &f.cwd)
-	stateSourceObject.Load(3, &f.umask)
-	stateSourceObject.Load(4, &f.preventSharing)
+	stateSourceObject.LoadUint(3, &f.umask)
+	stateSourceObject.LoadBool(4, &f.preventSharing)
 }
 
 func (r *FSContextRefs) StateTypeName() string {
@@ -279,7 +410,12 @@ func (r *FSContextRefs) StateSave(stateSinkObject state.Sink) {
 // +checklocksignore
 func (r *FSContextRefs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.refCount)
-	stateSourceObject.AfterLoad(func() { r.afterLoad(ctx) })
+	stateSourceObject.AfterLoadTo(r)
+}
+
+// +checklocksignore
+func (r *FSContextRefs) StateAfterLoad(ctx context.Context) {
+	r.afterLoad(ctx)
 }
 
 func (i *IPCNamespace) StateTypeName() string {
@@ -320,6 +456,47 @@ func (i *IPCNamespace) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.Load(3, &i.semaphores)
 	stateSourceObject.Load(4, &i.shms)
 	stateSourceObject.Load(5, &i.posixQueues)
+}
+
+func (kcov *Kcov) StateTypeName() string {
+	return "pkg/sentry/kernel.Kcov"
+}
+
+func (kcov *Kcov) StateFields() []string {
+	return []string{
+		"mode",
+		"size",
+		"owningTask",
+		"count",
+		"mappable",
+	}
+}
+
+func (kcov *Kcov) beforeSave() {}
+
+// +checklocksignore
+func (kcov *Kcov) StateSave(stateSinkObject state.Sink) {
+	kcov.beforeSave()
+	stateSinkObject.SaveUint8(0, &kcov.mode)
+	stateSinkObject.SaveUint64(1, &kcov.size)
+	stateSinkObject.Save(2, &kcov.owningTask)
+	stateSinkObject.SaveUint64(3, &kcov.count)
+	stateSinkObject.Save(4, &kcov.mappable)
+}
+
+// +checklocksignore
+func (kcov *Kcov) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint8(0, &kcov.mode)
+	stateSourceObject.LoadUint64(1, &kcov.size)
+	stateSourceObject.Load(2, &kcov.owningTask)
+	stateSourceObject.LoadUint64(3, &kcov.count)
+	stateSourceObject.Load(4, &kcov.mappable)
+	stateSourceObject.AfterLoadTo(kcov)
+}
+
+// +checklocksignore
+func (kcov *Kcov) StateAfterLoad(ctx context.Context) {
+	kcov.afterLoad(ctx)
 }
 
 func (uc *UserCounters) StateTypeName() string {
@@ -430,13 +607,19 @@ func (k *Kernel) StateFields() []string {
 		"vdsoParams",
 		"rootUTSNamespace",
 		"rootIPCNamespace",
+		"rootCgroupNamespace",
+		"signalUnkillable",
+		"dumpGoroutinesSignal",
 		"futexes",
 		"globalInit",
 		"syslog",
 		"runningTasks",
 		"cpuClockTickerRunning",
 		"cpuClock",
+		"userCPUClock",
+		"userSysCPUClock",
 		"uniqueID",
+		"bootID",
 		"nextInotifyCookie",
 		"netlinkPorts",
 		"danglingEndpoints",
@@ -450,7 +633,6 @@ func (k *Kernel) StateFields() []string {
 		"shmMount",
 		"socketMount",
 		"sysVShmDevID",
-		"SleepForAddressSpaceActivation",
 		"ptraceExceptions",
 		"YAMAPtraceScope",
 		"cgroupRegistry",
@@ -458,13 +640,17 @@ func (k *Kernel) StateFields() []string {
 		"userCountersMap",
 		"MaxFDLimit",
 		"containerNames",
+		"containerEnvs",
 		"additionalCheckpointState",
 		"CheckpointWait",
 		"checkpointGen",
 		"SaveRestoreExecConfig",
 		"NvidiaDriverVersion",
 		"AllowSUID",
+		"IOUringEnabled",
 		"MaxKeySetSize",
+		"HostNamePoller",
+		"DomainNamePoller",
 	}
 }
 
@@ -475,53 +661,62 @@ func (k *Kernel) StateSave(stateSinkObject state.Sink) {
 	k.beforeSave()
 	danglingEndpointsValue := k.saveDanglingEndpoints()
 	_ = ([]tcpip.Endpoint)(danglingEndpointsValue)
-	stateSinkObject.SaveValue(21, danglingEndpointsValue)
 	stateSinkObject.Save(0, &k.featureSet)
 	stateSinkObject.Save(1, &k.timekeeper)
 	stateSinkObject.Save(2, &k.tasks)
 	stateSinkObject.Save(3, &k.rootUserNamespace)
 	stateSinkObject.Save(4, &k.rootNetworkNamespace)
-	stateSinkObject.Save(5, &k.applicationCores)
-	stateSinkObject.Save(6, &k.useHostCores)
+	stateSinkObject.SaveUint(5, &k.applicationCores)
+	stateSinkObject.SaveBool(6, &k.useHostCores)
 	stateSinkObject.Save(7, &k.extraAuxv)
 	stateSinkObject.Save(8, &k.vdso)
 	stateSinkObject.Save(9, &k.vdsoParams)
 	stateSinkObject.Save(10, &k.rootUTSNamespace)
 	stateSinkObject.Save(11, &k.rootIPCNamespace)
-	stateSinkObject.Save(12, &k.futexes)
-	stateSinkObject.Save(13, &k.globalInit)
-	stateSinkObject.Save(14, &k.syslog)
-	stateSinkObject.Save(15, &k.runningTasks)
-	stateSinkObject.Save(16, &k.cpuClockTickerRunning)
-	stateSinkObject.Save(17, &k.cpuClock)
-	stateSinkObject.Save(18, &k.uniqueID)
-	stateSinkObject.Save(19, &k.nextInotifyCookie)
-	stateSinkObject.Save(20, &k.netlinkPorts)
-	stateSinkObject.Save(22, &k.sockets)
-	stateSinkObject.Save(23, &k.nextSocketRecord)
-	stateSinkObject.Save(24, &k.SpecialOpts)
-	stateSinkObject.Save(25, &k.vfs)
-	stateSinkObject.Save(26, &k.hostMount)
-	stateSinkObject.Save(27, &k.pipeMount)
-	stateSinkObject.Save(28, &k.nsfsMount)
-	stateSinkObject.Save(29, &k.shmMount)
-	stateSinkObject.Save(30, &k.socketMount)
-	stateSinkObject.Save(31, &k.sysVShmDevID)
-	stateSinkObject.Save(32, &k.SleepForAddressSpaceActivation)
-	stateSinkObject.Save(33, &k.ptraceExceptions)
-	stateSinkObject.Save(34, &k.YAMAPtraceScope)
-	stateSinkObject.Save(35, &k.cgroupRegistry)
-	stateSinkObject.Save(36, &k.cgroupMountsMap)
-	stateSinkObject.Save(37, &k.userCountersMap)
-	stateSinkObject.Save(38, &k.MaxFDLimit)
-	stateSinkObject.Save(39, &k.containerNames)
-	stateSinkObject.Save(40, &k.additionalCheckpointState)
-	stateSinkObject.Save(41, &k.CheckpointWait)
-	stateSinkObject.Save(42, &k.checkpointGen)
-	stateSinkObject.Save(43, &k.SaveRestoreExecConfig)
-	stateSinkObject.Save(44, &k.NvidiaDriverVersion)
-	stateSinkObject.Save(45, &k.AllowSUID)
-	stateSinkObject.Save(46, &k.MaxKeySetSize)
+	stateSinkObject.Save(12, &k.rootCgroupNamespace)
+	stateSinkObject.SaveInt(13, (*int)(&k.signalUnkillable))
+	stateSinkObject.Save(14, &k.dumpGoroutinesSignal)
+	stateSinkObject.Save(15, &k.futexes)
+	stateSinkObject.Save(16, &k.globalInit)
+	stateSinkObject.Save(17, &k.syslog)
+	stateSinkObject.Save(18, &k.runningTasks)
+	stateSinkObject.SaveBool(19, &k.cpuClockTickerRunning)
+	stateSinkObject.Save(20, &k.cpuClock)
+	stateSinkObject.Save(21, &k.userCPUClock)
+	stateSinkObject.Save(22, &k.userSysCPUClock)
+	stateSinkObject.Save(23, &k.uniqueID)
+	stateSinkObject.SaveString(24, &k.bootID)
+	stateSinkObject.Save(25, &k.nextInotifyCookie)
+	stateSinkObject.Save(26, &k.netlinkPorts)
+	stateSinkObject.Save(28, &k.sockets)
+	stateSinkObject.SaveUint64(29, &k.nextSocketRecord)
+	stateSinkObject.Save(30, &k.SpecialOpts)
+	stateSinkObject.Save(31, &k.vfs)
+	stateSinkObject.Save(32, &k.hostMount)
+	stateSinkObject.Save(33, &k.pipeMount)
+	stateSinkObject.Save(34, &k.nsfsMount)
+	stateSinkObject.Save(35, &k.shmMount)
+	stateSinkObject.Save(36, &k.socketMount)
+	stateSinkObject.SaveUint32(37, &k.sysVShmDevID)
+	stateSinkObject.Save(38, &k.ptraceExceptions)
+	stateSinkObject.Save(39, &k.YAMAPtraceScope)
+	stateSinkObject.Save(40, &k.cgroupRegistry)
+	stateSinkObject.Save(41, &k.cgroupMountsMap)
+	stateSinkObject.Save(42, &k.userCountersMap)
+	stateSinkObject.Save(43, &k.MaxFDLimit)
+	stateSinkObject.Save(44, &k.containerNames)
+	stateSinkObject.Save(45, &k.containerEnvs)
+	stateSinkObject.Save(46, &k.additionalCheckpointState)
+	stateSinkObject.Save(47, &k.CheckpointWait)
+	stateSinkObject.Save(48, &k.checkpointGen)
+	stateSinkObject.Save(49, &k.SaveRestoreExecConfig)
+	stateSinkObject.Save(50, &k.NvidiaDriverVersion)
+	stateSinkObject.SaveBool(51, &k.AllowSUID)
+	stateSinkObject.SaveBool(52, &k.IOUringEnabled)
+	stateSinkObject.Save(53, &k.MaxKeySetSize)
+	stateSinkObject.Save(54, &k.HostNamePoller)
+	stateSinkObject.Save(55, &k.DomainNamePoller)
+	stateSinkObject.SaveValue(27, danglingEndpointsValue)
 }
 
 func (k *Kernel) afterLoad(context.Context) {}
@@ -533,48 +728,65 @@ func (k *Kernel) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(2, &k.tasks)
 	stateSourceObject.Load(3, &k.rootUserNamespace)
 	stateSourceObject.Load(4, &k.rootNetworkNamespace)
-	stateSourceObject.Load(5, &k.applicationCores)
-	stateSourceObject.Load(6, &k.useHostCores)
+	stateSourceObject.LoadUint(5, &k.applicationCores)
+	stateSourceObject.LoadBool(6, &k.useHostCores)
 	stateSourceObject.Load(7, &k.extraAuxv)
 	stateSourceObject.Load(8, &k.vdso)
 	stateSourceObject.Load(9, &k.vdsoParams)
 	stateSourceObject.Load(10, &k.rootUTSNamespace)
 	stateSourceObject.Load(11, &k.rootIPCNamespace)
-	stateSourceObject.Load(12, &k.futexes)
-	stateSourceObject.Load(13, &k.globalInit)
-	stateSourceObject.Load(14, &k.syslog)
-	stateSourceObject.Load(15, &k.runningTasks)
-	stateSourceObject.Load(16, &k.cpuClockTickerRunning)
-	stateSourceObject.Load(17, &k.cpuClock)
-	stateSourceObject.Load(18, &k.uniqueID)
-	stateSourceObject.Load(19, &k.nextInotifyCookie)
-	stateSourceObject.Load(20, &k.netlinkPorts)
-	stateSourceObject.Load(22, &k.sockets)
-	stateSourceObject.Load(23, &k.nextSocketRecord)
-	stateSourceObject.Load(24, &k.SpecialOpts)
-	stateSourceObject.Load(25, &k.vfs)
-	stateSourceObject.Load(26, &k.hostMount)
-	stateSourceObject.Load(27, &k.pipeMount)
-	stateSourceObject.Load(28, &k.nsfsMount)
-	stateSourceObject.Load(29, &k.shmMount)
-	stateSourceObject.Load(30, &k.socketMount)
-	stateSourceObject.Load(31, &k.sysVShmDevID)
-	stateSourceObject.Load(32, &k.SleepForAddressSpaceActivation)
-	stateSourceObject.Load(33, &k.ptraceExceptions)
-	stateSourceObject.Load(34, &k.YAMAPtraceScope)
-	stateSourceObject.Load(35, &k.cgroupRegistry)
-	stateSourceObject.Load(36, &k.cgroupMountsMap)
-	stateSourceObject.Load(37, &k.userCountersMap)
-	stateSourceObject.Load(38, &k.MaxFDLimit)
-	stateSourceObject.Load(39, &k.containerNames)
-	stateSourceObject.Load(40, &k.additionalCheckpointState)
-	stateSourceObject.Load(41, &k.CheckpointWait)
-	stateSourceObject.Load(42, &k.checkpointGen)
-	stateSourceObject.Load(43, &k.SaveRestoreExecConfig)
-	stateSourceObject.Load(44, &k.NvidiaDriverVersion)
-	stateSourceObject.Load(45, &k.AllowSUID)
-	stateSourceObject.Load(46, &k.MaxKeySetSize)
-	stateSourceObject.LoadValue(21, new([]tcpip.Endpoint), func(y any) { k.loadDanglingEndpoints(ctx, y.([]tcpip.Endpoint)) })
+	stateSourceObject.Load(12, &k.rootCgroupNamespace)
+	stateSourceObject.LoadInt(13, (*int)(&k.signalUnkillable))
+	stateSourceObject.Load(14, &k.dumpGoroutinesSignal)
+	stateSourceObject.Load(15, &k.futexes)
+	stateSourceObject.Load(16, &k.globalInit)
+	stateSourceObject.Load(17, &k.syslog)
+	stateSourceObject.Load(18, &k.runningTasks)
+	stateSourceObject.LoadBool(19, &k.cpuClockTickerRunning)
+	stateSourceObject.Load(20, &k.cpuClock)
+	stateSourceObject.Load(21, &k.userCPUClock)
+	stateSourceObject.Load(22, &k.userSysCPUClock)
+	stateSourceObject.Load(23, &k.uniqueID)
+	stateSourceObject.LoadString(24, &k.bootID)
+	stateSourceObject.Load(25, &k.nextInotifyCookie)
+	stateSourceObject.Load(26, &k.netlinkPorts)
+	stateSourceObject.Load(28, &k.sockets)
+	stateSourceObject.LoadUint64(29, &k.nextSocketRecord)
+	stateSourceObject.Load(30, &k.SpecialOpts)
+	stateSourceObject.Load(31, &k.vfs)
+	stateSourceObject.Load(32, &k.hostMount)
+	stateSourceObject.Load(33, &k.pipeMount)
+	stateSourceObject.Load(34, &k.nsfsMount)
+	stateSourceObject.Load(35, &k.shmMount)
+	stateSourceObject.Load(36, &k.socketMount)
+	stateSourceObject.LoadUint32(37, &k.sysVShmDevID)
+	stateSourceObject.Load(38, &k.ptraceExceptions)
+	stateSourceObject.Load(39, &k.YAMAPtraceScope)
+	stateSourceObject.Load(40, &k.cgroupRegistry)
+	stateSourceObject.Load(41, &k.cgroupMountsMap)
+	stateSourceObject.Load(42, &k.userCountersMap)
+	stateSourceObject.Load(43, &k.MaxFDLimit)
+	stateSourceObject.Load(44, &k.containerNames)
+	stateSourceObject.Load(45, &k.containerEnvs)
+	stateSourceObject.Load(46, &k.additionalCheckpointState)
+	stateSourceObject.Load(47, &k.CheckpointWait)
+	stateSourceObject.Load(48, &k.checkpointGen)
+	stateSourceObject.Load(49, &k.SaveRestoreExecConfig)
+	stateSourceObject.Load(50, &k.NvidiaDriverVersion)
+	stateSourceObject.LoadBool(51, &k.AllowSUID)
+	stateSourceObject.LoadBool(52, &k.IOUringEnabled)
+	stateSourceObject.Load(53, &k.MaxKeySetSize)
+	stateSourceObject.Load(54, &k.HostNamePoller)
+	stateSourceObject.Load(55, &k.DomainNamePoller)
+	stateSourceObject.LoadValueTo(27, (*[]tcpip.Endpoint)(nil), k)
+}
+
+// +checklocksignore
+func (k *Kernel) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 27:
+		k.loadDanglingEndpoints(ctx, stateValue.([]tcpip.Endpoint))
+	}
 }
 
 func (p *privateMemoryFileMetadata) StateTypeName() string {
@@ -621,7 +833,7 @@ func (s *SocketRecord) StateSave(stateSinkObject state.Sink) {
 	s.beforeSave()
 	stateSinkObject.Save(0, &s.k)
 	stateSinkObject.Save(1, &s.Sock)
-	stateSinkObject.Save(2, &s.ID)
+	stateSinkObject.SaveUint64(2, &s.ID)
 }
 
 func (s *SocketRecord) afterLoad(context.Context) {}
@@ -630,7 +842,7 @@ func (s *SocketRecord) afterLoad(context.Context) {}
 func (s *SocketRecord) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &s.k)
 	stateSourceObject.Load(1, &s.Sock)
-	stateSourceObject.Load(2, &s.ID)
+	stateSourceObject.LoadUint64(2, &s.ID)
 }
 
 func (c *CheckpointGeneration) StateTypeName() string {
@@ -649,16 +861,16 @@ func (c *CheckpointGeneration) beforeSave() {}
 // +checklocksignore
 func (c *CheckpointGeneration) StateSave(stateSinkObject state.Sink) {
 	c.beforeSave()
-	stateSinkObject.Save(0, &c.Count)
-	stateSinkObject.Save(1, &c.Restore)
+	stateSinkObject.SaveUint32(0, &c.Count)
+	stateSinkObject.SaveBool(1, &c.Restore)
 }
 
 func (c *CheckpointGeneration) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (c *CheckpointGeneration) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &c.Count)
-	stateSourceObject.Load(1, &c.Restore)
+	stateSourceObject.LoadUint32(0, &c.Count)
+	stateSourceObject.LoadBool(1, &c.Restore)
 }
 
 func (w *CheckpointWaitable) StateTypeName() string {
@@ -710,7 +922,15 @@ func (p *pendingSignals) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (p *pendingSignals) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.LoadValue(0, new([]savedPendingSignal), func(y any) { p.loadSignals(ctx, y.([]savedPendingSignal)) })
+	stateSourceObject.LoadValueTo(0, (*[]savedPendingSignal)(nil), p)
+}
+
+// +checklocksignore
+func (p *pendingSignals) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 0:
+		p.loadSignals(ctx, stateValue.([]savedPendingSignal))
+	}
 }
 
 func (p *pendingSignalQueue) StateTypeName() string {
@@ -730,7 +950,7 @@ func (p *pendingSignalQueue) beforeSave() {}
 func (p *pendingSignalQueue) StateSave(stateSinkObject state.Sink) {
 	p.beforeSave()
 	stateSinkObject.Save(0, &p.pendingSignalList)
-	stateSinkObject.Save(1, &p.length)
+	stateSinkObject.SaveInt(1, &p.length)
 }
 
 func (p *pendingSignalQueue) afterLoad(context.Context) {}
@@ -738,7 +958,7 @@ func (p *pendingSignalQueue) afterLoad(context.Context) {}
 // +checklocksignore
 func (p *pendingSignalQueue) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &p.pendingSignalList)
-	stateSourceObject.Load(1, &p.length)
+	stateSourceObject.LoadInt(1, &p.length)
 }
 
 func (p *pendingSignal) StateTypeName() string {
@@ -856,6 +1076,87 @@ func (s *savedPendingSignal) StateLoad(ctx context.Context, stateSourceObject st
 	stateSourceObject.Load(1, &s.timer)
 }
 
+func (f *pidFD) StateTypeName() string {
+	return "pkg/sentry/kernel.pidFD"
+}
+
+func (f *pidFD) StateFields() []string {
+	return []string{
+		"vfsFD",
+		"FileDescriptionDefaultImpl",
+		"DentryMetadataFileDescriptionImpl",
+		"NoLockFD",
+		"isThread",
+		"pid",
+	}
+}
+
+func (f *pidFD) beforeSave() {}
+
+// +checklocksignore
+func (f *pidFD) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.vfsFD)
+	stateSinkObject.Save(1, &f.FileDescriptionDefaultImpl)
+	stateSinkObject.Save(2, &f.DentryMetadataFileDescriptionImpl)
+	stateSinkObject.Save(3, &f.NoLockFD)
+	stateSinkObject.SaveBool(4, &f.isThread)
+	stateSinkObject.Save(5, &f.pid)
+}
+
+func (f *pidFD) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *pidFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.vfsFD)
+	stateSourceObject.Load(1, &f.FileDescriptionDefaultImpl)
+	stateSourceObject.Load(2, &f.DentryMetadataFileDescriptionImpl)
+	stateSourceObject.Load(3, &f.NoLockFD)
+	stateSourceObject.LoadBool(4, &f.isThread)
+	stateSourceObject.Load(5, &f.pid)
+}
+
+func (p *pid) StateTypeName() string {
+	return "pkg/sentry/kernel.pid"
+}
+
+func (p *pid) StateFields() []string {
+	return []string{
+		"t",
+		"ready",
+		"notifier",
+	}
+}
+
+func (p *pid) beforeSave() {}
+
+// +checklocksignore
+func (p *pid) StateSave(stateSinkObject state.Sink) {
+	p.beforeSave()
+	tValue := p.saveT()
+	_ = (*Task)(tValue)
+	stateSinkObject.Save(1, &p.ready)
+	stateSinkObject.Save(2, &p.notifier)
+	stateSinkObject.SaveValue(0, tValue)
+}
+
+func (p *pid) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (p *pid) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(1, &p.ready)
+	stateSourceObject.Load(2, &p.notifier)
+	stateSourceObject.LoadValueTo(0, (**Task)(nil), p)
+}
+
+// +checklocksignore
+func (p *pid) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 0:
+		p.loadT(ctx, stateValue.(*Task))
+	}
+}
+
 func (it *IntervalTimer) StateTypeName() string {
 	return "pkg/sentry/kernel.IntervalTimer"
 }
@@ -863,6 +1164,7 @@ func (it *IntervalTimer) StateTypeName() string {
 func (it *IntervalTimer) StateFields() []string {
 	return []string{
 		"timer",
+		"clock",
 		"target",
 		"signo",
 		"id",
@@ -881,15 +1183,16 @@ func (it *IntervalTimer) beforeSave() {}
 func (it *IntervalTimer) StateSave(stateSinkObject state.Sink) {
 	it.beforeSave()
 	stateSinkObject.Save(0, &it.timer)
-	stateSinkObject.Save(1, &it.target)
-	stateSinkObject.Save(2, &it.signo)
-	stateSinkObject.Save(3, &it.id)
-	stateSinkObject.Save(4, &it.sigval)
-	stateSinkObject.Save(5, &it.group)
-	stateSinkObject.Save(6, &it.sigpending)
-	stateSinkObject.Save(7, &it.sigorphan)
-	stateSinkObject.Save(8, &it.overrunCur)
-	stateSinkObject.Save(9, &it.overrunLast)
+	stateSinkObject.Save(1, &it.clock)
+	stateSinkObject.Save(2, &it.target)
+	stateSinkObject.Save(3, &it.signo)
+	stateSinkObject.Save(4, &it.id)
+	stateSinkObject.SaveUint64(5, &it.sigval)
+	stateSinkObject.SaveBool(6, &it.group)
+	stateSinkObject.SaveBool(7, &it.sigpending)
+	stateSinkObject.SaveBool(8, &it.sigorphan)
+	stateSinkObject.SaveUint64(9, &it.overrunCur)
+	stateSinkObject.SaveUint64(10, &it.overrunLast)
 }
 
 func (it *IntervalTimer) afterLoad(context.Context) {}
@@ -897,15 +1200,16 @@ func (it *IntervalTimer) afterLoad(context.Context) {}
 // +checklocksignore
 func (it *IntervalTimer) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &it.timer)
-	stateSourceObject.Load(1, &it.target)
-	stateSourceObject.Load(2, &it.signo)
-	stateSourceObject.Load(3, &it.id)
-	stateSourceObject.Load(4, &it.sigval)
-	stateSourceObject.Load(5, &it.group)
-	stateSourceObject.Load(6, &it.sigpending)
-	stateSourceObject.Load(7, &it.sigorphan)
-	stateSourceObject.Load(8, &it.overrunCur)
-	stateSourceObject.Load(9, &it.overrunLast)
+	stateSourceObject.Load(1, &it.clock)
+	stateSourceObject.Load(2, &it.target)
+	stateSourceObject.Load(3, &it.signo)
+	stateSourceObject.Load(4, &it.id)
+	stateSourceObject.LoadUint64(5, &it.sigval)
+	stateSourceObject.LoadBool(6, &it.group)
+	stateSourceObject.LoadBool(7, &it.sigpending)
+	stateSourceObject.LoadBool(8, &it.sigorphan)
+	stateSourceObject.LoadUint64(9, &it.overrunCur)
+	stateSourceObject.LoadUint64(10, &it.overrunLast)
 }
 
 func (l *processGroupList) StateTypeName() string {
@@ -985,7 +1289,12 @@ func (r *ProcessGroupRefs) StateSave(stateSinkObject state.Sink) {
 // +checklocksignore
 func (r *ProcessGroupRefs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.refCount)
-	stateSourceObject.AfterLoad(func() { r.afterLoad(ctx) })
+	stateSourceObject.AfterLoadTo(r)
+}
+
+// +checklocksignore
+func (r *ProcessGroupRefs) StateAfterLoad(ctx context.Context) {
+	r.afterLoad(ctx)
 }
 
 func (p *ptraceOptions) StateTypeName() string {
@@ -1011,30 +1320,30 @@ func (p *ptraceOptions) beforeSave() {}
 // +checklocksignore
 func (p *ptraceOptions) StateSave(stateSinkObject state.Sink) {
 	p.beforeSave()
-	stateSinkObject.Save(0, &p.ExitKill)
-	stateSinkObject.Save(1, &p.SysGood)
-	stateSinkObject.Save(2, &p.TraceClone)
-	stateSinkObject.Save(3, &p.TraceExec)
-	stateSinkObject.Save(4, &p.TraceExit)
-	stateSinkObject.Save(5, &p.TraceFork)
-	stateSinkObject.Save(6, &p.TraceSeccomp)
-	stateSinkObject.Save(7, &p.TraceVfork)
-	stateSinkObject.Save(8, &p.TraceVforkDone)
+	stateSinkObject.SaveBool(0, &p.ExitKill)
+	stateSinkObject.SaveBool(1, &p.SysGood)
+	stateSinkObject.SaveBool(2, &p.TraceClone)
+	stateSinkObject.SaveBool(3, &p.TraceExec)
+	stateSinkObject.SaveBool(4, &p.TraceExit)
+	stateSinkObject.SaveBool(5, &p.TraceFork)
+	stateSinkObject.SaveBool(6, &p.TraceSeccomp)
+	stateSinkObject.SaveBool(7, &p.TraceVfork)
+	stateSinkObject.SaveBool(8, &p.TraceVforkDone)
 }
 
 func (p *ptraceOptions) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (p *ptraceOptions) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &p.ExitKill)
-	stateSourceObject.Load(1, &p.SysGood)
-	stateSourceObject.Load(2, &p.TraceClone)
-	stateSourceObject.Load(3, &p.TraceExec)
-	stateSourceObject.Load(4, &p.TraceExit)
-	stateSourceObject.Load(5, &p.TraceFork)
-	stateSourceObject.Load(6, &p.TraceSeccomp)
-	stateSourceObject.Load(7, &p.TraceVfork)
-	stateSourceObject.Load(8, &p.TraceVforkDone)
+	stateSourceObject.LoadBool(0, &p.ExitKill)
+	stateSourceObject.LoadBool(1, &p.SysGood)
+	stateSourceObject.LoadBool(2, &p.TraceClone)
+	stateSourceObject.LoadBool(3, &p.TraceExec)
+	stateSourceObject.LoadBool(4, &p.TraceExit)
+	stateSourceObject.LoadBool(5, &p.TraceFork)
+	stateSourceObject.LoadBool(6, &p.TraceSeccomp)
+	stateSourceObject.LoadBool(7, &p.TraceVfork)
+	stateSourceObject.LoadBool(8, &p.TraceVforkDone)
 }
 
 func (s *ptraceStop) StateTypeName() string {
@@ -1053,16 +1362,16 @@ func (s *ptraceStop) beforeSave() {}
 // +checklocksignore
 func (s *ptraceStop) StateSave(stateSinkObject state.Sink) {
 	s.beforeSave()
-	stateSinkObject.Save(0, &s.frozen)
-	stateSinkObject.Save(1, &s.listen)
+	stateSinkObject.SaveBool(0, &s.frozen)
+	stateSinkObject.SaveBool(1, &s.listen)
 }
 
 func (s *ptraceStop) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (s *ptraceStop) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &s.frozen)
-	stateSourceObject.Load(1, &s.listen)
+	stateSourceObject.LoadBool(0, &s.frozen)
+	stateSourceObject.LoadBool(1, &s.listen)
 }
 
 func (r *runPtraceAfterExecveCredsLock) StateTypeName() string {
@@ -1083,7 +1392,7 @@ func (r *runPtraceAfterExecveCredsLock) beforeSave() {}
 func (r *runPtraceAfterExecveCredsLock) StateSave(stateSinkObject state.Sink) {
 	r.beforeSave()
 	stateSinkObject.Save(0, &r.target)
-	stateSinkObject.Save(1, &r.seize)
+	stateSinkObject.SaveBool(1, &r.seize)
 	stateSinkObject.Save(2, &r.data)
 }
 
@@ -1092,7 +1401,7 @@ func (r *runPtraceAfterExecveCredsLock) afterLoad(context.Context) {}
 // +checklocksignore
 func (r *runPtraceAfterExecveCredsLock) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.target)
-	stateSourceObject.Load(1, &r.seize)
+	stateSourceObject.LoadBool(1, &r.seize)
 	stateSourceObject.Load(2, &r.data)
 }
 
@@ -1143,7 +1452,7 @@ func (ts *taskSeccomp) StateSave(stateSinkObject state.Sink) {
 	ts.beforeSave()
 	stateSinkObject.Save(0, &ts.filters)
 	stateSinkObject.Save(1, &ts.cache)
-	stateSinkObject.Save(2, &ts.cacheAuditNumber)
+	stateSinkObject.SaveUint32(2, &ts.cacheAuditNumber)
 }
 
 func (ts *taskSeccomp) afterLoad(context.Context) {}
@@ -1152,7 +1461,7 @@ func (ts *taskSeccomp) afterLoad(context.Context) {}
 func (ts *taskSeccomp) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &ts.filters)
 	stateSourceObject.Load(1, &ts.cache)
-	stateSourceObject.Load(2, &ts.cacheAuditNumber)
+	stateSourceObject.LoadUint32(2, &ts.cacheAuditNumber)
 }
 
 func (r *runSeccompAfterExecveCredsLock) StateTypeName() string {
@@ -1257,7 +1566,12 @@ func (r *SessionRefs) StateSave(stateSinkObject state.Sink) {
 // +checklocksignore
 func (r *SessionRefs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.refCount)
-	stateSourceObject.AfterLoad(func() { r.afterLoad(ctx) })
+	stateSourceObject.AfterLoadTo(r)
+}
+
+// +checklocksignore
+func (r *SessionRefs) StateAfterLoad(ctx context.Context) {
+	r.afterLoad(ctx)
 }
 
 func (s *Session) StateTypeName() string {
@@ -1282,7 +1596,7 @@ func (s *Session) StateSave(stateSinkObject state.Sink) {
 	s.beforeSave()
 	stateSinkObject.Save(0, &s.SessionRefs)
 	stateSinkObject.Save(1, &s.leader)
-	stateSinkObject.Save(2, &s.id)
+	stateSinkObject.SaveInt32(2, (*int32)(&s.id))
 	stateSinkObject.Save(3, &s.foreground)
 	stateSinkObject.Save(4, &s.processGroups)
 	stateSinkObject.Save(5, &s.sessionEntry)
@@ -1294,7 +1608,7 @@ func (s *Session) afterLoad(context.Context) {}
 func (s *Session) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &s.SessionRefs)
 	stateSourceObject.Load(1, &s.leader)
-	stateSourceObject.Load(2, &s.id)
+	stateSourceObject.LoadInt32(2, (*int32)(&s.id))
 	stateSourceObject.Load(3, &s.foreground)
 	stateSourceObject.Load(4, &s.processGroups)
 	stateSourceObject.Load(5, &s.sessionEntry)
@@ -1322,9 +1636,9 @@ func (pg *ProcessGroup) StateSave(stateSinkObject state.Sink) {
 	pg.beforeSave()
 	stateSinkObject.Save(0, &pg.refs)
 	stateSinkObject.Save(1, &pg.originator)
-	stateSinkObject.Save(2, &pg.id)
+	stateSinkObject.SaveInt32(2, (*int32)(&pg.id))
 	stateSinkObject.Save(3, &pg.session)
-	stateSinkObject.Save(4, &pg.ancestors)
+	stateSinkObject.SaveUint32(4, &pg.ancestors)
 	stateSinkObject.Save(5, &pg.processGroupEntry)
 }
 
@@ -1334,9 +1648,9 @@ func (pg *ProcessGroup) afterLoad(context.Context) {}
 func (pg *ProcessGroup) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &pg.refs)
 	stateSourceObject.Load(1, &pg.originator)
-	stateSourceObject.Load(2, &pg.id)
+	stateSourceObject.LoadInt32(2, (*int32)(&pg.id))
 	stateSourceObject.Load(3, &pg.session)
-	stateSourceObject.Load(4, &pg.ancestors)
+	stateSourceObject.LoadUint32(4, &pg.ancestors)
 	stateSourceObject.Load(5, &pg.processGroupEntry)
 }
 
@@ -1429,8 +1743,8 @@ func (t *Task) StateFields() []string {
 		"taskWorkCount",
 		"taskWork",
 		"haveSyscallReturn",
+		"bypassSeccompRestartSyscall",
 		"gostate",
-		"gostateTime",
 		"appCPUClock",
 		"appSysCPUClock",
 		"yieldCount",
@@ -1442,6 +1756,9 @@ func (t *Task) StateFields() []string {
 		"signalStack",
 		"signalQueue",
 		"groupStopPending",
+		"freezeOrdered",
+		"hasFreezeCredit",
+		"freezeCreditCgroup",
 		"groupStopAcknowledged",
 		"trapStopPending",
 		"trapNotifyPending",
@@ -1453,6 +1770,7 @@ func (t *Task) StateFields() []string {
 		"image",
 		"fsContext",
 		"fdTable",
+		"userDumpable",
 		"vforkParent",
 		"exitState",
 		"exitTracerNotified",
@@ -1460,6 +1778,7 @@ func (t *Task) StateFields() []string {
 		"exitParentNotified",
 		"exitParentAcked",
 		"ptraceTracer",
+		"ptracerCreds",
 		"ptraceTracees",
 		"ptraceSeized",
 		"ptraceOpts",
@@ -1474,13 +1793,16 @@ func (t *Task) StateFields() []string {
 		"noNewPrivs",
 		"utsns",
 		"ipcns",
+		"cgroupns",
 		"mountNamespace",
 		"parentDeathSignal",
 		"seccomp",
 		"cleartid",
 		"allowedCPUMask",
 		"cpu",
+		"scheduler",
 		"niceness",
+		"ioprio",
 		"numaPolicy",
 		"numaNodeMask",
 		"netns",
@@ -1492,12 +1814,15 @@ func (t *Task) StateFields() []string {
 		"startTime",
 		"kcov",
 		"cgroups",
+		"cgroup2",
 		"memCgID",
 		"userCounters",
 		"sessionKeyring",
+		"personality",
 		"Origin",
 		"onDestroyAction",
 		"execveCredsMutexOwner",
+		"pid",
 	}
 }
 
@@ -1508,86 +1833,97 @@ func (t *Task) StateSave(stateSinkObject state.Sink) {
 	t.beforeSave()
 	fsContextValue := t.saveFsContext()
 	_ = (*FSContext)(fsContextValue)
-	stateSinkObject.SaveValue(27, fsContextValue)
 	vforkParentValue := t.saveVforkParent()
 	_ = (*Task)(vforkParentValue)
-	stateSinkObject.SaveValue(29, vforkParentValue)
 	ptraceTracerValue := t.savePtraceTracer()
 	_ = (*Task)(ptraceTracerValue)
-	stateSinkObject.SaveValue(35, ptraceTracerValue)
 	seccompValue := t.saveSeccomp()
 	_ = (*taskSeccomp)(seccompValue)
-	stateSinkObject.SaveValue(52, seccompValue)
 	stateSinkObject.Save(0, &t.taskNode)
 	stateSinkObject.Save(1, &t.runState)
 	stateSinkObject.Save(2, &t.taskWorkCount)
 	stateSinkObject.Save(3, &t.taskWork)
-	stateSinkObject.Save(4, &t.haveSyscallReturn)
-	stateSinkObject.Save(5, &t.gostate)
-	stateSinkObject.Save(6, &t.gostateTime)
+	stateSinkObject.SaveBool(4, &t.haveSyscallReturn)
+	stateSinkObject.SaveBool(5, &t.bypassSeccompRestartSyscall)
+	stateSinkObject.Save(6, &t.gostate)
 	stateSinkObject.Save(7, &t.appCPUClock)
 	stateSinkObject.Save(8, &t.appSysCPUClock)
 	stateSinkObject.Save(9, &t.yieldCount)
 	stateSinkObject.Save(10, &t.pendingSignals)
 	stateSinkObject.Save(11, &t.signalMask)
 	stateSinkObject.Save(12, &t.realSignalMask)
-	stateSinkObject.Save(13, &t.haveSavedSignalMask)
+	stateSinkObject.SaveBool(13, &t.haveSavedSignalMask)
 	stateSinkObject.Save(14, &t.savedSignalMask)
 	stateSinkObject.Save(15, &t.signalStack)
 	stateSinkObject.Save(16, &t.signalQueue)
-	stateSinkObject.Save(17, &t.groupStopPending)
-	stateSinkObject.Save(18, &t.groupStopAcknowledged)
-	stateSinkObject.Save(19, &t.trapStopPending)
-	stateSinkObject.Save(20, &t.trapNotifyPending)
-	stateSinkObject.Save(21, &t.stop)
-	stateSinkObject.Save(22, &t.exitStatus)
-	stateSinkObject.Save(23, &t.syscallRestartBlock)
-	stateSinkObject.Save(24, &t.k)
-	stateSinkObject.Save(25, &t.containerID)
-	stateSinkObject.Save(26, &t.image)
-	stateSinkObject.Save(28, &t.fdTable)
-	stateSinkObject.Save(30, &t.exitState)
-	stateSinkObject.Save(31, &t.exitTracerNotified)
-	stateSinkObject.Save(32, &t.exitTracerAcked)
-	stateSinkObject.Save(33, &t.exitParentNotified)
-	stateSinkObject.Save(34, &t.exitParentAcked)
-	stateSinkObject.Save(36, &t.ptraceTracees)
-	stateSinkObject.Save(37, &t.ptraceSeized)
-	stateSinkObject.Save(38, &t.ptraceOpts)
-	stateSinkObject.Save(39, &t.ptraceSyscallMode)
-	stateSinkObject.Save(40, &t.ptraceSinglestep)
-	stateSinkObject.Save(41, &t.ptraceCode)
-	stateSinkObject.Save(42, &t.ptraceSiginfo)
-	stateSinkObject.Save(43, &t.ptraceEventMsg)
-	stateSinkObject.Save(44, &t.ptraceYAMAExceptionAdded)
-	stateSinkObject.Save(45, &t.ioUsage)
-	stateSinkObject.Save(46, &t.creds)
-	stateSinkObject.Save(47, &t.noNewPrivs)
-	stateSinkObject.Save(48, &t.utsns)
-	stateSinkObject.Save(49, &t.ipcns)
-	stateSinkObject.Save(50, &t.mountNamespace)
-	stateSinkObject.Save(51, &t.parentDeathSignal)
-	stateSinkObject.Save(53, &t.cleartid)
-	stateSinkObject.Save(54, &t.allowedCPUMask)
-	stateSinkObject.Save(55, &t.cpu)
-	stateSinkObject.Save(56, &t.niceness)
-	stateSinkObject.Save(57, &t.numaPolicy)
-	stateSinkObject.Save(58, &t.numaNodeMask)
-	stateSinkObject.Save(59, &t.netns)
-	stateSinkObject.Save(60, &t.rseqCPU)
-	stateSinkObject.Save(61, &t.oldRSeqCPUAddr)
-	stateSinkObject.Save(62, &t.rseqAddr)
-	stateSinkObject.Save(63, &t.rseqSignature)
-	stateSinkObject.Save(64, &t.robustList)
-	stateSinkObject.Save(65, &t.startTime)
-	stateSinkObject.Save(66, &t.kcov)
-	stateSinkObject.Save(67, &t.cgroups)
-	stateSinkObject.Save(68, &t.memCgID)
-	stateSinkObject.Save(69, &t.userCounters)
-	stateSinkObject.Save(70, &t.sessionKeyring)
-	stateSinkObject.Save(71, &t.Origin)
-	stateSinkObject.Save(72, &t.onDestroyAction)
-	stateSinkObject.Save(73, &t.execveCredsMutexOwner)
+	stateSinkObject.SaveBool(17, &t.groupStopPending)
+	stateSinkObject.SaveBool(18, &t.freezeOrdered)
+	stateSinkObject.SaveBool(19, &t.hasFreezeCredit)
+	stateSinkObject.Save(20, &t.freezeCreditCgroup)
+	stateSinkObject.SaveBool(21, &t.groupStopAcknowledged)
+	stateSinkObject.SaveBool(22, &t.trapStopPending)
+	stateSinkObject.SaveBool(23, &t.trapNotifyPending)
+	stateSinkObject.Save(24, &t.stop)
+	stateSinkObject.Save(25, &t.exitStatus)
+	stateSinkObject.Save(26, &t.syscallRestartBlock)
+	stateSinkObject.Save(27, &t.k)
+	stateSinkObject.SaveString(28, &t.containerID)
+	stateSinkObject.Save(29, &t.image)
+	stateSinkObject.Save(31, &t.fdTable)
+	stateSinkObject.SaveBool(32, &t.userDumpable)
+	stateSinkObject.Save(34, &t.exitState)
+	stateSinkObject.SaveBool(35, &t.exitTracerNotified)
+	stateSinkObject.SaveBool(36, &t.exitTracerAcked)
+	stateSinkObject.SaveBool(37, &t.exitParentNotified)
+	stateSinkObject.SaveBool(38, &t.exitParentAcked)
+	stateSinkObject.Save(40, &t.ptracerCreds)
+	stateSinkObject.Save(41, &t.ptraceTracees)
+	stateSinkObject.SaveBool(42, &t.ptraceSeized)
+	stateSinkObject.Save(43, &t.ptraceOpts)
+	stateSinkObject.SaveInt(44, (*int)(&t.ptraceSyscallMode))
+	stateSinkObject.SaveBool(45, &t.ptraceSinglestep)
+	stateSinkObject.SaveInt32(46, &t.ptraceCode)
+	stateSinkObject.Save(47, &t.ptraceSiginfo)
+	stateSinkObject.SaveUint64(48, &t.ptraceEventMsg)
+	stateSinkObject.SaveBool(49, &t.ptraceYAMAExceptionAdded)
+	stateSinkObject.Save(50, &t.ioUsage)
+	stateSinkObject.Save(51, &t.creds)
+	stateSinkObject.SaveBool(52, &t.noNewPrivs)
+	stateSinkObject.Save(53, &t.utsns)
+	stateSinkObject.Save(54, &t.ipcns)
+	stateSinkObject.Save(55, &t.cgroupns)
+	stateSinkObject.Save(56, &t.mountNamespace)
+	stateSinkObject.Save(57, &t.parentDeathSignal)
+	stateSinkObject.Save(59, &t.cleartid)
+	stateSinkObject.Save(60, &t.allowedCPUMask)
+	stateSinkObject.Save(61, &t.cpu)
+	stateSinkObject.SaveUint(62, &t.scheduler)
+	stateSinkObject.SaveInt(63, &t.niceness)
+	stateSinkObject.SaveInt(64, &t.ioprio)
+	stateSinkObject.Save(65, &t.numaPolicy)
+	stateSinkObject.SaveUint64(66, &t.numaNodeMask)
+	stateSinkObject.Save(67, &t.netns)
+	stateSinkObject.SaveInt32(68, &t.rseqCPU)
+	stateSinkObject.Save(69, &t.oldRSeqCPUAddr)
+	stateSinkObject.Save(70, &t.rseqAddr)
+	stateSinkObject.SaveUint32(71, &t.rseqSignature)
+	stateSinkObject.Save(72, &t.robustList)
+	stateSinkObject.Save(73, &t.startTime)
+	stateSinkObject.Save(74, &t.kcov)
+	stateSinkObject.Save(75, &t.cgroups)
+	stateSinkObject.Save(76, &t.cgroup2)
+	stateSinkObject.Save(77, &t.memCgID)
+	stateSinkObject.Save(78, &t.userCounters)
+	stateSinkObject.Save(79, &t.sessionKeyring)
+	stateSinkObject.Save(80, &t.personality)
+	stateSinkObject.SaveInt(81, (*int)(&t.Origin))
+	stateSinkObject.Save(82, &t.onDestroyAction)
+	stateSinkObject.Save(83, &t.execveCredsMutexOwner)
+	stateSinkObject.Save(84, &t.pid)
+	stateSinkObject.SaveValue(30, fsContextValue)
+	stateSinkObject.SaveValue(33, vforkParentValue)
+	stateSinkObject.SaveValue(39, ptraceTracerValue)
+	stateSinkObject.SaveValue(58, seccompValue)
 }
 
 // +checklocksignore
@@ -1596,77 +1932,107 @@ func (t *Task) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(1, &t.runState)
 	stateSourceObject.Load(2, &t.taskWorkCount)
 	stateSourceObject.Load(3, &t.taskWork)
-	stateSourceObject.Load(4, &t.haveSyscallReturn)
-	stateSourceObject.Load(5, &t.gostate)
-	stateSourceObject.Load(6, &t.gostateTime)
+	stateSourceObject.LoadBool(4, &t.haveSyscallReturn)
+	stateSourceObject.LoadBool(5, &t.bypassSeccompRestartSyscall)
+	stateSourceObject.Load(6, &t.gostate)
 	stateSourceObject.Load(7, &t.appCPUClock)
 	stateSourceObject.Load(8, &t.appSysCPUClock)
 	stateSourceObject.Load(9, &t.yieldCount)
 	stateSourceObject.Load(10, &t.pendingSignals)
 	stateSourceObject.Load(11, &t.signalMask)
 	stateSourceObject.Load(12, &t.realSignalMask)
-	stateSourceObject.Load(13, &t.haveSavedSignalMask)
+	stateSourceObject.LoadBool(13, &t.haveSavedSignalMask)
 	stateSourceObject.Load(14, &t.savedSignalMask)
 	stateSourceObject.Load(15, &t.signalStack)
 	stateSourceObject.Load(16, &t.signalQueue)
-	stateSourceObject.Load(17, &t.groupStopPending)
-	stateSourceObject.Load(18, &t.groupStopAcknowledged)
-	stateSourceObject.Load(19, &t.trapStopPending)
-	stateSourceObject.Load(20, &t.trapNotifyPending)
-	stateSourceObject.Load(21, &t.stop)
-	stateSourceObject.Load(22, &t.exitStatus)
-	stateSourceObject.Load(23, &t.syscallRestartBlock)
-	stateSourceObject.Load(24, &t.k)
-	stateSourceObject.Load(25, &t.containerID)
-	stateSourceObject.Load(26, &t.image)
-	stateSourceObject.Load(28, &t.fdTable)
-	stateSourceObject.Load(30, &t.exitState)
-	stateSourceObject.Load(31, &t.exitTracerNotified)
-	stateSourceObject.Load(32, &t.exitTracerAcked)
-	stateSourceObject.Load(33, &t.exitParentNotified)
-	stateSourceObject.Load(34, &t.exitParentAcked)
-	stateSourceObject.Load(36, &t.ptraceTracees)
-	stateSourceObject.Load(37, &t.ptraceSeized)
-	stateSourceObject.Load(38, &t.ptraceOpts)
-	stateSourceObject.Load(39, &t.ptraceSyscallMode)
-	stateSourceObject.Load(40, &t.ptraceSinglestep)
-	stateSourceObject.Load(41, &t.ptraceCode)
-	stateSourceObject.Load(42, &t.ptraceSiginfo)
-	stateSourceObject.Load(43, &t.ptraceEventMsg)
-	stateSourceObject.Load(44, &t.ptraceYAMAExceptionAdded)
-	stateSourceObject.Load(45, &t.ioUsage)
-	stateSourceObject.Load(46, &t.creds)
-	stateSourceObject.Load(47, &t.noNewPrivs)
-	stateSourceObject.Load(48, &t.utsns)
-	stateSourceObject.Load(49, &t.ipcns)
-	stateSourceObject.Load(50, &t.mountNamespace)
-	stateSourceObject.Load(51, &t.parentDeathSignal)
-	stateSourceObject.Load(53, &t.cleartid)
-	stateSourceObject.Load(54, &t.allowedCPUMask)
-	stateSourceObject.Load(55, &t.cpu)
-	stateSourceObject.Load(56, &t.niceness)
-	stateSourceObject.Load(57, &t.numaPolicy)
-	stateSourceObject.Load(58, &t.numaNodeMask)
-	stateSourceObject.Load(59, &t.netns)
-	stateSourceObject.Load(60, &t.rseqCPU)
-	stateSourceObject.Load(61, &t.oldRSeqCPUAddr)
-	stateSourceObject.Load(62, &t.rseqAddr)
-	stateSourceObject.Load(63, &t.rseqSignature)
-	stateSourceObject.Load(64, &t.robustList)
-	stateSourceObject.Load(65, &t.startTime)
-	stateSourceObject.Load(66, &t.kcov)
-	stateSourceObject.Load(67, &t.cgroups)
-	stateSourceObject.Load(68, &t.memCgID)
-	stateSourceObject.Load(69, &t.userCounters)
-	stateSourceObject.Load(70, &t.sessionKeyring)
-	stateSourceObject.Load(71, &t.Origin)
-	stateSourceObject.Load(72, &t.onDestroyAction)
-	stateSourceObject.Load(73, &t.execveCredsMutexOwner)
-	stateSourceObject.LoadValue(27, new(*FSContext), func(y any) { t.loadFsContext(ctx, y.(*FSContext)) })
-	stateSourceObject.LoadValue(29, new(*Task), func(y any) { t.loadVforkParent(ctx, y.(*Task)) })
-	stateSourceObject.LoadValue(35, new(*Task), func(y any) { t.loadPtraceTracer(ctx, y.(*Task)) })
-	stateSourceObject.LoadValue(52, new(*taskSeccomp), func(y any) { t.loadSeccomp(ctx, y.(*taskSeccomp)) })
-	stateSourceObject.AfterLoad(func() { t.afterLoad(ctx) })
+	stateSourceObject.LoadBool(17, &t.groupStopPending)
+	stateSourceObject.LoadBool(18, &t.freezeOrdered)
+	stateSourceObject.LoadBool(19, &t.hasFreezeCredit)
+	stateSourceObject.Load(20, &t.freezeCreditCgroup)
+	stateSourceObject.LoadBool(21, &t.groupStopAcknowledged)
+	stateSourceObject.LoadBool(22, &t.trapStopPending)
+	stateSourceObject.LoadBool(23, &t.trapNotifyPending)
+	stateSourceObject.Load(24, &t.stop)
+	stateSourceObject.Load(25, &t.exitStatus)
+	stateSourceObject.Load(26, &t.syscallRestartBlock)
+	stateSourceObject.Load(27, &t.k)
+	stateSourceObject.LoadString(28, &t.containerID)
+	stateSourceObject.Load(29, &t.image)
+	stateSourceObject.Load(31, &t.fdTable)
+	stateSourceObject.LoadBool(32, &t.userDumpable)
+	stateSourceObject.Load(34, &t.exitState)
+	stateSourceObject.LoadBool(35, &t.exitTracerNotified)
+	stateSourceObject.LoadBool(36, &t.exitTracerAcked)
+	stateSourceObject.LoadBool(37, &t.exitParentNotified)
+	stateSourceObject.LoadBool(38, &t.exitParentAcked)
+	stateSourceObject.Load(40, &t.ptracerCreds)
+	stateSourceObject.Load(41, &t.ptraceTracees)
+	stateSourceObject.LoadBool(42, &t.ptraceSeized)
+	stateSourceObject.Load(43, &t.ptraceOpts)
+	stateSourceObject.LoadInt(44, (*int)(&t.ptraceSyscallMode))
+	stateSourceObject.LoadBool(45, &t.ptraceSinglestep)
+	stateSourceObject.LoadInt32(46, &t.ptraceCode)
+	stateSourceObject.Load(47, &t.ptraceSiginfo)
+	stateSourceObject.LoadUint64(48, &t.ptraceEventMsg)
+	stateSourceObject.LoadBool(49, &t.ptraceYAMAExceptionAdded)
+	stateSourceObject.Load(50, &t.ioUsage)
+	stateSourceObject.Load(51, &t.creds)
+	stateSourceObject.LoadBool(52, &t.noNewPrivs)
+	stateSourceObject.Load(53, &t.utsns)
+	stateSourceObject.Load(54, &t.ipcns)
+	stateSourceObject.Load(55, &t.cgroupns)
+	stateSourceObject.Load(56, &t.mountNamespace)
+	stateSourceObject.Load(57, &t.parentDeathSignal)
+	stateSourceObject.Load(59, &t.cleartid)
+	stateSourceObject.Load(60, &t.allowedCPUMask)
+	stateSourceObject.Load(61, &t.cpu)
+	stateSourceObject.LoadUint(62, &t.scheduler)
+	stateSourceObject.LoadInt(63, &t.niceness)
+	stateSourceObject.LoadInt(64, &t.ioprio)
+	stateSourceObject.Load(65, &t.numaPolicy)
+	stateSourceObject.LoadUint64(66, &t.numaNodeMask)
+	stateSourceObject.Load(67, &t.netns)
+	stateSourceObject.LoadInt32(68, &t.rseqCPU)
+	stateSourceObject.Load(69, &t.oldRSeqCPUAddr)
+	stateSourceObject.Load(70, &t.rseqAddr)
+	stateSourceObject.LoadUint32(71, &t.rseqSignature)
+	stateSourceObject.Load(72, &t.robustList)
+	stateSourceObject.Load(73, &t.startTime)
+	stateSourceObject.Load(74, &t.kcov)
+	stateSourceObject.Load(75, &t.cgroups)
+	stateSourceObject.Load(76, &t.cgroup2)
+	stateSourceObject.Load(77, &t.memCgID)
+	stateSourceObject.Load(78, &t.userCounters)
+	stateSourceObject.Load(79, &t.sessionKeyring)
+	stateSourceObject.Load(80, &t.personality)
+	stateSourceObject.LoadInt(81, (*int)(&t.Origin))
+	stateSourceObject.Load(82, &t.onDestroyAction)
+	stateSourceObject.Load(83, &t.execveCredsMutexOwner)
+	stateSourceObject.Load(84, &t.pid)
+	stateSourceObject.LoadValueTo(30, (**FSContext)(nil), t)
+	stateSourceObject.LoadValueTo(33, (**Task)(nil), t)
+	stateSourceObject.LoadValueTo(39, (**Task)(nil), t)
+	stateSourceObject.LoadValueTo(58, (**taskSeccomp)(nil), t)
+	stateSourceObject.AfterLoadTo(t)
+}
+
+// +checklocksignore
+func (t *Task) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 30:
+		t.loadFsContext(ctx, stateValue.(*FSContext))
+	case 33:
+		t.loadVforkParent(ctx, stateValue.(*Task))
+	case 39:
+		t.loadPtraceTracer(ctx, stateValue.(*Task))
+	case 58:
+		t.loadSeccomp(ctx, stateValue.(*taskSeccomp))
+	}
+}
+
+// +checklocksignore
+func (t *Task) StateAfterLoad(ctx context.Context) {
+	t.afterLoad(ctx)
 }
 
 func (l *itimerRealListener) StateTypeName() string {
@@ -1811,7 +2177,7 @@ func (r *runSyscallAfterPtraceEventClone) beforeSave() {}
 func (r *runSyscallAfterPtraceEventClone) StateSave(stateSinkObject state.Sink) {
 	r.beforeSave()
 	stateSinkObject.Save(0, &r.vforkChild)
-	stateSinkObject.Save(1, &r.vforkChildTID)
+	stateSinkObject.SaveInt32(1, (*int32)(&r.vforkChildTID))
 }
 
 func (r *runSyscallAfterPtraceEventClone) afterLoad(context.Context) {}
@@ -1819,7 +2185,7 @@ func (r *runSyscallAfterPtraceEventClone) afterLoad(context.Context) {}
 // +checklocksignore
 func (r *runSyscallAfterPtraceEventClone) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.vforkChild)
-	stateSourceObject.Load(1, &r.vforkChildTID)
+	stateSourceObject.LoadInt32(1, (*int32)(&r.vforkChildTID))
 }
 
 func (r *runSyscallAfterVforkStop) StateTypeName() string {
@@ -1837,14 +2203,14 @@ func (r *runSyscallAfterVforkStop) beforeSave() {}
 // +checklocksignore
 func (r *runSyscallAfterVforkStop) StateSave(stateSinkObject state.Sink) {
 	r.beforeSave()
-	stateSinkObject.Save(0, &r.childTID)
+	stateSinkObject.SaveInt32(0, (*int32)(&r.childTID))
 }
 
 func (r *runSyscallAfterVforkStop) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (r *runSyscallAfterVforkStop) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &r.childTID)
+	stateSourceObject.LoadInt32(0, (*int32)(&r.childTID))
 }
 
 func (v *vforkStop) StateTypeName() string {
@@ -1877,6 +2243,7 @@ func (r *runExecveAfterExecveCredsLock) StateFields() []string {
 		"argv",
 		"envv",
 		"pathname",
+		"execfn",
 		"flags",
 		"executable",
 		"closeOnExec",
@@ -1890,10 +2257,11 @@ func (r *runExecveAfterExecveCredsLock) StateSave(stateSinkObject state.Sink) {
 	r.beforeSave()
 	stateSinkObject.Save(0, &r.argv)
 	stateSinkObject.Save(1, &r.envv)
-	stateSinkObject.Save(2, &r.pathname)
-	stateSinkObject.Save(3, &r.flags)
-	stateSinkObject.Save(4, &r.executable)
-	stateSinkObject.Save(5, &r.closeOnExec)
+	stateSinkObject.SaveString(2, &r.pathname)
+	stateSinkObject.SaveString(3, &r.execfn)
+	stateSinkObject.SaveInt32(4, &r.flags)
+	stateSinkObject.Save(5, &r.executable)
+	stateSinkObject.SaveBool(6, &r.closeOnExec)
 }
 
 func (r *runExecveAfterExecveCredsLock) afterLoad(context.Context) {}
@@ -1902,10 +2270,11 @@ func (r *runExecveAfterExecveCredsLock) afterLoad(context.Context) {}
 func (r *runExecveAfterExecveCredsLock) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.argv)
 	stateSourceObject.Load(1, &r.envv)
-	stateSourceObject.Load(2, &r.pathname)
-	stateSourceObject.Load(3, &r.flags)
-	stateSourceObject.Load(4, &r.executable)
-	stateSourceObject.Load(5, &r.closeOnExec)
+	stateSourceObject.LoadString(2, &r.pathname)
+	stateSourceObject.LoadString(3, &r.execfn)
+	stateSourceObject.LoadInt32(4, &r.flags)
+	stateSourceObject.Load(5, &r.executable)
+	stateSourceObject.LoadBool(6, &r.closeOnExec)
 }
 
 func (s *siblingExitStop) StateTypeName() string {
@@ -1948,7 +2317,7 @@ func (r *runExecveAfterSiblingExitStop) StateSave(stateSinkObject state.Sink) {
 	r.beforeSave()
 	stateSinkObject.Save(0, &r.image)
 	stateSinkObject.Save(1, &r.newCreds)
-	stateSinkObject.Save(2, &r.secureExec)
+	stateSinkObject.SaveBool(2, &r.secureExec)
 }
 
 func (r *runExecveAfterSiblingExitStop) afterLoad(context.Context) {}
@@ -1957,7 +2326,7 @@ func (r *runExecveAfterSiblingExitStop) afterLoad(context.Context) {}
 func (r *runExecveAfterSiblingExitStop) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.image)
 	stateSourceObject.Load(1, &r.newCreds)
-	stateSourceObject.Load(2, &r.secureExec)
+	stateSourceObject.LoadBool(2, &r.secureExec)
 }
 
 func (e *execveCredsMutexStop) StateTypeName() string {
@@ -2055,6 +2424,7 @@ func (image *TaskImage) StateFields() []string {
 		"MemoryManager",
 		"fu",
 		"st",
+		"NotDumpable",
 	}
 }
 
@@ -2065,22 +2435,32 @@ func (image *TaskImage) StateSave(stateSinkObject state.Sink) {
 	image.beforeSave()
 	stValue := image.saveSt()
 	_ = (syscallTableInfo)(stValue)
-	stateSinkObject.SaveValue(4, stValue)
-	stateSinkObject.Save(0, &image.Name)
+	stateSinkObject.SaveString(0, &image.Name)
 	stateSinkObject.Save(1, &image.Arch)
 	stateSinkObject.Save(2, &image.MemoryManager)
 	stateSinkObject.Save(3, &image.fu)
+	stateSinkObject.SaveBool(5, &image.NotDumpable)
+	stateSinkObject.SaveValue(4, stValue)
 }
 
 func (image *TaskImage) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (image *TaskImage) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &image.Name)
+	stateSourceObject.LoadString(0, &image.Name)
 	stateSourceObject.Load(1, &image.Arch)
 	stateSourceObject.Load(2, &image.MemoryManager)
 	stateSourceObject.Load(3, &image.fu)
-	stateSourceObject.LoadValue(4, new(syscallTableInfo), func(y any) { image.loadSt(ctx, y.(syscallTableInfo)) })
+	stateSourceObject.LoadBool(5, &image.NotDumpable)
+	stateSourceObject.LoadValueTo(4, (*syscallTableInfo)(nil), image)
+}
+
+// +checklocksignore
+func (image *TaskImage) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 4:
+		image.loadSt(ctx, stateValue.(syscallTableInfo))
+	}
 }
 
 func (l *taskList) StateTypeName() string {
@@ -2179,6 +2559,27 @@ func (g *groupStop) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (g *groupStop) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+}
+
+func (f *frozenStop) StateTypeName() string {
+	return "pkg/sentry/kernel.frozenStop"
+}
+
+func (f *frozenStop) StateFields() []string {
+	return []string{}
+}
+
+func (f *frozenStop) beforeSave() {}
+
+// +checklocksignore
+func (f *frozenStop) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+}
+
+func (f *frozenStop) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *frozenStop) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 }
 
 func (r *runInterrupt) StateTypeName() string {
@@ -2324,6 +2725,7 @@ func (tg *ThreadGroup) StateFields() []string {
 		"groupContNotify",
 		"groupContInterrupted",
 		"groupContWaitable",
+		"signalUnkillable",
 		"exiting",
 		"exitStatus",
 		"terminationSignal",
@@ -2356,9 +2758,11 @@ func (tg *ThreadGroup) StateFields() []string {
 		"oomScoreAdj",
 		"isChildSubreaper",
 		"hasChildSubreaper",
+		"containerInit",
 		"execveCredsMutexLocked",
 		"execveCredsMutexWaiters",
 		"sigsegvLockCount",
+		"coredumpFilter",
 	}
 }
 
@@ -2369,56 +2773,59 @@ func (tg *ThreadGroup) StateSave(stateSinkObject state.Sink) {
 	tg.beforeSave()
 	appCPUClockLastValue := tg.saveAppCPUClockLast()
 	_ = (*Task)(appCPUClockLastValue)
-	stateSinkObject.SaveValue(26, appCPUClockLastValue)
 	appSysCPUClockLastValue := tg.saveAppSysCPUClockLast()
 	_ = (*Task)(appSysCPUClockLastValue)
-	stateSinkObject.SaveValue(28, appSysCPUClockLastValue)
 	oldRSeqCriticalValue := tg.saveOldRSeqCritical()
 	_ = (*OldRSeqCriticalRegion)(oldRSeqCriticalValue)
-	stateSinkObject.SaveValue(38, oldRSeqCriticalValue)
 	stateSinkObject.Save(0, &tg.threadGroupNode)
 	stateSinkObject.Save(1, &tg.signalHandlers)
 	stateSinkObject.Save(2, &tg.pendingSignals)
-	stateSinkObject.Save(3, &tg.groupStopDequeued)
+	stateSinkObject.SaveBool(3, &tg.groupStopDequeued)
 	stateSinkObject.Save(4, &tg.groupStopSignal)
-	stateSinkObject.Save(5, &tg.groupStopPendingCount)
-	stateSinkObject.Save(6, &tg.groupStopComplete)
-	stateSinkObject.Save(7, &tg.groupStopWaitable)
-	stateSinkObject.Save(8, &tg.groupContNotify)
-	stateSinkObject.Save(9, &tg.groupContInterrupted)
-	stateSinkObject.Save(10, &tg.groupContWaitable)
-	stateSinkObject.Save(11, &tg.exiting)
-	stateSinkObject.Save(12, &tg.exitStatus)
-	stateSinkObject.Save(13, &tg.terminationSignal)
-	stateSinkObject.Save(14, &tg.itimerRealTimer)
-	stateSinkObject.Save(15, &tg.itimerRealListener)
-	stateSinkObject.Save(16, &tg.itimerVirtTimer)
-	stateSinkObject.Save(17, &tg.itimerVirtListener)
-	stateSinkObject.Save(18, &tg.itimerProfTimer)
-	stateSinkObject.Save(19, &tg.itimerProfListener)
-	stateSinkObject.Save(20, &tg.rlimitCPUSoftTimer)
-	stateSinkObject.Save(21, &tg.rlimitCPUSoftListener)
-	stateSinkObject.Save(22, &tg.rlimitCPUHardTimer)
-	stateSinkObject.Save(23, &tg.rlimitCPUHardListener)
-	stateSinkObject.Save(24, &tg.timers)
-	stateSinkObject.Save(25, &tg.nextTimerID)
-	stateSinkObject.Save(27, &tg.appCPUClock)
-	stateSinkObject.Save(29, &tg.appSysCPUClock)
-	stateSinkObject.Save(30, &tg.yieldCount)
-	stateSinkObject.Save(31, &tg.childCPUStats)
-	stateSinkObject.Save(32, &tg.ioUsage)
-	stateSinkObject.Save(33, &tg.maxRSS)
-	stateSinkObject.Save(34, &tg.childMaxRSS)
-	stateSinkObject.Save(35, &tg.limits)
-	stateSinkObject.Save(36, &tg.processGroup)
-	stateSinkObject.Save(37, &tg.execed)
-	stateSinkObject.Save(39, &tg.tty)
-	stateSinkObject.Save(40, &tg.oomScoreAdj)
-	stateSinkObject.Save(41, &tg.isChildSubreaper)
-	stateSinkObject.Save(42, &tg.hasChildSubreaper)
-	stateSinkObject.Save(43, &tg.execveCredsMutexLocked)
-	stateSinkObject.Save(44, &tg.execveCredsMutexWaiters)
-	stateSinkObject.Save(45, &tg.sigsegvLockCount)
+	stateSinkObject.SaveInt(5, &tg.groupStopPendingCount)
+	stateSinkObject.SaveBool(6, &tg.groupStopComplete)
+	stateSinkObject.SaveBool(7, &tg.groupStopWaitable)
+	stateSinkObject.SaveBool(8, &tg.groupContNotify)
+	stateSinkObject.SaveBool(9, &tg.groupContInterrupted)
+	stateSinkObject.SaveBool(10, &tg.groupContWaitable)
+	stateSinkObject.Save(11, &tg.signalUnkillable)
+	stateSinkObject.SaveBool(12, &tg.exiting)
+	stateSinkObject.Save(13, &tg.exitStatus)
+	stateSinkObject.Save(14, &tg.terminationSignal)
+	stateSinkObject.Save(15, &tg.itimerRealTimer)
+	stateSinkObject.Save(16, &tg.itimerRealListener)
+	stateSinkObject.Save(17, &tg.itimerVirtTimer)
+	stateSinkObject.Save(18, &tg.itimerVirtListener)
+	stateSinkObject.Save(19, &tg.itimerProfTimer)
+	stateSinkObject.Save(20, &tg.itimerProfListener)
+	stateSinkObject.Save(21, &tg.rlimitCPUSoftTimer)
+	stateSinkObject.Save(22, &tg.rlimitCPUSoftListener)
+	stateSinkObject.Save(23, &tg.rlimitCPUHardTimer)
+	stateSinkObject.Save(24, &tg.rlimitCPUHardListener)
+	stateSinkObject.Save(25, &tg.timers)
+	stateSinkObject.Save(26, &tg.nextTimerID)
+	stateSinkObject.Save(28, &tg.appCPUClock)
+	stateSinkObject.Save(30, &tg.appSysCPUClock)
+	stateSinkObject.Save(31, &tg.yieldCount)
+	stateSinkObject.Save(32, &tg.childCPUStats)
+	stateSinkObject.Save(33, &tg.ioUsage)
+	stateSinkObject.SaveUint64(34, &tg.maxRSS)
+	stateSinkObject.SaveUint64(35, &tg.childMaxRSS)
+	stateSinkObject.Save(36, &tg.limits)
+	stateSinkObject.Save(37, &tg.processGroup)
+	stateSinkObject.SaveBool(38, &tg.execed)
+	stateSinkObject.Save(40, &tg.tty)
+	stateSinkObject.Save(41, &tg.oomScoreAdj)
+	stateSinkObject.SaveBool(42, &tg.isChildSubreaper)
+	stateSinkObject.SaveBool(43, &tg.hasChildSubreaper)
+	stateSinkObject.SaveBool(44, &tg.containerInit)
+	stateSinkObject.SaveBool(45, &tg.execveCredsMutexLocked)
+	stateSinkObject.Save(46, &tg.execveCredsMutexWaiters)
+	stateSinkObject.Save(47, &tg.sigsegvLockCount)
+	stateSinkObject.Save(48, &tg.coredumpFilter)
+	stateSinkObject.SaveValue(27, appCPUClockLastValue)
+	stateSinkObject.SaveValue(29, appSysCPUClockLastValue)
+	stateSinkObject.SaveValue(39, oldRSeqCriticalValue)
 }
 
 func (tg *ThreadGroup) afterLoad(context.Context) {}
@@ -2428,49 +2835,64 @@ func (tg *ThreadGroup) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.Load(0, &tg.threadGroupNode)
 	stateSourceObject.Load(1, &tg.signalHandlers)
 	stateSourceObject.Load(2, &tg.pendingSignals)
-	stateSourceObject.Load(3, &tg.groupStopDequeued)
+	stateSourceObject.LoadBool(3, &tg.groupStopDequeued)
 	stateSourceObject.Load(4, &tg.groupStopSignal)
-	stateSourceObject.Load(5, &tg.groupStopPendingCount)
-	stateSourceObject.Load(6, &tg.groupStopComplete)
-	stateSourceObject.Load(7, &tg.groupStopWaitable)
-	stateSourceObject.Load(8, &tg.groupContNotify)
-	stateSourceObject.Load(9, &tg.groupContInterrupted)
-	stateSourceObject.Load(10, &tg.groupContWaitable)
-	stateSourceObject.Load(11, &tg.exiting)
-	stateSourceObject.Load(12, &tg.exitStatus)
-	stateSourceObject.Load(13, &tg.terminationSignal)
-	stateSourceObject.Load(14, &tg.itimerRealTimer)
-	stateSourceObject.Load(15, &tg.itimerRealListener)
-	stateSourceObject.Load(16, &tg.itimerVirtTimer)
-	stateSourceObject.Load(17, &tg.itimerVirtListener)
-	stateSourceObject.Load(18, &tg.itimerProfTimer)
-	stateSourceObject.Load(19, &tg.itimerProfListener)
-	stateSourceObject.Load(20, &tg.rlimitCPUSoftTimer)
-	stateSourceObject.Load(21, &tg.rlimitCPUSoftListener)
-	stateSourceObject.Load(22, &tg.rlimitCPUHardTimer)
-	stateSourceObject.Load(23, &tg.rlimitCPUHardListener)
-	stateSourceObject.Load(24, &tg.timers)
-	stateSourceObject.Load(25, &tg.nextTimerID)
-	stateSourceObject.Load(27, &tg.appCPUClock)
-	stateSourceObject.Load(29, &tg.appSysCPUClock)
-	stateSourceObject.Load(30, &tg.yieldCount)
-	stateSourceObject.Load(31, &tg.childCPUStats)
-	stateSourceObject.Load(32, &tg.ioUsage)
-	stateSourceObject.Load(33, &tg.maxRSS)
-	stateSourceObject.Load(34, &tg.childMaxRSS)
-	stateSourceObject.Load(35, &tg.limits)
-	stateSourceObject.Load(36, &tg.processGroup)
-	stateSourceObject.Load(37, &tg.execed)
-	stateSourceObject.Load(39, &tg.tty)
-	stateSourceObject.Load(40, &tg.oomScoreAdj)
-	stateSourceObject.Load(41, &tg.isChildSubreaper)
-	stateSourceObject.Load(42, &tg.hasChildSubreaper)
-	stateSourceObject.Load(43, &tg.execveCredsMutexLocked)
-	stateSourceObject.Load(44, &tg.execveCredsMutexWaiters)
-	stateSourceObject.Load(45, &tg.sigsegvLockCount)
-	stateSourceObject.LoadValue(26, new(*Task), func(y any) { tg.loadAppCPUClockLast(ctx, y.(*Task)) })
-	stateSourceObject.LoadValue(28, new(*Task), func(y any) { tg.loadAppSysCPUClockLast(ctx, y.(*Task)) })
-	stateSourceObject.LoadValue(38, new(*OldRSeqCriticalRegion), func(y any) { tg.loadOldRSeqCritical(ctx, y.(*OldRSeqCriticalRegion)) })
+	stateSourceObject.LoadInt(5, &tg.groupStopPendingCount)
+	stateSourceObject.LoadBool(6, &tg.groupStopComplete)
+	stateSourceObject.LoadBool(7, &tg.groupStopWaitable)
+	stateSourceObject.LoadBool(8, &tg.groupContNotify)
+	stateSourceObject.LoadBool(9, &tg.groupContInterrupted)
+	stateSourceObject.LoadBool(10, &tg.groupContWaitable)
+	stateSourceObject.Load(11, &tg.signalUnkillable)
+	stateSourceObject.LoadBool(12, &tg.exiting)
+	stateSourceObject.Load(13, &tg.exitStatus)
+	stateSourceObject.Load(14, &tg.terminationSignal)
+	stateSourceObject.Load(15, &tg.itimerRealTimer)
+	stateSourceObject.Load(16, &tg.itimerRealListener)
+	stateSourceObject.Load(17, &tg.itimerVirtTimer)
+	stateSourceObject.Load(18, &tg.itimerVirtListener)
+	stateSourceObject.Load(19, &tg.itimerProfTimer)
+	stateSourceObject.Load(20, &tg.itimerProfListener)
+	stateSourceObject.Load(21, &tg.rlimitCPUSoftTimer)
+	stateSourceObject.Load(22, &tg.rlimitCPUSoftListener)
+	stateSourceObject.Load(23, &tg.rlimitCPUHardTimer)
+	stateSourceObject.Load(24, &tg.rlimitCPUHardListener)
+	stateSourceObject.Load(25, &tg.timers)
+	stateSourceObject.Load(26, &tg.nextTimerID)
+	stateSourceObject.Load(28, &tg.appCPUClock)
+	stateSourceObject.Load(30, &tg.appSysCPUClock)
+	stateSourceObject.Load(31, &tg.yieldCount)
+	stateSourceObject.Load(32, &tg.childCPUStats)
+	stateSourceObject.Load(33, &tg.ioUsage)
+	stateSourceObject.LoadUint64(34, &tg.maxRSS)
+	stateSourceObject.LoadUint64(35, &tg.childMaxRSS)
+	stateSourceObject.Load(36, &tg.limits)
+	stateSourceObject.Load(37, &tg.processGroup)
+	stateSourceObject.LoadBool(38, &tg.execed)
+	stateSourceObject.Load(40, &tg.tty)
+	stateSourceObject.Load(41, &tg.oomScoreAdj)
+	stateSourceObject.LoadBool(42, &tg.isChildSubreaper)
+	stateSourceObject.LoadBool(43, &tg.hasChildSubreaper)
+	stateSourceObject.LoadBool(44, &tg.containerInit)
+	stateSourceObject.LoadBool(45, &tg.execveCredsMutexLocked)
+	stateSourceObject.Load(46, &tg.execveCredsMutexWaiters)
+	stateSourceObject.Load(47, &tg.sigsegvLockCount)
+	stateSourceObject.Load(48, &tg.coredumpFilter)
+	stateSourceObject.LoadValueTo(27, (**Task)(nil), tg)
+	stateSourceObject.LoadValueTo(29, (**Task)(nil), tg)
+	stateSourceObject.LoadValueTo(39, (**OldRSeqCriticalRegion)(nil), tg)
+}
+
+// +checklocksignore
+func (tg *ThreadGroup) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 27:
+		tg.loadAppCPUClockLast(ctx, stateValue.(*Task))
+	case 29:
+		tg.loadAppSysCPUClockLast(ctx, stateValue.(*Task))
+	case 39:
+		tg.loadOldRSeqCritical(ctx, stateValue.(*OldRSeqCriticalRegion))
+	}
 }
 
 func (s *sigsegvLockStop) StateTypeName() string {
@@ -2514,17 +2936,22 @@ func (ts *TaskSet) StateSave(stateSinkObject state.Sink) {
 	ts.beforeSave()
 	stateSinkObject.Save(0, &ts.Root)
 	stateSinkObject.Save(1, &ts.sessions)
-	stateSinkObject.Save(2, &ts.liveTasks)
-	stateSinkObject.Save(3, &ts.noNewTasksIfZeroLive)
+	stateSinkObject.SaveUint32(2, &ts.liveTasks)
+	stateSinkObject.SaveBool(3, &ts.noNewTasksIfZeroLive)
 }
 
 // +checklocksignore
 func (ts *TaskSet) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &ts.Root)
 	stateSourceObject.Load(1, &ts.sessions)
-	stateSourceObject.Load(2, &ts.liveTasks)
-	stateSourceObject.Load(3, &ts.noNewTasksIfZeroLive)
-	stateSourceObject.AfterLoad(func() { ts.afterLoad(ctx) })
+	stateSourceObject.LoadUint32(2, &ts.liveTasks)
+	stateSourceObject.LoadBool(3, &ts.noNewTasksIfZeroLive)
+	stateSourceObject.AfterLoadTo(ts)
+}
+
+// +checklocksignore
+func (ts *TaskSet) StateAfterLoad(ctx context.Context) {
+	ts.afterLoad(ctx)
 }
 
 func (ns *PIDNamespace) StateTypeName() string {
@@ -2538,6 +2965,7 @@ func (ns *PIDNamespace) StateFields() []string {
 		"userns",
 		"id",
 		"last",
+		"noInit",
 		"tasks",
 		"tids",
 		"tgids",
@@ -2559,18 +2987,19 @@ func (ns *PIDNamespace) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &ns.owner)
 	stateSinkObject.Save(1, &ns.parent)
 	stateSinkObject.Save(2, &ns.userns)
-	stateSinkObject.Save(3, &ns.id)
-	stateSinkObject.Save(4, &ns.last)
-	stateSinkObject.Save(5, &ns.tasks)
-	stateSinkObject.Save(6, &ns.tids)
-	stateSinkObject.Save(7, &ns.tgids)
-	stateSinkObject.Save(8, &ns.sessions)
-	stateSinkObject.Save(9, &ns.sids)
-	stateSinkObject.Save(10, &ns.processGroups)
-	stateSinkObject.Save(11, &ns.pgids)
-	stateSinkObject.Save(12, &ns.exiting)
-	stateSinkObject.Save(13, &ns.extra)
-	stateSinkObject.Save(14, &ns.inode)
+	stateSinkObject.SaveUint64(3, &ns.id)
+	stateSinkObject.SaveInt32(4, (*int32)(&ns.last))
+	stateSinkObject.SaveBool(5, &ns.noInit)
+	stateSinkObject.Save(6, &ns.tasks)
+	stateSinkObject.Save(7, &ns.tids)
+	stateSinkObject.Save(8, &ns.tgids)
+	stateSinkObject.Save(9, &ns.sessions)
+	stateSinkObject.Save(10, &ns.sids)
+	stateSinkObject.Save(11, &ns.processGroups)
+	stateSinkObject.Save(12, &ns.pgids)
+	stateSinkObject.SaveBool(13, &ns.exiting)
+	stateSinkObject.Save(14, &ns.extra)
+	stateSinkObject.Save(15, &ns.inode)
 }
 
 func (ns *PIDNamespace) afterLoad(context.Context) {}
@@ -2580,18 +3009,19 @@ func (ns *PIDNamespace) StateLoad(ctx context.Context, stateSourceObject state.S
 	stateSourceObject.Load(0, &ns.owner)
 	stateSourceObject.Load(1, &ns.parent)
 	stateSourceObject.Load(2, &ns.userns)
-	stateSourceObject.Load(3, &ns.id)
-	stateSourceObject.Load(4, &ns.last)
-	stateSourceObject.Load(5, &ns.tasks)
-	stateSourceObject.Load(6, &ns.tids)
-	stateSourceObject.Load(7, &ns.tgids)
-	stateSourceObject.Load(8, &ns.sessions)
-	stateSourceObject.Load(9, &ns.sids)
-	stateSourceObject.Load(10, &ns.processGroups)
-	stateSourceObject.Load(11, &ns.pgids)
-	stateSourceObject.Load(12, &ns.exiting)
-	stateSourceObject.Load(13, &ns.extra)
-	stateSourceObject.Load(14, &ns.inode)
+	stateSourceObject.LoadUint64(3, &ns.id)
+	stateSourceObject.LoadInt32(4, (*int32)(&ns.last))
+	stateSourceObject.LoadBool(5, &ns.noInit)
+	stateSourceObject.Load(6, &ns.tasks)
+	stateSourceObject.Load(7, &ns.tids)
+	stateSourceObject.Load(8, &ns.tgids)
+	stateSourceObject.Load(9, &ns.sessions)
+	stateSourceObject.Load(10, &ns.sids)
+	stateSourceObject.Load(11, &ns.processGroups)
+	stateSourceObject.Load(12, &ns.pgids)
+	stateSourceObject.LoadBool(13, &ns.exiting)
+	stateSourceObject.Load(14, &ns.extra)
+	stateSourceObject.Load(15, &ns.inode)
 }
 
 func (t *threadGroupNode) StateTypeName() string {
@@ -2623,9 +3053,9 @@ func (t *threadGroupNode) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(3, &t.leader)
 	stateSinkObject.Save(4, &t.execing)
 	stateSinkObject.Save(5, &t.tasks)
-	stateSinkObject.Save(6, &t.tasksCount)
-	stateSinkObject.Save(7, &t.liveTasks)
-	stateSinkObject.Save(8, &t.activeTasks)
+	stateSinkObject.SaveInt(6, &t.tasksCount)
+	stateSinkObject.SaveInt(7, &t.liveTasks)
+	stateSinkObject.SaveInt(8, &t.activeTasks)
 }
 
 func (t *threadGroupNode) afterLoad(context.Context) {}
@@ -2638,9 +3068,9 @@ func (t *threadGroupNode) StateLoad(ctx context.Context, stateSourceObject state
 	stateSourceObject.Load(3, &t.leader)
 	stateSourceObject.Load(4, &t.execing)
 	stateSourceObject.Load(5, &t.tasks)
-	stateSourceObject.Load(6, &t.tasksCount)
-	stateSourceObject.Load(7, &t.liveTasks)
-	stateSourceObject.Load(8, &t.activeTasks)
+	stateSourceObject.LoadInt(6, &t.tasksCount)
+	stateSourceObject.LoadInt(7, &t.liveTasks)
+	stateSourceObject.LoadInt(8, &t.activeTasks)
 }
 
 func (t *taskNode) StateTypeName() string {
@@ -2688,7 +3118,9 @@ func (t *Timekeeper) StateFields() []string {
 	return []string{
 		"realtimeClock",
 		"monotonicClock",
+		"boottimeClock",
 		"bootTime",
+		"boottimeOffset",
 		"saveMonotonic",
 		"saveRealtime",
 	}
@@ -2699,19 +3131,28 @@ func (t *Timekeeper) StateSave(stateSinkObject state.Sink) {
 	t.beforeSave()
 	stateSinkObject.Save(0, &t.realtimeClock)
 	stateSinkObject.Save(1, &t.monotonicClock)
-	stateSinkObject.Save(2, &t.bootTime)
-	stateSinkObject.Save(3, &t.saveMonotonic)
-	stateSinkObject.Save(4, &t.saveRealtime)
+	stateSinkObject.Save(2, &t.boottimeClock)
+	stateSinkObject.Save(3, &t.bootTime)
+	stateSinkObject.SaveInt64(4, &t.boottimeOffset)
+	stateSinkObject.SaveInt64(5, &t.saveMonotonic)
+	stateSinkObject.SaveInt64(6, &t.saveRealtime)
 }
 
 // +checklocksignore
 func (t *Timekeeper) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &t.realtimeClock)
 	stateSourceObject.Load(1, &t.monotonicClock)
-	stateSourceObject.Load(2, &t.bootTime)
-	stateSourceObject.Load(3, &t.saveMonotonic)
-	stateSourceObject.Load(4, &t.saveRealtime)
-	stateSourceObject.AfterLoad(func() { t.afterLoad(ctx) })
+	stateSourceObject.Load(2, &t.boottimeClock)
+	stateSourceObject.Load(3, &t.bootTime)
+	stateSourceObject.LoadInt64(4, &t.boottimeOffset)
+	stateSourceObject.LoadInt64(5, &t.saveMonotonic)
+	stateSourceObject.LoadInt64(6, &t.saveRealtime)
+	stateSourceObject.AfterLoadTo(t)
+}
+
+// +checklocksignore
+func (t *Timekeeper) StateAfterLoad(ctx context.Context) {
+	t.afterLoad(ctx)
 }
 
 func (tc *timekeeperClock) StateTypeName() string {
@@ -2750,6 +3191,7 @@ func (tty *TTY) StateFields() []string {
 	return []string{
 		"TTYOperations",
 		"index",
+		"devID",
 		"tg",
 	}
 }
@@ -2760,8 +3202,9 @@ func (tty *TTY) beforeSave() {}
 func (tty *TTY) StateSave(stateSinkObject state.Sink) {
 	tty.beforeSave()
 	stateSinkObject.Save(0, &tty.TTYOperations)
-	stateSinkObject.Save(1, &tty.index)
-	stateSinkObject.Save(2, &tty.tg)
+	stateSinkObject.SaveUint32(1, &tty.index)
+	stateSinkObject.Save(2, &tty.devID)
+	stateSinkObject.Save(3, &tty.tg)
 }
 
 func (tty *TTY) afterLoad(context.Context) {}
@@ -2769,8 +3212,9 @@ func (tty *TTY) afterLoad(context.Context) {}
 // +checklocksignore
 func (tty *TTY) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &tty.TTYOperations)
-	stateSourceObject.Load(1, &tty.index)
-	stateSourceObject.Load(2, &tty.tg)
+	stateSourceObject.LoadUint32(1, &tty.index)
+	stateSourceObject.Load(2, &tty.devID)
+	stateSourceObject.Load(3, &tty.tg)
 }
 
 func (u *UTSNamespace) StateTypeName() string {
@@ -2780,7 +3224,9 @@ func (u *UTSNamespace) StateTypeName() string {
 func (u *UTSNamespace) StateFields() []string {
 	return []string{
 		"hostName",
+		"hostNameChanged",
 		"domainName",
+		"domainNameChanged",
 		"userns",
 		"inode",
 	}
@@ -2791,20 +3237,24 @@ func (u *UTSNamespace) beforeSave() {}
 // +checklocksignore
 func (u *UTSNamespace) StateSave(stateSinkObject state.Sink) {
 	u.beforeSave()
-	stateSinkObject.Save(0, &u.hostName)
-	stateSinkObject.Save(1, &u.domainName)
-	stateSinkObject.Save(2, &u.userns)
-	stateSinkObject.Save(3, &u.inode)
+	stateSinkObject.SaveString(0, &u.hostName)
+	stateSinkObject.SaveBool(1, &u.hostNameChanged)
+	stateSinkObject.SaveString(2, &u.domainName)
+	stateSinkObject.SaveBool(3, &u.domainNameChanged)
+	stateSinkObject.Save(4, &u.userns)
+	stateSinkObject.Save(5, &u.inode)
 }
 
 func (u *UTSNamespace) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (u *UTSNamespace) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &u.hostName)
-	stateSourceObject.Load(1, &u.domainName)
-	stateSourceObject.Load(2, &u.userns)
-	stateSourceObject.Load(3, &u.inode)
+	stateSourceObject.LoadString(0, &u.hostName)
+	stateSourceObject.LoadBool(1, &u.hostNameChanged)
+	stateSourceObject.LoadString(2, &u.domainName)
+	stateSourceObject.LoadBool(3, &u.domainNameChanged)
+	stateSourceObject.Load(4, &u.userns)
+	stateSourceObject.Load(5, &u.inode)
 }
 
 func (v *VDSOParamPage) StateTypeName() string {
@@ -2825,97 +3275,110 @@ func (v *VDSOParamPage) beforeSave() {}
 func (v *VDSOParamPage) StateSave(stateSinkObject state.Sink) {
 	v.beforeSave()
 	stateSinkObject.Save(0, &v.fr)
-	stateSinkObject.Save(1, &v.seq)
+	stateSinkObject.SaveUint64(1, &v.seq)
 	stateSinkObject.Save(2, &v.copyScratchBuffer)
 }
 
 // +checklocksignore
 func (v *VDSOParamPage) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &v.fr)
-	stateSourceObject.Load(1, &v.seq)
+	stateSourceObject.LoadUint64(1, &v.seq)
 	stateSourceObject.Load(2, &v.copyScratchBuffer)
-	stateSourceObject.AfterLoad(func() { v.afterLoad(ctx) })
+	stateSourceObject.AfterLoadTo(v)
+}
+
+// +checklocksignore
+func (v *VDSOParamPage) StateAfterLoad(ctx context.Context) {
+	v.afterLoad(ctx)
 }
 
 func init() {
-	state.Register((*Cgroup)(nil))
-	state.Register((*hierarchy)(nil))
-	state.Register((*CgroupRegistry)(nil))
-	state.Register((*FDFlags)(nil))
-	state.Register((*descriptor)(nil))
-	state.Register((*FDTable)(nil))
-	state.Register((*FDTableRefs)(nil))
-	state.Register((*FSContext)(nil))
-	state.Register((*FSContextRefs)(nil))
-	state.Register((*IPCNamespace)(nil))
-	state.Register((*UserCounters)(nil))
-	state.Register((*CgroupMount)(nil))
-	state.Register((*SaveRestoreExecConfig)(nil))
-	state.Register((*Kernel)(nil))
-	state.Register((*privateMemoryFileMetadata)(nil))
-	state.Register((*SocketRecord)(nil))
-	state.Register((*CheckpointGeneration)(nil))
-	state.Register((*CheckpointWaitable)(nil))
-	state.Register((*pendingSignals)(nil))
-	state.Register((*pendingSignalQueue)(nil))
-	state.Register((*pendingSignal)(nil))
-	state.Register((*pendingSignalList)(nil))
-	state.Register((*pendingSignalEntry)(nil))
-	state.Register((*savedPendingSignal)(nil))
-	state.Register((*IntervalTimer)(nil))
-	state.Register((*processGroupList)(nil))
-	state.Register((*processGroupEntry)(nil))
-	state.Register((*ProcessGroupRefs)(nil))
-	state.Register((*ptraceOptions)(nil))
-	state.Register((*ptraceStop)(nil))
-	state.Register((*runPtraceAfterExecveCredsLock)(nil))
-	state.Register((*OldRSeqCriticalRegion)(nil))
-	state.Register((*taskSeccomp)(nil))
-	state.Register((*runSeccompAfterExecveCredsLock)(nil))
-	state.Register((*sessionList)(nil))
-	state.Register((*sessionEntry)(nil))
-	state.Register((*SessionRefs)(nil))
-	state.Register((*Session)(nil))
-	state.Register((*ProcessGroup)(nil))
-	state.Register((*SignalHandlers)(nil))
-	state.Register((*syscallTableInfo)(nil))
-	state.Register((*syslog)(nil))
-	state.Register((*Task)(nil))
-	state.Register((*itimerRealListener)(nil))
-	state.Register((*itimerVirtListener)(nil))
-	state.Register((*itimerProfListener)(nil))
-	state.Register((*rlimitCPUSoftListener)(nil))
-	state.Register((*rlimitCPUHardListener)(nil))
-	state.Register((*runSyscallAfterPtraceEventClone)(nil))
-	state.Register((*runSyscallAfterVforkStop)(nil))
-	state.Register((*vforkStop)(nil))
-	state.Register((*runExecveAfterExecveCredsLock)(nil))
-	state.Register((*siblingExitStop)(nil))
-	state.Register((*runExecveAfterSiblingExitStop)(nil))
-	state.Register((*execveCredsMutexStop)(nil))
-	state.Register((*runExit)(nil))
-	state.Register((*runExitMain)(nil))
-	state.Register((*runExitNotify)(nil))
-	state.Register((*TaskImage)(nil))
-	state.Register((*taskList)(nil))
-	state.Register((*taskEntry)(nil))
-	state.Register((*runApp)(nil))
-	state.Register((*groupStop)(nil))
-	state.Register((*runInterrupt)(nil))
-	state.Register((*runInterruptAfterSignalDeliveryStop)(nil))
-	state.Register((*runSyscallAfterSyscallEnterStop)(nil))
-	state.Register((*runSyscallAfterSysemuStop)(nil))
-	state.Register((*runSyscallReinvoke)(nil))
-	state.Register((*runSyscallExit)(nil))
-	state.Register((*ThreadGroup)(nil))
-	state.Register((*sigsegvLockStop)(nil))
-	state.Register((*TaskSet)(nil))
-	state.Register((*PIDNamespace)(nil))
-	state.Register((*threadGroupNode)(nil))
-	state.Register((*taskNode)(nil))
-	state.Register((*Timekeeper)(nil))
-	state.Register((*timekeeperClock)(nil))
-	state.Register((*TTY)(nil))
-	state.Register((*UTSNamespace)(nil))
-	state.Register((*VDSOParamPage)(nil))
+	state.RegisterNoHooks((*Cgroup)(nil))
+	state.RegisterNoHooks((*hierarchy)(nil))
+	state.RegisterNoHooks((*CgroupRegistry)(nil))
+	state.RegisterNoHooks((*Cgroup2BPFProgram)(nil))
+	state.RegisterNoHooks((*Cgroup2BPFAttachmentSlot)(nil))
+	state.RegisterNoHooks((*Cgroup2BPF)(nil))
+	state.RegisterNoHooks((*CgroupNamespace)(nil))
+	state.RegisterNoHooks((*FDFlags)(nil))
+	state.RegisterNoHooks((*descriptor)(nil))
+	state.RegisterNoHooks((*FDTable)(nil))
+	state.RegisterStruct((*FDTableRefs)(nil))
+	state.RegisterNoHooks((*FSContext)(nil))
+	state.RegisterStruct((*FSContextRefs)(nil))
+	state.RegisterNoHooks((*IPCNamespace)(nil))
+	state.RegisterStruct((*Kcov)(nil))
+	state.RegisterNoHooks((*UserCounters)(nil))
+	state.RegisterNoHooks((*CgroupMount)(nil))
+	state.RegisterNoHooks((*SaveRestoreExecConfig)(nil))
+	state.RegisterNoHooks((*Kernel)(nil))
+	state.RegisterNoHooks((*privateMemoryFileMetadata)(nil))
+	state.RegisterNoHooks((*SocketRecord)(nil))
+	state.RegisterNoHooks((*CheckpointGeneration)(nil))
+	state.RegisterNoHooks((*CheckpointWaitable)(nil))
+	state.RegisterNoHooks((*pendingSignals)(nil))
+	state.RegisterNoHooks((*pendingSignalQueue)(nil))
+	state.RegisterNoHooks((*pendingSignal)(nil))
+	state.RegisterNoHooks((*pendingSignalList)(nil))
+	state.RegisterNoHooks((*pendingSignalEntry)(nil))
+	state.RegisterNoHooks((*savedPendingSignal)(nil))
+	state.RegisterNoHooks((*pidFD)(nil))
+	state.RegisterNoHooks((*pid)(nil))
+	state.RegisterNoHooks((*IntervalTimer)(nil))
+	state.RegisterNoHooks((*processGroupList)(nil))
+	state.RegisterNoHooks((*processGroupEntry)(nil))
+	state.RegisterStruct((*ProcessGroupRefs)(nil))
+	state.RegisterNoHooks((*ptraceOptions)(nil))
+	state.RegisterNoHooks((*ptraceStop)(nil))
+	state.RegisterNoHooks((*runPtraceAfterExecveCredsLock)(nil))
+	state.RegisterNoHooks((*OldRSeqCriticalRegion)(nil))
+	state.RegisterNoHooks((*taskSeccomp)(nil))
+	state.RegisterNoHooks((*runSeccompAfterExecveCredsLock)(nil))
+	state.RegisterNoHooks((*sessionList)(nil))
+	state.RegisterNoHooks((*sessionEntry)(nil))
+	state.RegisterStruct((*SessionRefs)(nil))
+	state.RegisterNoHooks((*Session)(nil))
+	state.RegisterNoHooks((*ProcessGroup)(nil))
+	state.RegisterNoHooks((*SignalHandlers)(nil))
+	state.RegisterNoHooks((*syscallTableInfo)(nil))
+	state.RegisterNoHooks((*syslog)(nil))
+	state.RegisterStruct((*Task)(nil))
+	state.RegisterNoHooks((*itimerRealListener)(nil))
+	state.RegisterNoHooks((*itimerVirtListener)(nil))
+	state.RegisterNoHooks((*itimerProfListener)(nil))
+	state.RegisterNoHooks((*rlimitCPUSoftListener)(nil))
+	state.RegisterNoHooks((*rlimitCPUHardListener)(nil))
+	state.RegisterNoHooks((*runSyscallAfterPtraceEventClone)(nil))
+	state.RegisterNoHooks((*runSyscallAfterVforkStop)(nil))
+	state.RegisterNoHooks((*vforkStop)(nil))
+	state.RegisterNoHooks((*runExecveAfterExecveCredsLock)(nil))
+	state.RegisterNoHooks((*siblingExitStop)(nil))
+	state.RegisterNoHooks((*runExecveAfterSiblingExitStop)(nil))
+	state.RegisterNoHooks((*execveCredsMutexStop)(nil))
+	state.RegisterNoHooks((*runExit)(nil))
+	state.RegisterNoHooks((*runExitMain)(nil))
+	state.RegisterNoHooks((*runExitNotify)(nil))
+	state.RegisterNoHooks((*TaskImage)(nil))
+	state.RegisterNoHooks((*taskList)(nil))
+	state.RegisterNoHooks((*taskEntry)(nil))
+	state.RegisterNoHooks((*runApp)(nil))
+	state.RegisterNoHooks((*groupStop)(nil))
+	state.RegisterNoHooks((*frozenStop)(nil))
+	state.RegisterNoHooks((*runInterrupt)(nil))
+	state.RegisterNoHooks((*runInterruptAfterSignalDeliveryStop)(nil))
+	state.RegisterNoHooks((*runSyscallAfterSyscallEnterStop)(nil))
+	state.RegisterNoHooks((*runSyscallAfterSysemuStop)(nil))
+	state.RegisterNoHooks((*runSyscallReinvoke)(nil))
+	state.RegisterNoHooks((*runSyscallExit)(nil))
+	state.RegisterNoHooks((*ThreadGroup)(nil))
+	state.RegisterNoHooks((*sigsegvLockStop)(nil))
+	state.RegisterStruct((*TaskSet)(nil))
+	state.RegisterNoHooks((*PIDNamespace)(nil))
+	state.RegisterNoHooks((*threadGroupNode)(nil))
+	state.RegisterNoHooks((*taskNode)(nil))
+	state.RegisterStruct((*Timekeeper)(nil))
+	state.RegisterNoHooks((*timekeeperClock)(nil))
+	state.RegisterNoHooks((*TTY)(nil))
+	state.RegisterNoHooks((*UTSNamespace)(nil))
+	state.RegisterStruct((*VDSOParamPage)(nil))
 }

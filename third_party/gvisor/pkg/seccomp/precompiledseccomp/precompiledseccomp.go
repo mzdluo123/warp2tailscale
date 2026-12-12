@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"maps"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -100,6 +101,15 @@ func (v Values) Copy() Values {
 	return v2
 }
 
+// maxParallelism is the maximum value returned by Parallelism.
+const maxParallelism = 8
+
+// Parallelism returns the number of programs that `PrecompiledPrograms`
+// implementations should compile concurrently.
+func Parallelism() int {
+	return min(runtime.GOMAXPROCS(0), maxParallelism)
+}
+
 // Precompile compiles a `seccomp.Program` with the given values.
 // It supports the notion of "variables", which are named in `vars`.
 // Variables are uint32s which are only known at runtime, and whose value
@@ -122,6 +132,12 @@ func Precompile(name string, varNames []string, fn func(Values) *seccomp.Program
 		return Program{}, fmt.Errorf("non-unique variable names: %q", varNames)
 	}
 
+	// Make a sorted copy of varNames to ensure deterministic processing.
+	sortedVarNames := make([]string, len(varNames))
+	copy(sortedVarNames, varNames)
+	sort.Strings(sortedVarNames)
+	varNames = sortedVarNames
+
 	// These constants are chosen to be recognizable and unique within
 	// seccomp-bpf programs.
 	// These could of course show up in seccomp-bpf programs for legitimate
@@ -142,7 +158,7 @@ func Precompile(name string, varNames []string, fn func(Values) *seccomp.Program
 	// Remember at which offsets we saw these values show up in the bytecode.
 	values1 := Values(make(map[string]uint32, len(vars)))
 	v := varStart1
-	for varName := range vars {
+	for _, varName := range varNames {
 		values1[varName] = v
 		v += 2
 	}
@@ -199,9 +215,19 @@ func Precompile(name string, varNames []string, fn func(Values) *seccomp.Program
 	return program1, nil
 }
 
+// optimizedRules memoizes rule optimization across all precompiled programs,
+// which share most of their rules.
+var optimizedRules seccomp.OptimizedRuleCache
+
 // precompile compiles a `seccomp.Program` with the given values.
 func precompile(name string, values Values, fn func(Values) *seccomp.Program) (Program, error) {
 	prog := fn(values)
+	if prog.Options.RuleCache == nil {
+		prog.Options.RuleCache = &optimizedRules
+	}
+	if err := checkSyscallVarsPrecompilable(prog, values); err != nil {
+		return Program{}, err
+	}
 	insns, _, err := prog.Build()
 	if err != nil {
 		return Program{}, err
@@ -284,14 +310,14 @@ func getVarOffsets(bytecode32 []uint32, values Values) map[string][]int {
 // imported.
 func (program Program) Expr(indentPrefix, pkgName string) string {
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("%s.Program{\n", pkgName))
-	sb.WriteString(fmt.Sprintf("%s\tName: %q,\n", indentPrefix, program.Name))
-	sb.WriteString(fmt.Sprintf("%s\tBytecode32: []uint32{\n", indentPrefix))
+	fmt.Fprintf(&sb, "%s.Program{\n", pkgName)
+	fmt.Fprintf(&sb, "%s\tName: %q,\n", indentPrefix, program.Name)
+	fmt.Fprintf(&sb, "%s\tBytecode32: []uint32{\n", indentPrefix)
 	for _, v := range program.Bytecode32 {
-		sb.WriteString(fmt.Sprintf("%s\t\t0x%08x,\n", indentPrefix, v))
+		fmt.Fprintf(&sb, "%s\t\t0x%08x,\n", indentPrefix, v)
 	}
-	sb.WriteString(fmt.Sprintf("%s\t},\n", indentPrefix))
-	sb.WriteString(fmt.Sprintf("%s\tVarOffsets: map[string][]int{\n", indentPrefix))
+	fmt.Fprintf(&sb, "%s\t},\n", indentPrefix)
+	fmt.Fprintf(&sb, "%s\tVarOffsets: map[string][]int{\n", indentPrefix)
 	varNames := make([]string, 0, len(program.VarOffsets))
 	for varName := range program.VarOffsets {
 		varNames = append(varNames, varName)
@@ -299,17 +325,17 @@ func (program Program) Expr(indentPrefix, pkgName string) string {
 	sort.Strings(varNames)
 	for _, varName := range varNames {
 		if len(program.VarOffsets[varName]) == 0 {
-			sb.WriteString(fmt.Sprintf("%s\t\t%q: nil,\n", indentPrefix, varName))
+			fmt.Fprintf(&sb, "%s\t\t%q: nil,\n", indentPrefix, varName)
 			continue
 		}
-		sb.WriteString(fmt.Sprintf("%s\t\t%q: []int{\n", indentPrefix, varName))
+		fmt.Fprintf(&sb, "%s\t\t%q: []int{\n", indentPrefix, varName)
 		for _, v := range program.VarOffsets[varName] {
-			sb.WriteString(fmt.Sprintf("%s\t\t\t%d,\n", indentPrefix, v))
+			fmt.Fprintf(&sb, "%s\t\t\t%d,\n", indentPrefix, v)
 		}
-		sb.WriteString(fmt.Sprintf("%s\t\t},\n", indentPrefix))
+		fmt.Fprintf(&sb, "%s\t\t},\n", indentPrefix)
 	}
-	sb.WriteString(fmt.Sprintf("%s\t},\n", indentPrefix))
-	sb.WriteString(fmt.Sprintf("%s}", indentPrefix))
+	fmt.Fprintf(&sb, "%s\t},\n", indentPrefix)
+	fmt.Fprintf(&sb, "%s}", indentPrefix)
 	return sb.String()
 }
 
@@ -320,6 +346,9 @@ func (program Program) Expr(indentPrefix, pkgName string) string {
 func (program Program) RenderInstructions(values Values) ([]bpf.Instruction, error) {
 	if len(values) != len(program.VarOffsets) {
 		return nil, fmt.Errorf("called with inconsistent vars: got %v expected %v", values, program.VarOffsets)
+	}
+	if err := values.checkSyscallVarsRenderable(); err != nil {
+		return nil, err
 	}
 	for varName, value := range values {
 		offsets, found := program.VarOffsets[varName]
@@ -354,10 +383,9 @@ func uint32SliceToInstructions(bytecode32 []uint32) ([]bpf.Instruction, error) {
 	return bpf.ParseBytecode(bytecode)
 }
 
-// Registration outputs Go code that registers this programs in a
-// `map[string]Program` variable named `programsMapVarName` which maps
-// programs names to their `Program` struct.
-// It is used when embedding precompiled programs into a Go library file.
-func (program Program) Registration(indentPrefix, pkgName, programsMapVarName string) string {
-	return fmt.Sprintf("%s%s[%q] = %s\n", indentPrefix, programsMapVarName, program.Name, program.Expr(indentPrefix, pkgName))
+func (program Program) SwitchCase(pkgName string) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "\tcase %q:\n", program.Name)
+	fmt.Fprintf(&sb, "\t\treturn %s, true\n", program.Expr("\t\t\t", pkgName))
+	return sb.String()
 }

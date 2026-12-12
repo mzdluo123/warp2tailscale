@@ -24,39 +24,42 @@ var mapslockNames []string
 type mapslockNameIndex int
 
 // DO NOT REMOVE: The following function automatically replaced with lock index constants.
-// LOCK_NAME_INDEX_CONSTANTS
+const (
+	mapsLockD1 = mapslockNameIndex(0)
+	mapsLockD2 = mapslockNameIndex(1)
+)
 const ()
 
 // Lock locks m.
 // +checklocksignore
 func (m *mapsMutex) Lock() {
-	locking.AddGLock(mapsprefixIndex, -1)
+	locking.AddGLock(mapsprefixIndex, -1) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // NestedLock locks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *mapsMutex) NestedLock(i mapslockNameIndex) {
-	locking.AddGLock(mapsprefixIndex, int(i))
+	locking.AddGLock(mapsprefixIndex, int(i)) // escapes: lockdep.
 	m.mu.Lock()
 }
 
 // Unlock unlocks m.
 // +checklocksignore
 func (m *mapsMutex) Unlock() {
-	locking.DelGLock(mapsprefixIndex, -1)
+	locking.DelGLock(mapsprefixIndex, -1) // escapes: lockdep.
 	m.mu.Unlock()
 }
 
 // NestedUnlock unlocks m knowing that another lock of the same type is held.
 // +checklocksignore
 func (m *mapsMutex) NestedUnlock(i mapslockNameIndex) {
-	locking.DelGLock(mapsprefixIndex, int(i))
+	locking.DelGLock(mapsprefixIndex, int(i)) // escapes: lockdep.
 	m.mu.Unlock()
 }
 
 // DO NOT REMOVE: The following function is automatically replaced.
-func mapsinitLockNames() {}
+func mapsinitLockNames() { mapslockNames = []string{"d1", "d2"} }
 
 func init() {
 	mapsinitLockNames()

@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
@@ -38,13 +39,30 @@ type Options struct {
 	HostNetwork           bool
 	HostNetworkRawSockets bool
 	HostFilesystem        bool
+	ProcSelfFD            uint32
 	ProfileEnable         bool
 	NVProxy               bool
 	NVProxyCaps           nvconf.DriverCaps
 	TPUProxy              bool
+	RDMAProxy             bool
 	ControllerFD          uint32
 	CgoEnabled            bool
 	PluginNetwork         bool
+	VendorSyscalls        precompiledseccomp.VarSyscallNumbers
+}
+
+// vendorSyscalls is the set of vendor-specific syscalls that the Sentry may
+// use if the host supports them.
+var vendorSyscalls []precompiledseccomp.VarSyscall
+
+// vendorSyscallSetsToPrecompile lists the sets of `vendorSyscalls` (by name)
+// that may be available in practice.
+var vendorSyscallSetsToPrecompile [][]string
+
+// HostVendorSyscalls returns the vendor-specific syscalls that may be used on
+// the current host.
+func HostVendorSyscalls() precompiledseccomp.VarSyscallNumbers {
+	return precompiledseccomp.HostSupportedVariableSyscallNumbers(vendorSyscalls)
 }
 
 // isInstrumentationEnabled returns whether there are any
@@ -61,18 +79,20 @@ func isInstrumentationEnabled() bool {
 // at runtime (e.g. `ControllerFD`).
 func (opt Options) ConfigKey() string {
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("GOARCH=%q ", runtime.GOARCH))
-	sb.WriteString(fmt.Sprintf("Platform=%q ", opt.Platform.ConfigKey()))
-	sb.WriteString(fmt.Sprintf("HostNetwork=%t ", opt.HostNetwork))
-	sb.WriteString(fmt.Sprintf("HostNetworkRawSockets=%t ", opt.HostNetworkRawSockets))
-	sb.WriteString(fmt.Sprintf("HostFilesystem=%t ", opt.HostFilesystem))
-	sb.WriteString(fmt.Sprintf("ProfileEnable=%t ", opt.ProfileEnable))
-	sb.WriteString(fmt.Sprintf("Instrumentation=%t ", isInstrumentationEnabled()))
-	sb.WriteString(fmt.Sprintf("NVProxy=%t ", opt.NVProxy))
-	sb.WriteString(fmt.Sprintf("NVProxyCaps=%v ", opt.NVProxyCaps))
-	sb.WriteString(fmt.Sprintf("TPUProxy=%t ", opt.TPUProxy))
-	sb.WriteString(fmt.Sprintf("CgoEnabled=%t ", opt.CgoEnabled))
-	sb.WriteString(fmt.Sprintf("PluginNetwork=%t ", opt.PluginNetwork))
+	fmt.Fprintf(&sb, "GOARCH=%q ", runtime.GOARCH)
+	fmt.Fprintf(&sb, "Platform=%q ", opt.Platform.ConfigKey())
+	fmt.Fprintf(&sb, "HostNetwork=%t ", opt.HostNetwork)
+	fmt.Fprintf(&sb, "HostNetworkRawSockets=%t ", opt.HostNetworkRawSockets)
+	fmt.Fprintf(&sb, "HostFilesystem=%t ", opt.HostFilesystem)
+	fmt.Fprintf(&sb, "ProfileEnable=%t ", opt.ProfileEnable)
+	fmt.Fprintf(&sb, "Instrumentation=%t ", isInstrumentationEnabled())
+	fmt.Fprintf(&sb, "NVProxy=%t ", opt.NVProxy)
+	fmt.Fprintf(&sb, "NVProxyCaps=%v ", opt.NVProxyCaps)
+	fmt.Fprintf(&sb, "TPUProxy=%t ", opt.TPUProxy)
+	fmt.Fprintf(&sb, "RDMAProxy=%t ", opt.RDMAProxy)
+	fmt.Fprintf(&sb, "CgoEnabled=%t ", opt.CgoEnabled)
+	fmt.Fprintf(&sb, "PluginNetwork=%t ", opt.PluginNetwork)
+	fmt.Fprintf(&sb, "VendorSyscalls=%q ", opt.VendorSyscalls.Key())
 	return strings.TrimSpace(sb.String())
 }
 
@@ -102,6 +122,9 @@ func Warnings(opt Options) []string {
 	if opt.TPUProxy {
 		warnings = append(warnings, "TPU device proxy enabled: syscall filters less restrictive!")
 	}
+	if opt.RDMAProxy {
+		warnings = append(warnings, "RDMA device proxy enabled: syscall filters less restrictive!")
+	}
 	if opt.CgoEnabled {
 		warnings = append(warnings, "CGO enabled: syscall filters less restrictive!")
 	}
@@ -117,10 +140,14 @@ func (opt Options) Vars() precompiledseccomp.Values {
 	vars := precompiledseccomp.Values{
 		controllerFDVarName: opt.ControllerFD,
 	}
+	if opt.HostFilesystem {
+		vars[procSelfFDVarName] = opt.ProcSelfFD
+	}
 	vars.SetUint64(selfPIDVarName, uint64(os.Getpid()))
 	for varName, value := range opt.Platform.Variables() {
 		vars[varName] = value
 	}
+	opt.VendorSyscalls.SetVars(vars)
 	return vars
 }
 
@@ -135,6 +162,7 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	s := allowedSyscalls.Copy()
 	s.Merge(selfPIDFilters(vars.GetUint64(selfPIDVarName)))
 	s.Merge(controlServerFilters(vars[controllerFDVarName]))
+	s.Merge(precompiledseccomp.VarSyscallRules(vendorSyscalls, opt.VendorSyscalls, vars))
 
 	// Set of additional filters used by -race and -msan. Returns empty
 	// when not enabled.
@@ -145,15 +173,19 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	}
 	if opt.ProfileEnable {
 		s.Merge(profileFilters())
+		s.Merge(cpuProfilerFilters())
 	}
 	if opt.HostFilesystem {
-		s.Merge(hostFilesystemFilters())
+		s.Merge(hostFilesystemFilters(vars))
 	}
 	if opt.NVProxy {
 		s.Merge(nvproxy.Filters(opt.NVProxyCaps))
 	}
 	if opt.TPUProxy {
 		s.Merge(tpuproxy.Filters())
+	}
+	if opt.RDMAProxy {
+		s.Merge(rdmaproxy.Filters())
 	}
 	if opt.CgoEnabled {
 		s.Merge(cgoFilters())

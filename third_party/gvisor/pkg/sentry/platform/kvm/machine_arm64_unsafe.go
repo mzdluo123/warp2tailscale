@@ -20,12 +20,14 @@ package kvm
 import (
 	"fmt"
 	"reflect"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -38,6 +40,20 @@ type kvmVcpuInit struct {
 }
 
 var vcpuInit kvmVcpuInit
+
+// ptrauthKeyRegs is the set of pointer authentication key registers.
+var ptrauthKeyRegs = [...]uint64{
+	_KVM_ARM64_REGS_APIAKEYLO_EL1,
+	_KVM_ARM64_REGS_APIAKEYHI_EL1,
+	_KVM_ARM64_REGS_APIBKEYLO_EL1,
+	_KVM_ARM64_REGS_APIBKEYHI_EL1,
+	_KVM_ARM64_REGS_APDAKEYLO_EL1,
+	_KVM_ARM64_REGS_APDAKEYHI_EL1,
+	_KVM_ARM64_REGS_APDBKEYLO_EL1,
+	_KVM_ARM64_REGS_APDBKEYHI_EL1,
+	_KVM_ARM64_REGS_APGAKEYLO_EL1,
+	_KVM_ARM64_REGS_APGAKEYHI_EL1,
+}
 
 // initArchState initializes architecture-specific state.
 func (m *machine) initArchState() error {
@@ -62,6 +78,15 @@ func (m *machine) initArchState() error {
 			return err
 		}
 	}
+
+	// Cache the counter frequency.
+	if freq := ktime.CNTFRQ(); freq > 0 {
+		m.tscFrequency = freq
+	} else {
+		log.Warningf("CNTFRQ_EL0 reads back as zero; the counter frequency is unknown")
+	}
+	log.Debugf("Host counter frequency: %d Hz.", m.tscFrequency)
+
 	return nil
 }
 
@@ -78,6 +103,17 @@ func (c *vCPU) initArchState() error {
 	regGet.addr = uint64(reflect.ValueOf(&dataGet).Pointer())
 
 	vcpuInit.features[0] |= (1 << _KVM_ARM_VCPU_PSCI_0_2)
+	if hasPtrauth {
+		// Enable pointer authentication in the guest. Without this,
+		// KVM injects an undefined instruction exception for every
+		// non-hint PAC instruction (e.g. PACIA, RETAA, PACGA), which
+		// are UNDEFINED without FEAT_PAuth; applications compiled for
+		// armv8.3+ execute them unconditionally and would receive
+		// spurious SIGILLs. KVM requires both features to be set
+		// together.
+		vcpuInit.features[0] |= (1 << _KVM_ARM_VCPU_PTRAUTH_ADDRESS) |
+			(1 << _KVM_ARM_VCPU_PTRAUTH_GENERIC)
+	}
 	if errno := hostsyscall.RawSyscallErrno(
 		unix.SYS_IOCTL,
 		uintptr(c.fd),
@@ -86,8 +122,28 @@ func (c *vCPU) initArchState() error {
 		panic(fmt.Sprintf("error setting KVM_ARM_VCPU_INIT failed: %v", errno))
 	}
 
+	if hasPtrauth {
+		// Zero all pointer authentication keys.
+		//
+		// _SCTLR_EL1_DEFAULT keeps EnIA/EnIB/EnDA/EnDB clear, so the
+		// address authentication instructions execute as no-ops at both
+		// EL1 and EL0, matching a host with pointer authentication
+		// disabled (see disableHostPAC()). PACGA, however, is not
+		// gated by SCTLR_EL1 and always mixes in APGAKey_EL1, and KVM
+		// resets the key registers to an unspecified value. Zeroed
+		// keys keep PACGA results consistent across vCPUs, which is
+		// required because tasks are not pinned to vCPUs.
+		for _, id := range ptrauthKeyRegs {
+			data = 0
+			reg.id = id
+			if err := c.setOneRegister(&reg); err != nil {
+				return err
+			}
+		}
+	}
+
 	// tcr_el1
-	data = _TCR_TXSZ_VA48 | _TCR_CACHE_FLAGS | _TCR_SHARED | _TCR_TG_FLAGS |
+	data = _TCR_TXSZ_VA48 | _TCR_CACHE_FLAGS | _TCR_SHARED | tcrTGFlags() |
 		_TCR_ASID16 | _TCR_IPS_40BITS | _TCR_TBI0
 	reg.id = _KVM_ARM64_REGS_TCR_EL1
 	if err := c.setOneRegister(&reg); err != nil {
@@ -254,7 +310,7 @@ func (c *vCPU) setSystemTime() error {
 		upperThreshold := (((minimum << 3) + minimum) >> 3)
 		if iter >= minIterations && (current <= upperThreshold || minimum < 50) {
 			// Try to set the TSC
-			if err := c.setTSC(end + (minimum / 2)); err != nil {
+			if err := c.setTSC(end + (minimum / 2) + c.machine.tscOffset); err != nil {
 				return err
 			}
 			return nil
@@ -267,6 +323,59 @@ func (c *vCPU) loadSegments(tid uint64) {
 	// TODO(gvisor.dev/issue/1238):  TLS is not supported.
 	// Get TLS from tpidr_el0.
 	c.tid.Store(tid)
+}
+
+// addressPACKeys is the bitmask of every ARM64 address pointer
+// authentication key recognised by PR_PAC_SET_ENABLED_KEYS. The generic
+// authentication key (PR_PAC_APGAKEY) is NOT accepted by this prctl on
+// Linux (the kernel returns EINVAL); generic auth applies only to PACGA
+// which the VDSO does not use, so it is irrelevant for this fix.
+const addressPACKeys = unix.PR_PAC_APIAKEY | unix.PR_PAC_APIBKEY |
+	unix.PR_PAC_APDAKEY | unix.PR_PAC_APDBKEY
+
+// disableHostPAC disables host pointer authentication across all threads in
+// the process. This is necessary on ARM64 because the sentry's Go runtime runs
+// inside the KVM guest at Guest EL1, where PAC instructions
+// (paciasp/autiasp) behave differently than at Host EL0. When the
+// sentry's Go runtime calls a VDSO function such as __kernel_getrandom,
+// the VDSO's paciasp signs the return address with whatever PAC state
+// the guest happens to have. The subsequent SVC traps to El1_sync, the
+// vCPU exits, and bluepillArchExit copies the VDSO PC into the host's
+// signal context. After sigreturn resumes the host thread at the VDSO,
+// the VDSO epilogue's autiasp tries to verify the return address with
+// the host's PAC keys, fails, and raises SIGILL. The gVisor SIGILL
+// handler then misinterprets R8 (which contains VDSO state, not a
+// vCPU pointer) and crashes with SIGSEGV.
+//
+// The PAC keys are per-process secrets and cannot be read from
+// userspace, so there is no way to synchronise them between Guest EL1
+// and Host EL0. Instead, disable the host's PAC keys entirely; that
+// turns paciasp/autiasp into NOPs at Host EL0, which removes the
+// mismatch without requiring any guest-side coordination.
+//
+// This is called once at startup from updateGlobalOnce via
+// syscall.AllThreadsSyscall6, which disables PAC on all existing OS threads
+// while holding the runtime's thread creation lock. Any OS threads cloned
+// afterwards inherit the disabled PAC state (thread.sctlr_user) from their
+// parent thread.
+//
+// EINVAL is ignored because it is returned on kernels older than 5.13 (which
+// lack PR_PAC_SET_ENABLED_KEYS) and on hardware without address
+// authentication, both of which imply the crash cannot occur.
+//
+// ENOTSUP is ignored because syscall.AllThreadsSyscall6 is unsupported when
+// built with cgo; in cgo builds, host PAC is disabled before any threads are
+// created by the C constructor in runsc/cgoextras.
+func disableHostPAC() error {
+	if _, _, errno := syscall.AllThreadsSyscall6(
+		unix.SYS_PRCTL,
+		unix.PR_PAC_SET_ENABLED_KEYS,
+		addressPACKeys, // keys to modify
+		0,              // 0 = disable, 1 = enable
+		0, 0, 0); errno != 0 && errno != unix.EINVAL && errno != unix.ENOTSUP {
+		return fmt.Errorf("disabling host PAC: %w", errno)
+	}
+	return nil
 }
 
 //go:nosplit

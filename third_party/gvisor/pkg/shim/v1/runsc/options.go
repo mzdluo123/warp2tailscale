@@ -14,10 +14,47 @@
 
 package runsc
 
+import (
+	"os"
+
+	"github.com/BurntSushi/toml"
+	"github.com/containerd/log"
+)
+
 const optionsType = "io.containerd.runsc.v1.options"
 
-// options is runtime options for io.containerd.runsc.v1.
-type options struct {
+// GetRuntimeOptions returns the runtime options from the global config file.
+func GetRuntimeOptions() *Options {
+	opts := &Options{}
+	shimConfigPaths := []string{
+		"/run/containerd/runsc/config.toml",
+		"/etc/containerd/runsc/config.toml",
+		"config.toml",
+	}
+
+	tomlPath := ""
+	for _, path := range shimConfigPaths {
+		if _, err := os.Stat(path); err == nil {
+			log.L.Debugf("Found shim config file %q", path)
+			tomlPath = path
+			break
+		}
+	}
+	if len(tomlPath) == 0 {
+		log.L.Debugf("Failed to find shim config file")
+		return opts
+	}
+
+	if _, err := toml.DecodeFile(tomlPath, opts); err != nil {
+		log.L.Debugf("Failed to decode shim config file %q: %v", tomlPath, err)
+		return opts
+	}
+
+	return opts
+}
+
+// Options is runtime options for io.containerd.runsc.v1.
+type Options struct {
 	// ShimCgroup is the cgroup the shim should be in.
 	ShimCgroup string `toml:"shim_cgroup" json:"shimCgroup"`
 
@@ -44,6 +81,12 @@ type options struct {
 	//
 	// This configuration only applies when the shim is running as a service.
 	LogPath string `toml:"log_path" json:"logPath"`
+
+	// Grouping indicates if shim grouping should be enabled.
+	Grouping bool `toml:"grouping" json:"grouping"`
+
+	// EnableHibernateServer indicates if the hibernate server should be started.
+	EnableHibernateServer bool `toml:"enable_hibernate_server" json:"enableHibernateServer"`
 
 	// RunscConfig is a key/value map of all runsc flags.
 	RunscConfig map[string]string `toml:"runsc_config" json:"runscConfig"`

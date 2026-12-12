@@ -1,0 +1,4549 @@
+diff --git a/pkg/tcpip/transport/tcp/bbr.go b/pkg/tcpip/transport/tcp/bbr.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b88914278f310ace185daaa204e6eb678caf88c
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/bbr.go
+@@ -0,0 +1,412 @@
++// BBRv1 for the userspace TCP sender. Rates are payload bytes/second.
++package tcp
++
++import (
++	"fmt"
++	"log"
++	"math"
++	"slices"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++// BBRSettings configures the TCP bandwidth model and pacer for new senders.
++type BBRSettings struct {
++	Profile                  string
++	InitialCwnd, PacingBurst int
++	BurstWindow              time.Duration
++	RateLimit                int64
++	Quiet                    bool // Skip per-flow diagnostic logging on the ACK path.
++}
++
++// ConfigureBBR sets defaults for future senders on this stack only.
++func ConfigureBBR(st *stack.Stack, cfg BBRSettings) error {
++	profile, err := ParseBBRProfile(cfg.Profile)
++	if err != nil {
++		return err
++	}
++	cfg.Profile = profile
++	if cfg.InitialCwnd == 0 {
++		cfg.InitialCwnd = 32
++	}
++	if cfg.PacingBurst == 0 {
++		cfg.PacingBurst = 1
++	}
++	if cfg.InitialCwnd < 4 || cfg.InitialCwnd > 128 || cfg.PacingBurst < 1 || cfg.PacingBurst > 32 || cfg.BurstWindow < 0 || cfg.BurstWindow > 10*time.Millisecond || cfg.RateLimit < 0 {
++		return fmt.Errorf("invalid BBR initial cwnd %d or pacing burst %d", cfg.InitialCwnd, cfg.PacingBurst)
++	}
++	p := protocolFromStack(st)
++	p.mu.Lock()
++	p.bbrSettings = cfg
++	p.mu.Unlock()
++	return nil
++}
++
++func (cfg BBRSettings) limitRate(rate float64) float64 {
++	if cfg.RateLimit > 0 {
++		return min(rate, float64(cfg.RateLimit))
++	}
++	return rate
++}
++
++type deliverySnapshot struct {
++	bytes             uint64
++	sent, lastACK     tcpip.MonotonicTime
++	sendElapsed       time.Duration
++	valid, appLimited bool
++}
++
++// consider keeps the most recently transmitted unambiguous delivery sample.
++func (sample *deliverySnapshot) consider(seg *segment) {
++	if seg.xmitCount == 1 && seg.delivery.valid && (!sample.valid || sample.sent.Before(seg.delivery.sent)) {
++		*sample = seg.delivery
++	}
++}
++
++type bbrController struct {
++	deliverySACK *SACKScoreboard
++	sackHint     *segment // last segment sampleSACK visited; validated before use
++	// Loss recovery (Linux BBRv1 bbr_set_cwnd_to_recover_or_restore): for
++	// one round after loss, send no more than is delivered, then grow by
++	// the delivered amount toward the model's window.
++	recovering, conserving              bool
++	recoveryStart                       tcpip.MonotonicTime
++	recoveryCwnd                        int
++	settings                            BBRSettings
++	tuning                              bbrTuning
++	feedback                            *bbrProfileFeedback // Used by conservative and aggressive senders.
++	s                                   *sender
++	mode                                string
++	probeFromStartup                    bool
++	nextRound                           seqnum.Value
++	appLimited                          bool
++	appLimitedEnd                       seqnum.Value
++	lastBandwidthRound, peakSlot        int
++	round, flat, cycle                  int
++	peak                                [10]float64 // round-indexed max delivery rate
++	bw, full, rate                      float64
++	minRTT                              time.Duration
++	minStamp, phaseStart, probeUntil    tcpip.MonotonicTime
++	lastACK, firstSent                  tcpip.MonotonicTime
++	nextSend, lastSent, lastLog         tcpip.MonotonicTime
++	sentData                            bool
++	delivered, acks, retransmits, waits uint64
++	gap                                 time.Duration
++}
++
++var probeGains = [8]float64{1.25, .75, 1, 1, 1, 1, 1, 1}
++
++func newBBR(s *sender) *bbrController {
++	now := s.ep.stack.Clock().NowMonotonic()
++	cfg := BBRSettings{Profile: "standard", InitialCwnd: 32, PacingBurst: 1}
++	if p := s.ep.protocol; p != nil {
++		p.mu.RLock()
++		if p.bbrSettings.InitialCwnd != 0 {
++			cfg = p.bbrSettings
++		}
++		p.mu.RUnlock()
++	}
++	// In-flight segments may still carry snapshots from an earlier BBR
++	// instance after a live CC switch. Their byte counters have a different origin.
++	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
++		seg.delivery.valid = false
++	}
++	s.SndCwnd = cfg.InitialCwnd
++	tuning := bbrProfiles[cfg.Profile]
++	b := &bbrController{
++		settings: cfg, tuning: tuning, s: s, mode: "STARTUP",
++		minStamp: now, nextRound: s.SndNxt, lastACK: now, firstSent: now,
++		rate: cfg.limitRate(tuning.startupPacing * float64(cfg.InitialCwnd*s.MaxPayloadSize) / .1),
++	}
++	if cfg.Profile != "standard" {
++		b.feedback = new(bbrProfileFeedback)
++	}
++	return b
++}
++
++func (b *bbrController) deliveryBoard() *SACKScoreboard {
++	if b.deliverySACK != nil {
++		return b.deliverySACK
++	}
++	return b.s.ep.scoreboard
++}
++
++// deliverySequence counts cumulative and selective delivery in sequence space.
++func (b *bbrController) deliverySequence() seqnum.Value {
++	return b.s.SndUna.Add(b.deliveryBoard().Sacked())
++}
++
++// sampleSACK finds a transmission timestamp for newly reported bytes without
++// touching RACK's loss/reordering state. A partial GSO range shares the
++// original transmission's snapshot. Repeated ranges contribute no sample.
++//
++// A SACK block usually grows at its right edge while SndUna waits on a hole,
++// so walking from the head of the write list on every ACK costs a full window
++// of segments and scoreboard lookups (quadratic per round trip). The walk
++// resumes at the last segment it visited when that segment is still queued and
++// every byte of the block before it was already SACKed: segments before it
++// cannot hold newly reported bytes.
++func (b *bbrController) sampleSACK(block header.SACKBlock) (sample deliverySnapshot) {
++	board := b.deliveryBoard()
++	seg := b.s.writeList.Front()
++	if h := b.sackHint; h != nil && h.xmitCount != 0 {
++		if _, queued := b.s.writeList.set[h]; queued && (!block.Start.LessThan(h.sequenceNumber) ||
++			board.IsSACKED(header.SACKBlock{Start: block.Start, End: h.sequenceNumber})) {
++			seg = h
++		}
++	}
++	for ; seg != nil && seg.xmitCount != 0 && seg.sequenceNumber.LessThan(block.End); seg = seg.Next() {
++		b.sackHint = seg
++		if seg.xmitCount != 1 || !seg.delivery.valid {
++			continue
++		}
++		overlap := seg.sackBlock()
++		if !block.Start.LessThan(overlap.End) {
++			continue
++		}
++		if overlap.Start.LessThan(block.Start) {
++			overlap.Start = block.Start
++		}
++		if block.End.LessThan(overlap.End) {
++			overlap.End = block.End
++		}
++		if !board.IsSACKED(overlap) {
++			sample.consider(seg)
++		}
++	}
++	return sample
++}
++
++// HandleLossDetected runs as fast recovery begins. Without RACK it starts
++// packet conservation (see recoverWindow). Ssthresh keeps the prior
++// window, which leaveRecovery restores (BBR does not reduce its model on loss).
++func (b *bbrController) HandleLossDetected() {
++	b.s.Ssthresh = max(4, b.s.SndCwnd)
++	// RACK senders already sampled SACKed delivery during recovery before
++	// non-RACK senders did, and at 5% random loss conservation cost them
++	// about 12% in the simulated path, so they keep the model window.
++	if !b.recovering && b.s.ep.tcpRecovery&tcpip.TCPRACKLossDetection == 0 {
++		b.recovering, b.conserving = true, true
++		b.recoveryStart = b.s.ep.stack.Clock().NowMonotonic()
++		b.recoveryCwnd = 0
++	}
++}
++func (b *bbrController) HandleRTOExpired() {
++	b.s.Ssthresh = max(4, b.s.SndCwnd)
++	b.recovering = false
++	if !b.settings.Quiet {
++		s := b.s
++		log.Printf("flow=%v cc=bbr event=rto rto_count=%d next_rto=%s delivered_bytes=%d bytes_in_flight=%d sacked_bytes=%d snd_wnd_bytes=%d",
++			s.ep.TransportEndpointInfo.ID, s.ep.stats.SendErrors.Timeouts.Value(), s.RTO, b.delivered,
++			s.SndUna.Size(s.SndNxt), s.ep.scoreboard.Sacked(), s.SndWnd)
++	}
++}
++func (b *bbrController) PostRecovery()                                  { b.recovering = false }
++func (b *bbrController) Update(int, time.Duration, tcpip.MonotonicTime) {} // ack() samples delivery during recovery.
++
++// HandleWindowRestart implements congestionControl.HandleWindowRestart. The
++// sender already clamped cwnd to the profile's restart window; the BBR model
++// is unchanged by idleness.
++func (b *bbrController) HandleWindowRestart() {}
++func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
++	now := b.s.ep.stack.Clock().NowMonotonic()
++	previous := b.mode
++	b.acks++
++	b.delivered += uint64(n)
++	newRound := b.nextRound.LessThan(b.s.SndUna)
++	if newRound {
++		b.nextRound = b.s.SndNxt
++		b.round++
++		if b.feedback != nil {
++			b.feedback.heights[b.round%len(b.feedback.heights)] = bbrAckHeight{}
++		}
++	}
++	measuredRound := b.updateBandwidth(now, snap)
++	b.lastACK = now
++	expired := now.Sub(b.minStamp) >= 10*time.Second
++	if rtt > 0 && (b.minRTT == 0 || rtt <= b.minRTT || expired) {
++		b.minRTT = rtt
++		b.minStamp = now
++	}
++	if b.bw == 0 || b.minRTT == 0 {
++		return
++	}
++	mss := b.s.MaxPayloadSize
++	bdp := b.settings.limitRate(b.bw) * b.minRTT.Seconds() / float64(mss)
++	var extra float64
++	if b.feedback != nil {
++		extra = b.feedback.observeACK(now, n, b.delivered, b.bw, b.round, b.tuning.conservative)
++	}
++	if expired && b.mode != "PROBE_RTT" {
++		b.probeFromStartup = b.mode == "STARTUP"
++		b.mode = "PROBE_RTT"
++		b.probeUntil = tcpip.MonotonicTime{}
++	}
++	if b.mode == "PROBE_RTT" {
++		if b.s.Outstanding <= 4 && b.probeUntil == (tcpip.MonotonicTime{}) {
++			b.probeUntil = now.Add(200 * time.Millisecond)
++		}
++		if b.probeUntil != (tcpip.MonotonicTime{}) && !now.Before(b.probeUntil) && newRound {
++			b.minStamp, b.phaseStart = now, now
++			if b.probeFromStartup {
++				b.mode = "STARTUP"
++			} else {
++				b.mode = "PROBE_BW"
++			}
++		}
++	}
++	if previous == "STARTUP" && b.mode == "STARTUP" && measuredRound {
++		if b.bw >= b.full*1.25 {
++			b.full = b.bw
++			if b.tuning.aggressive {
++				clear(b.feedback.heights[:])
++			}
++			b.flat = 0
++		} else {
++			b.flat++
++		}
++		if b.flat >= b.tuning.flatRounds {
++			b.mode = "DRAIN"
++		}
++	}
++	if previous == "DRAIN" && b.mode == "DRAIN" && float64(b.s.Outstanding) <= bdp {
++		b.mode = "PROBE_BW"
++		b.cycle = 0
++		b.phaseStart = now
++	}
++	gain := 1.
++	target := b.targetWindow(bdp, extra, mss)
++	switch b.mode {
++	case "STARTUP":
++		gain = b.tuning.startupPacing
++		if b.s.SndCwnd < target || b.delivered < uint64(b.settings.InitialCwnd*mss) {
++			b.s.SndCwnd += max(1, (n+mss-1)/mss)
++		}
++	case "DRAIN":
++		gain = 1 / b.tuning.startupPacing
++		b.s.SndCwnd = target
++	case "PROBE_BW":
++		advance := now.Sub(b.phaseStart) >= b.minRTT
++		if b.tuning.conservative && probeGains[b.cycle] < 1 {
++			advance = float64(b.s.Outstanding) <= max(4, bdp)
++		}
++		if advance {
++			b.cycle = (b.cycle + 1) % len(probeGains)
++			b.phaseStart = now
++		}
++		gain = probeGains[b.cycle]
++		b.s.SndCwnd = target
++	case "PROBE_RTT":
++		b.s.SndCwnd = 4
++	}
++	if b.recovering && b.mode != "PROBE_RTT" {
++		b.recoverWindow(n, mss, target, snap)
++	}
++	rate := max(1., b.bw*gain)
++	if b.mode == "STARTUP" {
++		if b.tuning.conservative && !b.feedback.correctedOvershoot && rate < b.rate &&
++			b.feedback.retransmitted >= uint64(b.settings.InitialCwnd*mss)/2 {
++			// TCP supplies retransmitted payload as a loss signal. Correct a startup
++			// overshoot once, retaining at least the initial window per minimum RTT.
++			rate = max(rate, min(b.rate, float64(b.settings.InitialCwnd*mss)/b.minRTT.Seconds()))
++			b.feedback.correctedOvershoot = true
++		} else {
++			rate = max(rate, b.rate)
++		}
++	}
++	b.rate = b.settings.limitRate(rate)
++	if !b.settings.Quiet && (previous != b.mode || b.acks == 1 || now.Sub(b.lastLog) >= time.Second) {
++		log.Printf("flow=%v cc=bbr initial_cwnd=%d burst_mss=%d mode=%s min_rtt=%s btlbw_Bps=%.0f pacing_rate_Bps=%.0f "+
++			"cwnd=%d bytes_in_flight=%d acks=%d retransmits=%d paced_waits=%d last_send_gap=%s profile=%s "+
++			"delivered_bytes=%d rto_count=%d outstanding_packets=%d snd_wnd_bytes=%d",
++			b.s.ep.TransportEndpointInfo.ID, b.settings.InitialCwnd, b.settings.PacingBurst, b.mode, b.minRTT, b.bw, b.rate,
++			b.s.SndCwnd, b.s.SndUna.Size(b.s.SndNxt), b.acks, b.retransmits, b.waits, b.gap, b.settings.Profile,
++			b.delivered, b.s.ep.stats.SendErrors.Timeouts.Value(), b.s.Outstanding, b.s.SndWnd)
++		b.lastLog = now
++	}
++}
++
++// updateBandwidth reports the first usable, backlogged sample in a delivery
++// round. Only those rounds age the bandwidth filter and test the startup plateau.
++func (b *bbrController) updateBandwidth(now tcpip.MonotonicTime, snap *deliverySnapshot) bool {
++	if snap == nil {
++		return false
++	}
++	b.firstSent = snap.sent
++	interval := max(now.Sub(snap.lastACK), snap.sendElapsed)
++	if interval <= 0 {
++		return false
++	}
++	sample := float64(b.delivered-snap.bytes) / interval.Seconds()
++	if b.tuning.conservative {
++		sample = b.feedback.limitAckSample(sample, now, b.delivered, snap)
++	}
++	if snap.appLimited && sample < b.bw {
++		return false
++	}
++	measuredRound := !snap.appLimited && b.lastBandwidthRound != b.round
++	if measuredRound {
++		b.lastBandwidthRound = b.round
++		b.peakSlot = (b.peakSlot + 1) % len(b.peak)
++		expired := b.peak[b.peakSlot]
++		b.peak[b.peakSlot] = 0
++		if expired == b.bw {
++			b.bw = slices.Max(b.peak[:])
++		}
++	}
++	b.peak[b.peakSlot] = max(b.peak[b.peakSlot], sample)
++	b.bw = max(b.bw, sample)
++	return measuredRound
++}
++
++// recoverWindow replaces the model window while fast recovery lasts. Without
++// it, SACK-driven delivery samples keep the window at the model's full target
++// (up to twice the BDP) throughout recovery, so a sender that already
++// overflowed the bottleneck queue keeps it full and retransmits far more.
++//
++// Conservation lasts one round: until a packet sent after recovery began is
++// delivered, cumulatively or selectively. SndUna would stay behind the holes
++// for at least another round trip.
++func (b *bbrController) recoverWindow(n, mss, target int, snap *deliverySnapshot) {
++	s := b.s
++	acked := (n + mss - 1) / mss
++	if b.conserving && snap != nil && snap.valid && b.recoveryStart.Before(snap.sent) {
++		b.conserving = false
++	}
++	inflight := s.Outstanding + acked
++	switch {
++	case b.recoveryCwnd == 0:
++		b.recoveryCwnd = inflight
++	case b.conserving:
++		b.recoveryCwnd = max(b.recoveryCwnd, inflight)
++	case b.mode == "STARTUP":
++		b.recoveryCwnd += acked
++	default:
++		b.recoveryCwnd = min(b.recoveryCwnd+acked, max(target, b.recoveryCwnd))
++	}
++	s.SndCwnd = max(4, min(b.recoveryCwnd, max(s.SndCwnd, 4)))
++}
++
++func (b *bbrController) targetWindow(bdp, extra float64, mss int) int {
++	windowGain := b.tuning.probeCwnd
++	if b.mode == "STARTUP" || b.mode == "DRAIN" {
++		windowGain = b.tuning.startupCwnd
++	}
++	var allowance float64
++	if b.feedback != nil {
++		switch b.mode {
++		case "STARTUP":
++			if b.tuning.aggressive {
++				allowance = extra
++			}
++		case "DRAIN", "PROBE_BW":
++			allowance = b.feedback.maxHeight(b.bw, b.tuning.conservative)
++		}
++	}
++	// Limit extra ACK credit to one BDP, including when a pacing cap is set.
++	return max(4, int(math.Ceil(windowGain*bdp+min(bdp, allowance/float64(mss)))))
++}
+diff --git a/pkg/tcpip/transport/tcp/bbr_model_test.go b/pkg/tcpip/transport/tcp/bbr_model_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0856730a216794df99e83f1273485e1cd2588ca5
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/bbr_model_test.go
+@@ -0,0 +1,400 @@
++package tcp
++
++import (
++	"math"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++func TestBBRModel(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock})
++	defer st.Close()
++	s := &sender{ep: &Endpoint{stack: st}}
++	s.MaxPayloadSize = 1000
++	b := newBBR(s)
++	if s.SndCwnd != 32 {
++		t.Fatal(s.SndCwnd)
++	}
++	tick := func(d time.Duration) {
++		snap := deliverySnapshot{bytes: b.delivered, lastACK: clock.NowMonotonic(), sent: clock.NowMonotonic()}
++		clock.Advance(d)
++		s.SndNxt += 1000
++		s.SndUna = s.SndNxt
++		b.ack(1000, time.Millisecond, &snap)
++	}
++	for i := 0; i < 4; i++ {
++		tick(time.Millisecond)
++	}
++	if b.mode != "DRAIN" || b.bw != 1e6 {
++		t.Fatalf("%s %f", b.mode, b.bw)
++	}
++	tick(time.Millisecond)
++	if b.mode != "PROBE_BW" {
++		t.Fatal(b.mode)
++	}
++	tick(time.Millisecond)
++	if b.rate != 750000 {
++		t.Fatal(b.rate)
++	}
++	tick(10 * time.Second)
++	if b.mode != "PROBE_RTT" || s.SndCwnd != 4 {
++		t.Fatal(b.mode, s.SndCwnd)
++	}
++	tick(199 * time.Millisecond)
++	if b.mode != "PROBE_RTT" {
++		t.Fatal(b.mode)
++	}
++	tick(time.Millisecond)
++	if b.mode != "PROBE_BW" {
++		t.Fatal(b.mode)
++	}
++}
++
++func TestBBRRefreshMinRTT(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock})
++	defer st.Close()
++	s := &sender{ep: &Endpoint{stack: st}}
++	s.MaxPayloadSize = 1200
++	b := newBBR(s)
++	const rtt = 180 * time.Millisecond
++	for range 100 {
++		snap := deliverySnapshot{bytes: b.delivered, lastACK: clock.NowMonotonic(), sent: clock.NowMonotonic()}
++		clock.Advance(rtt)
++		s.SndNxt += 1200
++		s.SndUna = s.SndNxt
++		b.ack(1200, rtt, &snap)
++		if b.mode == "PROBE_RTT" {
++			t.Fatal("entered PROBE_RTT while still observing the minimum RTT")
++		}
++	}
++}
++
++func TestBBRProfiles(t *testing.T) {
++	for _, tc := range []struct {
++		name                         string
++		pacing                       float64
++		rounds, drainCwnd, probeCwnd int
++	}{
++		{"conservative", 2.25, 2, 35, 35},
++		{"standard", 2.885, 3, 40, 40},
++		{"aggressive", 3, 4, 45, 50},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			clock := faketime.NewManualClock()
++			st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++			defer st.Close()
++			if err := ConfigureBBR(st, BBRSettings{Profile: tc.name, Quiet: true}); err != nil {
++				t.Fatal(err)
++			}
++			// Exercise the same connected-socket switch used by the proxy.
++			e := testConnectedSender(st, "reno")
++			defer func() { e.setEndpointState(StateClose); e.Close() }()
++			e.snd.MaxPayloadSize = 1000
++			if err := e.SetCongestionControl("bbr"); err != nil {
++				t.Fatal(err)
++			}
++			b := e.snd.cc.(*bbrController)
++			if b.rate != tc.pacing*32000/.1 {
++				t.Fatalf("initial pacing %f", b.rate)
++			}
++			// 20 MSS per 100 ms with no ACK aggregation.
++			tick := func() {
++				snap := deliverySnapshot{bytes: b.delivered, lastACK: clock.NowMonotonic(), sent: clock.NowMonotonic()}
++				clock.Advance(100 * time.Millisecond)
++				e.snd.SndNxt += 20000
++				e.snd.SndUna = e.snd.SndNxt
++				b.ack(20000, 100*time.Millisecond, &snap)
++			}
++			for range tc.rounds {
++				tick()
++				if b.mode != "STARTUP" {
++					t.Fatalf("early exit at round %d", b.round)
++				}
++			}
++			tick()
++			if b.mode != "DRAIN" || e.snd.SndCwnd != tc.drainCwnd || math.Abs(b.rate-200000/tc.pacing) > .001 {
++				t.Fatalf("drain mode=%s cwnd=%d pacing=%f", b.mode, e.snd.SndCwnd, b.rate)
++			}
++			tick()
++			if b.mode != "PROBE_BW" || e.snd.SndCwnd != tc.probeCwnd {
++				t.Fatalf("probe mode=%s cwnd=%d", b.mode, e.snd.SndCwnd)
++			}
++			tick() // Low-gain phase.
++			e.snd.Outstanding = 30
++			tick()
++			if (b.rate == 150000) != (tc.name == "conservative") {
++				t.Fatalf("probe with 1.5 BDP outstanding: %f", b.rate)
++			}
++			e.snd.Outstanding = 20
++			tick()
++			if b.rate != 200000 {
++				t.Fatalf("drained probe rate %f", b.rate)
++			}
++		})
++	}
++}
++
++func TestBBRProfileAckBursts(t *testing.T) {
++	clock := faketime.NewManualClock()
++	var f bbrProfileFeedback
++	start := clock.NowMonotonic()
++	f.observeACK(start, 1000, 1000, 1e6, 0, false)
++	// A second ACK at the same instant exposes a 3 KB burst.
++	if got := f.observeACK(start, 2000, 3000, 1e6, 0, false); got != 3000 {
++		t.Fatal(got)
++	}
++	snap := deliverySnapshot{bytes: 3000, lastACK: start.Add(9 * time.Millisecond)}
++	if got := f.limitAckSample(1e6, start.Add(10*time.Millisecond), 4000, &snap); got != 300000 {
++		t.Fatalf("conservative sample %f", got)
++	}
++	h := bbrAckHeight{bytes: 4000, elapsed: time.Millisecond, extra: 3000}
++	if h.value(4e6, true) != 0 || h.value(4e6, false) != 3000 {
++		t.Fatal("bandwidth increase did not discount conservative credit")
++	}
++	for _, tc := range []struct {
++		name string
++		want int
++	}{
++		{"standard", 40}, {"conservative", 35}, {"aggressive", 48},
++	} {
++		b := bbrController{mode: "STARTUP", tuning: bbrProfiles[tc.name]}
++		if tc.name != "standard" {
++			b.feedback = &f
++		}
++		if got := b.targetWindow(20, 3000, 1000); got != tc.want {
++			t.Fatalf("%s burst cwnd=%d", tc.name, got)
++		}
++		if tc.name == "aggressive" && b.targetWindow(20, 1e9, 1000) != 65 {
++			t.Fatal("unbounded ACK allowance")
++		}
++	}
++}
++
++func TestBBRConservativeOvershoot(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	if err := ConfigureBBR(st, BBRSettings{Profile: "conservative", Quiet: true}); err != nil {
++		t.Fatal(err)
++	}
++	s := &sender{ep: &Endpoint{stack: st, protocol: protocolFromStack(st)}}
++	s.MaxPayloadSize = 1000
++	b := newBBR(s)
++	b.bw = 100000
++	const rtt = 100 * time.Millisecond
++	retransmit := &segment{txSizePlusOne: 8001, xmitCount: 1, xmitTime: clock.NowMonotonic()}
++	b.onSend(retransmit)
++	b.ack(1000, rtt, nil)
++	if b.rate != 720000 {
++		t.Fatalf("early correction %f", b.rate)
++	}
++	b.onSend(retransmit)
++	b.ack(1000, rtt, nil)
++	if b.rate != 320000 {
++		t.Fatalf("corrected rate %f", b.rate)
++	}
++}
++
++func TestBBRProbeRTTDuringStartup(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock})
++	defer st.Close()
++	s := &sender{ep: &Endpoint{stack: st}}
++	s.MaxPayloadSize = 1000
++	b := newBBR(s)
++	b.bw, b.minRTT = 1e6, 50*time.Millisecond
++	clock.Advance(11 * time.Second)
++	b.ack(1000, 60*time.Millisecond, nil)
++	if b.mode != "PROBE_RTT" {
++		t.Fatal(b.mode)
++	}
++	clock.Advance(200 * time.Millisecond)
++	s.SndNxt, s.SndUna = 2000, 2000
++	b.ack(1000, 50*time.Millisecond, nil)
++	if b.mode != "STARTUP" || b.rate != 2885000 {
++		t.Fatalf("resumed %s at %f", b.mode, b.rate)
++	}
++}
++
++func TestBBRReentryDiscardsOldSamples(t *testing.T) {
++	st := stack.New(stack.Options{TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	e := testConnectedSender(st, "bbr")
++	defer func() { e.setEndpointState(StateClose); e.Close() }()
++	seg := &segment{xmitCount: 1, delivery: deliverySnapshot{bytes: 1000000, valid: true}}
++	e.snd.writeList.writeList.PushBack(seg)
++	defer e.snd.writeList.writeList.Remove(seg)
++	for _, cc := range []string{"reno", "bbr"} {
++		if err := e.SetCongestionControl(cc); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var sample deliverySnapshot
++	sample.consider(seg)
++	if sample.valid {
++		t.Fatal("old delivered counter reused after restarting BBR")
++	}
++}
++
++// Exercise the transmit-time classification as well as the ACK-side filter.
++func TestBBRApplicationLimited(t *testing.T) {
++	for _, profile := range []string{"standard", "conservative", "aggressive"} {
++		t.Run(profile, func(t *testing.T) {
++			clock := faketime.NewManualClock()
++			st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++			defer st.Close()
++			if err := ConfigureBBR(st, BBRSettings{Profile: profile, Quiet: true}); err != nil {
++				t.Fatal(err)
++			}
++			s := &sender{ep: &Endpoint{stack: st, protocol: protocolFromStack(st)}}
++			s.MaxPayloadSize, s.SndWnd = 1000, 1<<20
++			b := newBBR(s)
++			deliver := func(bytes int, appEmpty bool, interval time.Duration) {
++				seg := &segment{txSizePlusOne: int32(bytes + 1), sequenceNumber: s.SndNxt, xmitTime: clock.NowMonotonic()}
++				var queue segmentList
++				queue.PushBack(seg)
++				if !appEmpty {
++					queue.PushBack(&segment{txSizePlusOne: 1001})
++				}
++				b.onSend(seg)
++				s.SndNxt += seqnum.Value(bytes)
++				clock.Advance(interval)
++				s.SndUna = s.SndNxt
++				b.ack(bytes, 100*time.Millisecond, &seg.delivery)
++			}
++			for _, bytes := range []int{24000, 48000, 96000, 100000} {
++				deliver(bytes, false, 100*time.Millisecond)
++			}
++			flat := b.flat
++			for range 12 {
++				deliver(1000, true, 100*time.Millisecond)
++			}
++			if b.bw != 1e6 || b.mode != "STARTUP" || b.flat != flat || s.SndCwnd <= 4 {
++				t.Fatalf("application-limited: bw=%g mode=%s flat=%d cwnd=%d", b.bw, b.mode, b.flat, s.SndCwnd)
++			}
++			deliver(1000, true, 500*time.Microsecond)
++			if b.bw != 2e6 {
++				t.Fatalf("higher application-limited sample: bw=%g", b.bw)
++			}
++			for range 15 {
++				deliver(1000, false, 100*time.Millisecond)
++			}
++			if b.bw != 10000 || b.mode == "STARTUP" {
++				t.Fatalf("backlogged: bw=%g mode=%s", b.bw, b.mode)
++			}
++		})
++	}
++}
++
++func TestBBRShortWriteSamples(t *testing.T) {
++	st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
++	defer st.Close()
++	for _, tc := range []struct {
++		name     string
++		cwnd     int
++		wnd      seqnum.Size
++		recovery bool
++		want     bool
++	}{
++		{"application drained", 32, 64000, false, true},
++		{"cwnd full", 2, 64000, false, false},
++		{"receiver window full", 32, 2000, false, false},
++		{"loss recovery", 32, 64000, true, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := &sender{ep: &Endpoint{stack: st}}
++			s.MaxPayloadSize = 1000
++			b := newBBR(s)
++			s.SndCwnd, s.SndWnd = tc.cwnd, tc.wnd
++			if tc.recovery {
++				s.state = tcpip.SACKRecovery
++			}
++			first, last := &segment{txSizePlusOne: 1001}, &segment{txSizePlusOne: 1001, sequenceNumber: 1000}
++			var q segmentList
++			q.PushBack(first)
++			q.PushBack(last)
++			b.onSend(first)
++			first.xmitCount = 1
++			s.Outstanding = 1
++			b.onSend(last)
++			if first.delivery.appLimited != tc.want || last.delivery.appLimited != tc.want {
++				t.Fatalf("sample flags %v, %v", first.delivery.appLimited, last.delivery.appLimited)
++			}
++		})
++	}
++}
++
++// Fast recovery holds the window to what is in flight plus what was just
++// delivered for one round, then grows it by the delivered amount toward the
++// model's window, which returns once recovery ends.
++func TestBBRRecoveryPacketConservation(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock})
++	defer st.Close()
++	s := &sender{ep: &Endpoint{stack: st}}
++	s.MaxPayloadSize = 1000
++	b := newBBR(s)
++	b.settings.Quiet = true
++	// sentAgo dates the delivered packet's transmission before this ACK.
++	ack := func(advance bool, sentAgo time.Duration) {
++		now := clock.NowMonotonic()
++		snap := deliverySnapshot{bytes: b.delivered, lastACK: now, sent: now.Add(-sentAgo), valid: true}
++		clock.Advance(time.Millisecond)
++		if advance {
++			s.SndNxt += 1000
++			s.SndUna = s.SndNxt
++		}
++		b.ack(1000, 100*time.Millisecond, &snap)
++	}
++	for b.mode != "PROBE_BW" {
++		ack(true, 0)
++	}
++	for range 20 {
++		ack(true, 0)
++	}
++	target := s.SndCwnd
++	if target < 150 {
++		t.Fatalf("model window %d, want about two BDPs of 100 packets", target)
++	}
++	s.SndNxt += 100000 // a flight of 100 packets is outstanding
++	s.Outstanding = 60
++	b.HandleLossDetected()
++	s.SndCwnd = s.Ssthresh + 3      // enterRecovery
++	ack(false, 50*time.Millisecond) // sent before the loss was detected
++	if s.SndCwnd != 61 {
++		t.Fatalf("first recovery ACK: cwnd %d, want in flight + delivered = 61", s.SndCwnd)
++	}
++	s.Outstanding = 40
++	ack(false, 50*time.Millisecond)
++	if s.SndCwnd != 61 {
++		t.Fatalf("conservation round shrank or grew cwnd to %d", s.SndCwnd)
++	}
++	// A packet sent after recovery began is delivered: the round is over.
++	ack(false, 0)
++	ack(false, 0)
++	if s.SndCwnd != 63 {
++		t.Fatalf("after one round cwnd %d, want 61 + 1 per delivered packet", s.SndCwnd)
++	}
++	s.SndCwnd = s.Ssthresh // leaveRecovery restores the prior window
++	b.PostRecovery()
++	ack(true, 0)
++	if s.SndCwnd < target-5 {
++		t.Fatalf("model window not restored after recovery: %d, was %d", s.SndCwnd, target)
++	}
++	b.HandleRTOExpired()
++	if b.recovering {
++		t.Fatal("RTO left fast-recovery conservation active")
++	}
++	s.ep.tcpRecovery = tcpip.TCPRACKLossDetection
++	b.HandleLossDetected()
++	if b.recovering {
++		t.Fatal("RACK sender entered packet conservation")
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/bbr_pacer.go b/pkg/tcpip/transport/tcp/bbr_pacer.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..38d02de0fb5ac18709d0e0536c1b53c92dfdd7c8
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/bbr_pacer.go
+@@ -0,0 +1,97 @@
++package tcp
++
++import (
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++)
++
++// sendBudget returns the remaining bytes in this pacing quantum. A GSO
++// aggregate consumes the same budget as individually serialized MSS packets.
++func (b *bbrController) sendBudget() int {
++	delay := b.nextSend.Sub(b.s.ep.stack.Clock().NowMonotonic())
++	// Allow a bounded quantum, then repay the entire serialization time.
++	// Idle connections cannot accumulate credits beyond one quantum.
++	allowance := time.Duration(float64(time.Second) * float64((b.settings.PacingBurst-1)*b.s.MaxPayloadSize) / b.rate)
++	if window := b.settings.BurstWindow; window > 0 {
++		allowance = min(allowance, window)
++	}
++	if delay <= allowance {
++		mss := b.s.MaxPayloadSize
++		extra := int((allowance - max(0, delay)).Seconds() * b.rate / float64(mss))
++		return min(b.settings.PacingBurst, 1+extra) * mss
++	}
++	if !b.s.pacingTimer.enabled() {
++		b.s.pacingTimer.enable(delay)
++		b.waits++
++	}
++	return 0
++}
++func (s *sender) pacingExpired() tcpip.Error {
++	if !s.pacingTimer.isUninitialized() && s.pacingTimer.checkExpiration() && s.ep.EndpointState().connected() {
++		if _, ok := s.cc.(*brutalController); ok && s.FastRecovery.Active && s.ep.SACKPermitted {
++			if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
++				s.rc.DoRecovery(nil, false)
++				s.sendData()
++				return nil
++			}
++			rec := s.lr.(*sackRecovery)
++			sent := rec.handleSACKRecovery(s.MaxPayloadSize, s.SndUna.Add(s.SndWnd))
++			s.postXmit(sent, true)
++		} else {
++			s.sendData()
++		}
++	}
++	return nil
++}
++func (b *bbrController) onSend(seg *segment) {
++	now := seg.xmitTime
++	if b.s.Outstanding == 0 {
++		if b.feedback != nil {
++			b.feedback.resetEpoch()
++		}
++		b.firstSent = now
++		b.lastACK = now
++	}
++	if seg.xmitCount == 0 {
++		s := b.s
++		if b.appLimited && !s.SndUna.LessThan(b.appLimitedEnd) {
++			b.appLimited = false
++		}
++		// Mark the tail of a short application write only if both windows
++		// could carry more data. Keep the mark on samples sent through the
++		// resulting gap until the last byte of this write is acknowledged.
++		end := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
++		next := seg.Next()
++		if (next == nil || next.payloadSize() == 0) && seg.payloadSize() > 0 && !s.inRecovery() &&
++			s.Outstanding+s.pCount(seg, s.MaxPayloadSize) < s.SndCwnd &&
++			end.Add(seqnum.Size(s.MaxPayloadSize)).LessThanEq(s.SndUna.Add(s.SndWnd)) {
++			b.appLimited, b.appLimitedEnd = true, end
++			// Earlier segments of this write can be ACKed separately. Mark the
++			// unsampled burst back to the most recent delivery or existing mark.
++			for prev := seg.Prev(); prev != nil && prev.xmitCount == 1 && prev.delivery.valid &&
++				!prev.delivery.appLimited && prev.delivery.bytes == b.delivered; prev = prev.Prev() {
++				prev.delivery.appLimited = true
++			}
++		}
++		seg.delivery = deliverySnapshot{appLimited: b.appLimited, bytes: b.delivered, lastACK: b.lastACK, sendElapsed: now.Sub(b.firstSent), sent: now, valid: true}
++	} else {
++		b.retransmits++
++		if b.tuning.conservative && b.mode == "STARTUP" {
++			b.feedback.retransmitted += uint64(seg.payloadSize())
++		}
++	}
++	// ACK sampling compares the ACK clock and send clock to resist ACK compression.
++
++	if b.sentData {
++		b.gap = now.Sub(b.lastSent)
++	}
++	b.sentData = true
++	b.lastSent = now
++	base := now
++	if b.settings.PacingBurst > 1 && b.nextSend.After(base) {
++		base = b.nextSend
++	}
++	b.nextSend = base.Add(time.Duration(float64(time.Second) * float64(max(1, seg.payloadSize())) / b.rate))
++}
+diff --git a/pkg/tcpip/transport/tcp/bbr_profile.go b/pkg/tcpip/transport/tcp/bbr_profile.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d98e52bd543e9ba599d46c87f6c3ff58722464e
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/bbr_profile.go
+@@ -0,0 +1,109 @@
++package tcp
++
++import (
++	"fmt"
++	"strings"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++)
++
++// Gains and startup plateau lengths follow Hysteria 2 v2.14.0. The
++// measurement and recovery inputs here come from the TCP sender.
++type bbrTuning struct {
++	startupPacing, startupCwnd, probeCwnd float64
++	flatRounds                            int
++	conservative, aggressive              bool
++}
++
++var bbrProfiles = map[string]bbrTuning{
++	"standard":     {startupPacing: 2.885, startupCwnd: 2, probeCwnd: 2, flatRounds: 3},
++	"conservative": {startupPacing: 2.25, startupCwnd: 1.75, probeCwnd: 1.75, flatRounds: 2, conservative: true},
++	"aggressive":   {startupPacing: 3, startupCwnd: 2.25, probeCwnd: 2.5, flatRounds: 4, aggressive: true},
++}
++
++// ParseBBRProfile resolves a profile name, including the default used by tsnet.
++func ParseBBRProfile(name string) (string, error) {
++	if name == "" {
++		return "standard", nil
++	}
++	profile := strings.ToLower(name)
++	if _, ok := bbrProfiles[profile]; !ok {
++		return "", fmt.Errorf("unknown BBR profile %q (expected conservative, standard or aggressive)", name)
++	}
++	return profile, nil
++}
++
++type bbrAckPoint struct {
++	at        tcpip.MonotonicTime
++	delivered uint64
++}
++
++type bbrAckHeight struct {
++	bytes, extra float64
++	elapsed      time.Duration
++}
++
++func (h bbrAckHeight) value(bw float64, conservative bool) float64 {
++	if conservative {
++		// Discount a burst that can now be explained by a higher delivery rate.
++		return max(0, min(h.extra, h.bytes-bw*h.elapsed.Seconds()))
++	}
++	return h.extra
++}
++
++type bbrProfileFeedback struct {
++	// The start of the current and preceding ACK aggregation epochs. A
++	// conservative sample can use an older baseline across a clump of ACKs.
++	current, previous  bbrAckPoint
++	epochBytes         uint64
++	heights            [10]bbrAckHeight // One peak per bandwidth-filter round.
++	retransmitted      uint64
++	correctedOvershoot bool
++}
++
++func (f *bbrProfileFeedback) resetEpoch() {
++	f.epochBytes = 0
++	f.current, f.previous = bbrAckPoint{}, bbrAckPoint{}
++}
++
++func (f *bbrProfileFeedback) limitAckSample(sample float64, now tcpip.MonotonicTime, delivered uint64, snap *deliverySnapshot) float64 {
++	point := f.current
++	if point.delivered > snap.bytes {
++		point = f.previous
++	}
++	if point.delivered == 0 || point.delivered > snap.bytes || !point.at.Before(snap.lastACK) {
++		return sample
++	}
++	return min(sample, float64(delivered-point.delivered)/now.Sub(point.at).Seconds())
++}
++
++func (f *bbrProfileFeedback) observeACK(now tcpip.MonotonicTime, n int, delivered uint64, bw float64, round int, conservative bool) float64 {
++	elapsed := now.Sub(f.current.at)
++	expected := bw * elapsed.Seconds()
++	threshold := expected
++	if conservative {
++		threshold = 2 * expected
++	}
++	if f.epochBytes == 0 || float64(f.epochBytes) <= threshold {
++		f.previous, f.current = f.current, bbrAckPoint{at: now, delivered: delivered}
++		f.epochBytes = uint64(n)
++		return 0
++	}
++	f.epochBytes += uint64(n)
++	bytes := float64(f.epochBytes)
++	extra := bytes - expected
++	height := &f.heights[round%len(f.heights)]
++	if extra > height.value(bw, conservative) {
++		*height = bbrAckHeight{bytes: bytes, extra: extra, elapsed: elapsed}
++	}
++	return extra
++}
++
++func (f *bbrProfileFeedback) maxHeight(bw float64, conservative bool) float64 {
++	var peak float64
++	for _, h := range f.heights {
++		peak = max(peak, h.value(bw, conservative))
++	}
++	return peak
++}
+diff --git a/pkg/tcpip/transport/tcp/bbr_sack_hint_test.go b/pkg/tcpip/transport/tcp/bbr_sack_hint_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..50671d048671c9dc734582b06a95d9fcbd79ef5b
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/bbr_sack_hint_test.go
+@@ -0,0 +1,85 @@
++package tcp
++
++import (
++	"math/rand"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++// The resumed walk must pick exactly the sample a walk from the head of the
++// write list picks, across growing blocks, holes, retransmissions, cumulative
++// ACKs, merged and appended segments, and sequence wrap.
++func TestBBRSampleSACKHintMatchesFullWalk(t *testing.T) {
++	const mss = 1000
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock})
++	defer st.Close()
++	for seed := int64(1); seed <= 40; seed++ {
++		rng := rand.New(rand.NewSource(seed))
++		base := seqnum.Value(0xffff0000 + uint32(rng.Intn(1<<16)))
++		s := &sender{ep: &Endpoint{stack: st, scoreboard: NewSACKScoreboard(mss, base)}}
++		s.writeList.set = make(map[*segment]struct{})
++		b := newBBR(s)
++		next := base
++		push := func() {
++			size := 1 + rng.Intn(2*mss)
++			seg := &segment{txSizePlusOne: int32(size + 1), sequenceNumber: next, xmitCount: 1 + uint32(rng.Intn(8)/7)}
++			clock.Advance(time.Duration(rng.Intn(1000)) * time.Microsecond)
++			seg.delivery = deliverySnapshot{sent: clock.NowMonotonic(), valid: rng.Intn(20) != 0}
++			s.writeList.PushBack(seg)
++			next = next.Add(seqnum.Size(size))
++		}
++		for range 64 {
++			push()
++		}
++		una := base
++		hits := 0
++		for step := range 2000 {
++			switch r := rng.Intn(100); {
++			case r < 5 && s.writeList.Front() != nil: // cumulative ACK of the head
++				seg := s.writeList.Front()
++				una = seg.sequenceNumber.Add(seg.logicalLen())
++				s.writeList.Remove(seg)
++				s.ep.scoreboard.Delete(una)
++			case r < 8 && s.writeList.Front() != nil: // coalesce, as maybeSendSegment does
++				seg := s.writeList.Front()
++				if n := seg.Next(); n != nil {
++					seg.txSizePlusOne += n.txSizePlusOne - 1
++					s.writeList.Remove(n)
++				}
++			case r < 15:
++				push()
++			}
++			if s.writeList.Front() == nil {
++				push()
++			}
++			// Mostly extend a block on the right; sometimes report anywhere.
++			span := int(una.Size(next))
++			start := rng.Intn(span)
++			if rng.Intn(4) != 0 {
++				start = max(0, span-rng.Intn(4*mss)-mss)
++			}
++			end := min(span, start+1+rng.Intn(3*mss))
++			block := header.SACKBlock{Start: una.Add(seqnum.Size(start)), End: una.Add(seqnum.Size(end))}
++			hint := b.sackHint
++			b.sackHint = nil
++			want := b.sampleSACK(block)
++			b.sackHint = hint
++			if b.sackHint != nil {
++				hits++
++			}
++			if got := b.sampleSACK(block); got != want {
++				t.Fatalf("seed %d step %d block %v: hinted %+v, full walk %+v", seed, step, block, got, want)
++			}
++			s.ep.scoreboard.Insert(block)
++		}
++		if hits == 0 {
++			t.Fatalf("seed %d never used the hint", seed)
++		}
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/bbr_settings_test.go b/pkg/tcpip/transport/tcp/bbr_settings_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..11560466182285386b278b3ed2eb3225aae9d4a8
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/bbr_settings_test.go
+@@ -0,0 +1,60 @@
++package tcp
++
++import (
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++func TestBBRBoundedQuantum(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	if err := ConfigureBBR(st, BBRSettings{InitialCwnd: 64, PacingBurst: 4}); err != nil {
++		t.Fatal(err)
++	}
++	s := &sender{ep: &Endpoint{stack: st, protocol: protocolFromStack(st)}}
++	s.MaxPayloadSize = 1000
++	b := newBBR(s)
++	if s.SndCwnd != 64 {
++		t.Fatal(s.SndCwnd)
++	}
++	b.rate = 1e6
++	// With four MSS serialized at 1 MB/s the next wakeup must pay 4 ms.
++	s.pacingTimer.init(clock, func() {})
++	for i := 0; i <= 4; i++ {
++		b.nextSend = clock.NowMonotonic().Add(time.Duration(i) * time.Millisecond)
++		if got := b.sendBudget(); got != (4-i)*1000 {
++			t.Fatalf("after %d MSS: budget=%v", i, got)
++		}
++	}
++	if !s.pacingTimer.enabled() || s.pacingTimer.target.Sub(clock.NowMonotonic()) != 4*time.Millisecond {
++		t.Fatal("missing pacing debt")
++	}
++	s.pacingTimer.cleanup()
++}
++
++func TestBBRTimeAndRateLimits(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	cfg := BBRSettings{InitialCwnd: 32, PacingBurst: 32, BurstWindow: 2 * time.Millisecond, RateLimit: 1000000}
++	if err := ConfigureBBR(st, cfg); err != nil {
++		t.Fatal(err)
++	}
++	s := &sender{ep: &Endpoint{stack: st, protocol: protocolFromStack(st)}}
++	s.MaxPayloadSize = 1400
++	b := newBBR(s)
++	if b.rate != 1000000 {
++		t.Fatal("startup pacing cap", b.rate)
++	}
++	if got := b.sendBudget(); got != 2800 {
++		t.Fatal("unexpected GSO payload budget", got)
++	}
++	b.nextSend = clock.NowMonotonic().Add(1800 * time.Microsecond)
++	if got := b.sendBudget(); got != 1400 {
++		t.Fatal("failed to deduct existing pacing debt", got)
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/bbr_sim_test.go b/pkg/tcpip/transport/tcp/bbr_sim_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b52979907d669829e3a9f45befc9a987250824e8
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/bbr_sim_test.go
+@@ -0,0 +1,249 @@
++//go:build bbrsim
++
++// A scaled-down, in-process version of the multi-flow WARP download preset:
++// N BBR senders share one rate-limited, delayed and lossy path to a receiver
++// stack. Run with -tags bbrsim; tune it through BBRSIM_* variables.
++package tcp_test
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"math/rand"
++	"os"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++)
++
++func simEnv(name string, def float64) float64 {
++	if v, err := strconv.ParseFloat(os.Getenv("BBRSIM_"+name), 64); err == nil {
++		return v
++	}
++	return def
++}
++
++type linkStats struct{ in, lost, tail, full atomic.Int64 }
++
++func (l *linkStats) String() string {
++	return fmt.Sprintf("in=%d lost=%d tail=%d full=%d", l.in.Load(), l.lost.Load(), l.tail.Load(), l.full.Load())
++}
++
++type delayed struct {
++	p  *stack.PacketBuffer
++	at time.Time
++}
++
++// link forwards packets from src to dst with random loss, a FIFO bottleneck
++// (rate 0 disables it) bounded by queueLimit of sojourn time, and a fixed delay.
++func link(ctx context.Context, wg *sync.WaitGroup, ls *linkStats, src, dst *channel.Endpoint, rng *rand.Rand, loss, rate float64, delay, queueLimit time.Duration) {
++	q := make(chan delayed, 1<<16)
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		defer close(q)
++		var free time.Time
++		for {
++			p := src.ReadContext(ctx)
++			if p == nil {
++				return
++			}
++			now := time.Now()
++			ls.in.Add(1)
++			if rng.Float64() < loss {
++				ls.lost.Add(1)
++				p.DecRef()
++				continue
++			}
++			depart := now
++			if rate > 0 {
++				if free.Before(now) {
++					free = now
++				}
++				if free.Sub(now) > queueLimit {
++					ls.tail.Add(1)
++					p.DecRef() // tail drop
++					continue
++				}
++				free = free.Add(time.Duration(float64(p.Size()) / rate * float64(time.Second)))
++				depart = free
++			}
++			select {
++			case q <- delayed{p, depart.Add(delay)}:
++			default:
++				ls.full.Add(1)
++				p.DecRef()
++			}
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for d := range q {
++			if wait := time.Until(d.at); wait > 0 {
++				select {
++				case <-time.After(wait):
++				case <-ctx.Done():
++				}
++			}
++			in := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: d.p.ToBuffer()})
++			dst.InjectInbound(ipv4.ProtocolNumber, in)
++			in.DecRef()
++			d.p.DecRef()
++		}
++	}()
++}
++
++func simStack(t *testing.T, last byte) (*stack.Stack, *channel.Endpoint, tcpip.Address) {
++	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
++	ep := channel.New(4096, 1280, "")
++	ip := tcpip.AddrFrom4([4]byte{192, 0, 2, last})
++	if e := s.CreateNIC(1, ep); e != nil {
++		t.Fatal(e)
++	}
++	if e := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: ip.WithPrefix()}, stack.AddressProperties{}); e != nil {
++		t.Fatal(e)
++	}
++	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
++	return s, ep, ip
++}
++
++func cpuTime() time.Duration {
++	var ru syscall.Rusage
++	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
++	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
++}
++
++func TestBBRSimulatedPath(t *testing.T) {
++	flows := int(simEnv("FLOWS", 16))
++	rate := simEnv("MBPS", 100) * 125000 // bytes/s
++	loss := simEnv("LOSS", 0.01)
++	oneWay := time.Duration(simEnv("DELAY_MS", 90)) * time.Millisecond
++	warm := time.Duration(simEnv("WARM_S", 10)) * time.Second
++	measure := time.Duration(simEnv("MEASURE_S", 30)) * time.Second
++	seed := int64(simEnv("SEED", 49))
++	rack := simEnv("RACK", 0) != 0
++	profile := os.Getenv("BBRSIM_PROFILE")
++
++	server, sTx, sIP := simStack(t, 1)
++	defer server.Close()
++	client, cTx, _ := simStack(t, 2)
++	defer client.Close()
++	if err := tcp.ConfigureBBR(server, tcp.BBRSettings{Profile: profile, InitialCwnd: 32, PacingBurst: 24, BurstWindow: time.Millisecond, Quiet: true}); err != nil {
++		t.Fatal(err)
++	}
++	cc := tcpip.CongestionControlOption("bbr")
++	if e := server.SetTransportProtocolOption(tcp.ProtocolNumber, &cc); e != nil {
++		t.Fatal(e)
++	}
++	recovery := tcpip.TCPRecovery(0)
++	if rack {
++		recovery = tcpip.TCPRACKLossDetection
++	}
++	for _, st := range []*stack.Stack{server, client} {
++		if e := st.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); e != nil {
++			t.Fatal(e)
++		}
++		sack := tcpip.TCPSACKEnabled(true)
++		if e := st.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); e != nil {
++			t.Fatal(e)
++		}
++	}
++	if err := tcp.SetBufferSizes(server, int(simEnv("SNDBUF_KB", 1024))<<10, 256<<10); err != nil {
++		t.Fatal(err)
++	}
++	if err := tcp.SetBufferSizes(client, 256<<10, 6<<20); err != nil {
++		t.Fatal(err)
++	}
++
++	ctx, cancel := context.WithCancel(context.Background())
++	var wg sync.WaitGroup
++	defer func() { cancel(); wg.Wait() }()
++	var down, up linkStats
++	link(ctx, &wg, &down, sTx, cTx, rand.New(rand.NewSource(seed)), loss, rate, oneWay, time.Duration(simEnv("QUEUE_MS", 50))*time.Millisecond)
++	link(ctx, &wg, &up, cTx, sTx, rand.New(rand.NewSource(seed+1)), loss, 0, oneWay, 0)
++
++	addr := tcpip.FullAddress{NIC: 1, Addr: sIP, Port: 9000}
++	ln, err := gonet.ListenTCP(server, addr, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	payload := make([]byte, 32<<10)
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer c.Close()
++				for ctx.Err() == nil {
++					if _, err := c.Write(payload); err != nil {
++						return
++					}
++				}
++			}()
++		}
++	}()
++	counts := make([]atomic.Int64, flows)
++	for i := range flows {
++		c, err := gonet.DialContextTCP(ctx, client, addr, ipv4.ProtocolNumber)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer c.Close()
++		go func() {
++			buf := make([]byte, 64<<10)
++			for {
++				n, err := c.Read(buf)
++				counts[i].Add(int64(n))
++				if err != nil {
++					if err != io.EOF && ctx.Err() == nil {
++						t.Log(err)
++					}
++					return
++				}
++			}
++		}()
++	}
++	total := func() (sum int64) {
++		for i := range counts {
++			sum += counts[i].Load()
++		}
++		return
++	}
++	time.Sleep(warm)
++	start, cpu0, startTime := total(), cpuTime(), time.Now()
++	worst := 1e18
++	tick := time.NewTicker(10 * time.Second)
++	last := start
++	for time.Since(startTime) < measure {
++		<-tick.C
++		now := total()
++		worst = min(worst, float64(now-last)*8/10/1e6)
++		last = now
++	}
++	tick.Stop()
++	elapsed := time.Since(startTime)
++	bytes := total() - start
++	cpu := cpuTime() - cpu0
++	st := server.Stats().TCP
++	retrans := st.Retransmits.Value()
++	fmt.Printf("BBRSIM-link down: %v up: %v\n", &down, &up)
++	fmt.Printf("BBRSIM-detail segments_sent=%d timeouts=%d fast_retransmit=%d sack_recovery=%d spurious_rto=%d\n",
++		st.SegmentsSent.Value(), st.Timeouts.Value(), st.FastRetransmit.Value(), st.SACKRecovery.Value(), st.SpuriousRTORecovery.Value())
++	fmt.Printf("BBRSIM queue_ms=%.0f flows=%d mbps=%.0f loss=%.3f rtt=%s seed=%d rack=%t profile=%q goodput_mbps=%.2f worst10s_mbps=%.2f cpu_ms_per_mib=%.2f retransmits=%d\n",
++		simEnv("QUEUE_MS", 50), flows, rate/125000, loss, 2*oneWay, seed, rack, profile, float64(bytes)*8/elapsed.Seconds()/1e6, worst,
++		float64(cpu.Milliseconds())/(float64(bytes)/(1<<20)), retrans)
++}
+diff --git a/pkg/tcpip/transport/tcp/bbr_test.go b/pkg/tcpip/transport/tcp/bbr_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e3265aed2f9c3c7e846a64e057ab0bf643cba00
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/bbr_test.go
+@@ -0,0 +1,147 @@
++package tcp_test
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++)
++
++func pacedTestStack(t *testing.T, last byte) (*stack.Stack, *channel.Endpoint, tcpip.Address) {
++	t.Helper()
++	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
++	ep := channel.New(1024, 1280, "")
++	ip := tcpip.AddrFrom4([4]byte{192, 0, 2, last})
++	if e := s.CreateNIC(1, ep); e != nil {
++		t.Fatal(e)
++	}
++	if e := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: ip.WithPrefix()}, stack.AddressProperties{}); e != nil {
++		t.Fatal(e)
++	}
++	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
++	return s, ep, ip
++}
++
++// Withhold all data ACKs for the first eight segments. Any observed spacing
++// inside this initial window comes from the sender, independent of ACK timing.
++func TestBBRPacketPacing(t *testing.T) {
++	for _, profile := range []string{"standard", "conservative", "aggressive"} {
++		t.Run(profile, func(t *testing.T) { testBBRPacketPacing(t, profile) })
++	}
++}
++
++func testBBRPacketPacing(t *testing.T, profile string) {
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	server, a, ip := pacedTestStack(t, 1)
++	defer server.Close()
++	client, b, _ := pacedTestStack(t, 2)
++	defer client.Close()
++	if err := tcp.ConfigureBBR(server, tcp.BBRSettings{Profile: profile}); err != nil {
++		t.Fatal(err)
++	}
++	cc := tcpip.CongestionControlOption("bbr")
++	if e := server.SetTransportProtocolOption(tcp.ProtocolNumber, &cc); e != nil {
++		t.Fatal(e)
++	}
++	addr := tcpip.FullAddress{NIC: 1, Addr: ip, Port: 8080}
++	ln, e := gonet.ListenTCP(server, addr, ipv4.ProtocolNumber)
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer ln.Close()
++	elapsed := make(chan time.Duration, 1)
++	dataStarted := make(chan struct{})
++	release := make(chan struct{})
++	var wg sync.WaitGroup
++	link := func(src, dst *channel.Endpoint, forward bool) {
++		defer wg.Done()
++		count := 0
++		var start time.Time
++		for {
++			p := src.ReadContext(ctx)
++			if p == nil {
++				return
++			}
++			if forward && p.Data().Size() > 0 {
++				count++
++				if count == 1 {
++					start = time.Now()
++					close(dataStarted)
++				}
++				if count == 8 {
++					elapsed <- time.Since(start)
++					close(release)
++				}
++			} else if !forward {
++				select {
++				case <-dataStarted:
++					select {
++					case <-release:
++					case <-ctx.Done():
++						p.DecRef()
++						return
++					}
++				default:
++				}
++			}
++			inbound := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: p.ToBuffer()})
++			dst.InjectInbound(ipv4.ProtocolNumber, inbound)
++			inbound.DecRef()
++			p.DecRef()
++		}
++	}
++	wg.Add(2)
++	go link(a, b, true)
++	go link(b, a, false)
++	defer func() { cancel(); wg.Wait() }()
++	c, e := gonet.DialContextTCP(ctx, client, addr, ipv4.ProtocolNumber)
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer c.Close()
++	s, e := ln.Accept()
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer s.Close()
++	until, _ := ctx.Deadline()
++	for _, conn := range []net.Conn{c, s} {
++		conn.SetDeadline(until)
++	}
++	payload := bytes.Repeat([]byte{0x5a}, 32*1024)
++	if _, e = s.Write(payload); e != nil {
++		t.Fatal(e)
++	}
++	got := make([]byte, len(payload))
++	if _, e = io.ReadFull(c, got); e != nil {
++		t.Fatal(e)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Fatal("corrupt payload")
++	}
++	select {
++	case d := <-elapsed:
++		if d < 4*time.Millisecond {
++			t.Fatalf("eight MSS emitted in %s", d)
++		}
++		t.Logf("eight data segments before ACK: %s", d)
++	default:
++		t.Fatal("missing paced flight")
++	}
++	actual, _, _ := s.(*gonet.TCPConn).TCPMetrics()
++	if actual != "bbr" {
++		t.Fatal(actual)
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/brutal.go b/pkg/tcpip/transport/tcp/brutal.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ea26b11573585e0b1eb2c76a0116f2e5fc34ad3
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/brutal.go
+@@ -0,0 +1,456 @@
++// User-space implementation of TCP Brutal v2.0.1 pacing and window behavior.
++// Reference: HyNetworks/tcp-brutal, d2397ff8 (brutal.h and brutal_cc.c).
++package tcp
++
++import (
++	"fmt"
++	"log"
++	"math"
++	"math/bits"
++	"slices"
++	"sort"
++	"sync"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++// ConfigureBrutal sets the payload delivery target in bytes/s and cwnd gain
++// in tenths. Groups belong to this stack and live until the last socket leaves.
++func ConfigureBrutal(st *stack.Stack, rate int64, gain int) error {
++	if err := validateBrutal(rate, gain); err != nil {
++		return err
++	}
++	p := protocolFromStack(st)
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.brutalRate, p.brutalGain = rate, gain
++	return nil
++}
++
++func validateBrutal(rate int64, gain int) error {
++	if rate < 62500 || rate > 125000000000 || gain < 5 || gain > 80 {
++		return fmt.Errorf("invalid Brutal rate %d bytes/s or gain %d/10", rate, gain)
++	}
++	return nil
++}
++
++type pacingInterval struct {
++	start, end tcpip.MonotonicTime
++}
++
++type brutalGroup struct {
++	mu      sync.Mutex
++	next    tcpip.MonotonicTime
++	gaps    []pacingInterval // Sorted, disjoint, unreserved intervals before next.
++	bytes   uint64
++	members int // protected by protocol.mu
++}
++
++type brutalSlot struct {
++	second        int64
++	acked, losses int64
++}
++
++type brutalCopyPolicy uint8
++
++const (
++	brutalCopyNone brutalCopyPolicy = iota
++	brutalCopyRetransmissions
++	brutalCopyAll
++)
++
++type brutalController struct {
++	copyPolicy    brutalCopyPolicy
++	copiedRanges  *SACKScoreboard
++	dataCopies    uint64
++	s             *sender
++	key           string
++	group         *brutalGroup
++	target, rate  int64
++	gain          int
++	quiet         bool
++	lastLog       tcpip.MonotonicTime
++	ackPercent    int64
++	sackCredit    int
++	rackLossMarks uint64
++	dsackReports  uint64
++	slots         [4]brutalSlot
++	start         tcpip.MonotonicTime
++	reserved      time.Duration
++}
++
++func newBrutal(s *sender) *brutalController {
++	b := &brutalController{s: s, lastLog: s.ep.stack.Clock().NowMonotonic()}
++	b.join(s.ep.brutalPeer)
++	b.refresh()
++	return b
++}
++
++func (b *brutalController) join(key string) {
++	p := b.s.ep.protocol
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	b.key = key
++	b.quiet = p.bbrSettings.Quiet
++	b.target, b.gain = p.brutalRate, p.brutalGain
++	if b.target == 0 {
++		b.target, b.gain = 125000, 20
++	}
++	if p.brutalGroups == nil {
++		p.brutalGroups = make(map[string]*brutalGroup)
++	}
++	g := p.brutalGroups[key]
++	if g == nil {
++		g = new(brutalGroup)
++		p.brutalGroups[key] = g
++	}
++	b.group = g
++	g.members++
++}
++
++func (b *brutalController) leave() {
++	if b.group == nil {
++		return
++	}
++	b.settle(0)
++	p := b.s.ep.protocol
++	p.mu.Lock()
++	b.group.members--
++	if b.group.members == 0 {
++		delete(p.brutalGroups, b.key)
++	}
++	p.mu.Unlock()
++	b.group = nil
++}
++
++// BindBrutalPeer assigns the established sender to its overlay peer before any
++// application writes. The empty key is shared by all unresolved peers.
++func (e *Endpoint) BindBrutalPeer(key string) {
++	e.LockUser()
++	defer e.UnlockUser()
++	e.brutalPeer = key
++	if e.snd != nil {
++		if b, ok := e.snd.cc.(*brutalController); ok && b.group != nil && b.key != key {
++			b.leave()
++			b.join(key)
++		}
++	}
++}
++
++// SetBrutal changes this connected sender's pacing group and target.
++func (e *Endpoint) SetBrutal(key string, rate int64, gain int) error {
++	return e.setBrutal(key, rate, gain, brutalCopyNone)
++}
++
++// SetBrutalWithDataCopies selects whether each outgoing TCP payload sends
++// an additional copy charged to the same pacing group.
++func (e *Endpoint) SetBrutalWithDataCopies(key string, rate int64, gain int, enabled bool) error {
++	if enabled {
++		return e.setBrutal(key, rate, gain, brutalCopyAll)
++	}
++	return e.SetBrutal(key, rate, gain)
++}
++
++// SetBrutalRepairCopies sends one extra copy only when retransmitting payload.
++func (e *Endpoint) SetBrutalRepairCopies(key string, rate int64, gain int) error {
++	return e.setBrutal(key, rate, gain, brutalCopyRetransmissions)
++}
++
++func (e *Endpoint) setBrutal(key string, rate int64, gain int, policy brutalCopyPolicy) error {
++	if err := validateBrutal(rate, gain); err != nil {
++		return err
++	}
++	e.LockUser()
++	defer e.UnlockUser()
++	if !e.EndpointState().connected() || e.snd == nil || e.closed {
++		return fmt.Errorf("Brutal requires a connected sender")
++	}
++	if old, ok := e.snd.cc.(*brutalController); ok {
++		old.leave()
++	}
++	b := &brutalController{s: e.snd, lastLog: e.stack.Clock().NowMonotonic()}
++	b.join(key)
++	b.target, b.gain, b.copyPolicy = rate, gain, policy
++	e.snd.cc, e.cc, e.brutalPeer = b, "brutal", key
++	b.refresh()
++	if e.snd.pacingTimer.enabled() {
++		e.snd.pacingTimer.enable(0)
++	}
++	return nil
++}
++
++func (b *brutalController) refresh() {
++	now := b.s.ep.stack.Clock().NowMonotonic()
++	b.ackPercent = b.ackRatio(now.Milliseconds() / 1000)
++	b.rate = b.target * 100 / b.ackPercent
++	b.s.SndCwnd = brutalWindow(b.rate, b.s.RTTState.SRTT, b.gain, max(1, b.s.MaxPayloadSize))
++	b.s.Ssthresh = b.s.SndCwnd
++	if !b.quiet && now.Sub(b.lastLog) >= time.Second {
++		b.lastLog = now
++		m := b.metrics()
++		log.Printf("cc=brutal peer=%q group_members=%d group_sent_bytes=%d target_bytes_per_second=%d pacing_bytes_per_second=%d ack_percent=%d cwnd=%d retransmits=%d client_port=%d rack_loss_marks=%d dsack_reports=%d rto=%d", m.Peer, m.Members, m.SentBytes, m.Target, m.Rate, m.AckPercent, m.Cwnd, b.s.ep.stats.SendErrors.Retransmits.Value(),
++			b.s.ep.TransportEndpointInfo.ID.RemotePort, b.rackLossMarks, b.dsackReports, b.s.ep.stats.SendErrors.Timeouts.Value())
++	}
++}
++
++// Match the reference's two integer divisions, including short RTTs where
++// rounding the BDP only after applying cwnd_gain changes a packet boundary.
++func brutalWindow(rate int64, srtt time.Duration, gain, mss int) int {
++	usec := uint64(max(1000, srtt.Microseconds()))
++	hi, lo := bits.Mul64(uint64(rate), usec)
++	if hi >= 1000000 {
++		return math.MaxInt32
++	}
++	bdp, _ := bits.Div64(hi, lo, 1000000)
++	divisor := 10 * uint64(mss)
++	if bdp >= math.MaxInt32*divisor/uint64(gain)+1 {
++		return math.MaxInt32
++	}
++	return max(4, int(bdp*uint64(gain)/divisor))
++}
++
++func (b *brutalController) ackRatio(second int64) int64 {
++	var acked, lost int64
++	for _, slot := range b.slots {
++		if second-slot.second <= int64(len(b.slots)) && slot.second <= second {
++			acked += slot.acked
++			lost += slot.losses
++		}
++	}
++	if acked+lost < 50 {
++		return 100
++	}
++	return max(80, acked*100/(acked+lost))
++}
++
++// A GSO segment can be partially covered by several overlapping SACKs.
++// The scoreboard provides unique covered bytes independently of RACK mode.
++func (b *brutalController) sackChange(before, after seqnum.Size) {
++	if after <= before {
++		return
++	}
++	packets := b.packetUnits(after) - b.packetUnits(before)
++	b.sackCredit += packets
++	b.record(packets, 0)
++}
++
++func (b *brutalController) packetUnits(bytes seqnum.Size) int {
++	return int((uint64(bytes) + uint64(b.s.MaxPayloadSize) - 1) / uint64(b.s.MaxPayloadSize))
++}
++
++func (b *brutalController) takeSACKCredit(retired seqnum.Size, acked int) int {
++	n := min(b.sackCredit, b.packetUnits(retired), acked)
++	b.sackCredit -= n
++	return n
++}
++
++func (b *brutalController) record(acked, lost int) {
++	sec := b.s.ep.stack.Clock().NowMonotonic().Milliseconds() / 1000
++	slot := &b.slots[sec%int64(len(b.slots))]
++	if slot.second != sec {
++		*slot = brutalSlot{second: sec}
++	}
++	slot.acked += int64(acked)
++	slot.losses += int64(lost)
++}
++
++func (b *brutalController) Update(int, time.Duration, tcpip.MonotonicTime) {}
++func (b *brutalController) HandleLossDetected()                            { b.refresh() }
++func (b *brutalController) HandleRTOExpired()                              { b.refresh() }
++func (b *brutalController) PostRecovery()                                  { b.refresh() }
++
++// HandleWindowRestart is never reached: the sender skips the idle restart
++// for Brutal, whose window does not depend on recent ACK history.
++func (b *brutalController) HandleWindowRestart() {}
++
++func (b *brutalController) duration(n int) time.Duration {
++	if n == 0 {
++		return 0
++	}
++	return max(time.Nanosecond, time.Duration(int64(n)*int64(time.Second)/b.rate))
++}
++
++// reserve and refund run under the group lock. A sender may have already
++// armed a timer for any interval outside gaps, so those deadlines stay fixed.
++func (b *brutalController) reserve(now tcpip.MonotonicTime, bytes, quantum int) {
++	g := b.group
++	floor := now.Add(-2 * time.Millisecond)
++	for len(g.gaps) > 0 && !g.gaps[0].end.After(floor) {
++		g.gaps = g.gaps[1:]
++	}
++	for i, gap := range g.gaps {
++		start := gap.start
++		if start.Before(floor) {
++			start = floor
++		}
++		fit := b.bytesThatFit(bytes, quantum, gap.end.Sub(start))
++		if fit == 0 {
++			continue
++		}
++		b.start, b.reserved = start, b.duration(fit)
++		end := start.Add(b.reserved)
++		if end == gap.end {
++			g.gaps = slices.Delete(g.gaps, i, i+1)
++		} else {
++			g.gaps[i].start = end
++		}
++		return
++	}
++	b.start = g.next
++	if b.start.Before(floor) {
++		b.start = floor
++	}
++	b.reserved = b.duration(bytes)
++	g.next = b.start.Add(b.reserved)
++}
++
++// A GSO batch can fill a smaller hole in whole MSS units. For repairs,
++// quantum equals the transmission size, so the repair stays intact.
++func (b *brutalController) bytesThatFit(bytes, quantum int, available time.Duration) int {
++	if available <= 0 {
++		return 0
++	}
++	if b.duration(bytes) <= available {
++		return bytes
++	}
++	// available is shorter than the serialization time of one TCP batch.
++	// Invert the rounded-down nanosecond duration used for booking.
++	capacity := int(((int64(available)+1)*b.rate - 1) / int64(time.Second))
++	return capacity / quantum * quantum
++}
++
++func (g *brutalGroup) refund(start, end, now tcpip.MonotonicTime) {
++	if end == g.next {
++		g.next = start
++		if n := len(g.gaps); n > 0 && g.gaps[n-1].end == start {
++			g.next = g.gaps[n-1].start
++			g.gaps = g.gaps[:n-1]
++		}
++		return
++	}
++	if !end.After(now.Add(-2 * time.Millisecond)) {
++		return
++	}
++	i := sort.Search(len(g.gaps), func(i int) bool { return !g.gaps[i].start.Before(start) })
++	if i > 0 && g.gaps[i-1].end == start {
++		i--
++		g.gaps[i].end = end
++	} else {
++		g.gaps = slices.Insert(g.gaps, i, pacingInterval{start: start, end: end})
++	}
++	if i+1 < len(g.gaps) && end == g.gaps[i+1].start {
++		g.gaps[i].end = g.gaps[i+1].end
++		g.gaps = slices.Delete(g.gaps, i+1, i+2)
++	}
++}
++
++func (b *brutalController) copiesPayload(retransmit bool) bool {
++	return b.copyPolicy == brutalCopyAll || (b.copyPolicy == brutalCopyRetransmissions && retransmit)
++}
++
++func (b *brutalController) segmentBudget(seg *segment, bytes, quantum int) int {
++	copies := 1
++	if b.copiesPayload(seg.xmitCount > 0) {
++		copies = 2
++	}
++	return b.sendBudget(b.s.ep.stack.Clock().NowMonotonic(), bytes*copies, quantum*copies) / copies
++}
++
++// Keep an existing appointment when an ACK makes room for a larger GSO
++// batch. Send the part that fits now; subsequent bytes get another slot.
++func (b *brutalController) sendBudget(now tcpip.MonotonicTime, bytes, quantum int) int {
++	if b.reserved != 0 && (now.Sub(b.start) >= 20*time.Millisecond || b.bytesThatFit(bytes, quantum, b.reserved) == 0) {
++		b.settle(0)
++	}
++	if b.reserved == 0 {
++		g := b.group
++		g.mu.Lock()
++		b.reserve(now, bytes, quantum)
++		g.mu.Unlock()
++	}
++	if delay := b.start.Sub(now); delay > 0 {
++		if !b.s.pacingTimer.enabled() || b.start.Before(b.s.pacingTimer.target) {
++			b.s.pacingTimer.enable(delay)
++		}
++		return 0
++	}
++	return b.bytesThatFit(bytes, quantum, b.reserved)
++}
++
++// Charge actual bytes, including exceptional immediate TCP repair probes.
++func (b *brutalController) settle(sent int) {
++	if b.reserved == 0 && sent == 0 {
++		return
++	}
++	g := b.group
++	g.mu.Lock()
++	used := b.duration(sent)
++	if used < b.reserved {
++		g.refund(b.start.Add(used), b.start.Add(b.reserved), b.s.ep.stack.Clock().NowMonotonic())
++	} else if used > b.reserved {
++		// Immediate repair probes can bypass the pacer.
++		if floor := b.s.ep.stack.Clock().NowMonotonic().Add(-2 * time.Millisecond); g.next.Before(floor) {
++			g.next = floor
++		}
++		g.next = g.next.Add(used - b.reserved)
++	}
++	g.bytes += uint64(sent)
++	g.mu.Unlock()
++	b.reserved = 0
++}
++
++// A DSACK may refer to data an entire advertised window behind UNA. Keep
++// one maximum scaled TCP window of history. This and the live send window
++// together span less than half the sequence space, including across wrap.
++// The board stores at most maxSACKBlocks intervals regardless of byte span.
++const copyDSACKHistory = 1 << (16 + header.MaxWndScale)
++
++// Record only payload for which the link accepted both transmissions.
++func (b *brutalController) recordDataCopy(seg *segment) {
++	s := b.s
++	b.dataCopies += uint64(s.pCount(seg, s.MaxPayloadSize))
++	if !s.ep.SACKPermitted {
++		return
++	}
++	if b.copiedRanges == nil {
++		b.copiedRanges = NewSACKScoreboard(s.ep.scoreboard.SMSS(), s.SndUna)
++	}
++	b.copiedRanges.Delete(s.SndUna - copyDSACKHistory)
++	b.copiedRanges.Insert(seg.sackBlock())
++}
++
++// BrutalMetrics reports one sending flow and its peer's aggregate state.
++type BrutalMetrics struct {
++	DataCopies               uint64 // Additional wire segments sent by this connection.
++	Peer                     string
++	Members, Cwnd            int
++	SentBytes                uint64
++	Target, Rate, AckPercent int64
++}
++
++func (b *brutalController) metrics() BrutalMetrics {
++	p := b.s.ep.protocol
++	p.mu.RLock()
++	members := b.group.members
++	p.mu.RUnlock()
++	b.group.mu.Lock()
++	sent := b.group.bytes
++	b.group.mu.Unlock()
++	return BrutalMetrics{DataCopies: b.dataCopies, Peer: b.key, Members: members, Cwnd: b.s.SndCwnd, SentBytes: sent, Target: b.target, Rate: b.rate, AckPercent: b.ackPercent}
++}
++
++// BrutalMetrics reports the active sender state, if configured.
++func (e *Endpoint) BrutalMetrics() (BrutalMetrics, bool) {
++	e.LockUser()
++	defer e.UnlockUser()
++	if e.snd != nil {
++		if b, ok := e.snd.cc.(*brutalController); ok && b.group != nil {
++			return b.metrics(), true
++		}
++	}
++	return BrutalMetrics{}, false
++}
+diff --git a/pkg/tcpip/transport/tcp/brutal_test.go b/pkg/tcpip/transport/tcp/brutal_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf171a0ffe7a10a511e0a172176f8372da720c0f
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/brutal_test.go
+@@ -0,0 +1,369 @@
++package tcp
++
++import (
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/waiter"
++)
++
++func TestBrutalReferenceWindow(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	if err := ConfigureBrutal(st, 62500000, 20); err != nil {
++		t.Fatal(err)
++	}
++	s := &sender{ep: &Endpoint{stack: st, protocol: protocolFromStack(st)}}
++	s.MaxPayloadSize = 1250
++	b := newBrutal(s)
++	defer b.leave()
++	if s.SndCwnd != 100 {
++		t.Fatalf("initial 1 ms RTT floor: cwnd=%d", s.SndCwnd)
++	}
++	s.RTTState.SRTT = 180 * time.Millisecond
++	for _, tc := range []struct {
++		acked, lost int
++		rate        int64
++		window      int
++	}{
++		{40, 9, 62500000, 18000}, // 49 samples
++		{5, 0, 75301204, 21686},  // 45 of 54: 83%
++		{0, 50, 78125000, 22500}, // 80% floor
++	} {
++		b.record(tc.acked, tc.lost)
++		b.refresh()
++		if b.rate != tc.rate || s.SndCwnd != tc.window {
++			t.Fatalf("rate=%d cwnd=%d, want %d and %d", b.rate, s.SndCwnd, tc.rate, tc.window)
++		}
++	}
++	clock.Advance(5 * time.Second)
++	b.refresh()
++	if b.rate != 62500000 || s.SndCwnd != 18000 {
++		t.Fatalf("expired samples: %+v", b)
++	}
++	s.MaxPayloadSize = 1000
++	b.sackChange(0, 2000)
++	b.sackChange(2000, 2000)
++	b.sackChange(2000, 3000)
++	if n := b.takeSACKCredit(3000, 4); n != 3 || b.sackCredit != 0 {
++		t.Fatalf("SACK credit %d, remaining %d", n, b.sackCredit)
++	}
++}
++
++// An indivisible transmission must reserve its full duration.
++func (b *brutalController) ready(now tcpip.MonotonicTime, bytes int) bool {
++	return b.sendBudget(now, bytes, bytes) == bytes
++}
++
++func TestBrutalPeerClock(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	p := protocolFromStack(st)
++	if err := ConfigureBrutal(st, 1000000, 20); err != nil {
++		t.Fatal(err)
++	}
++	newFlow := func(key string) *brutalController {
++		e := &Endpoint{stack: st, protocol: p}
++		e.snd = &sender{ep: e}
++		e.snd.MaxPayloadSize = 1000
++		e.snd.pacingTimer.init(clock, func() {})
++		b := newBrutal(e.snd)
++		e.snd.cc = b
++		e.BindBrutalPeer(key)
++		t.Cleanup(e.snd.pacingTimer.cleanup)
++		return b
++	}
++	a, b, c := newFlow("node-a"), newFlow("node-a"), newFlow("node-b")
++	now := clock.NowMonotonic()
++	if !a.ready(now, 8000) {
++		t.Fatal("first reservation delayed")
++	}
++	a.settle(4000) // unsent half is returned
++	if b.ready(now, 2000) || b.start.Sub(now) != 4*time.Millisecond {
++		t.Fatal("incorrect group pacing debt", b.start.Sub(now))
++	}
++	if !c.ready(now, 8000) {
++		t.Fatal("other node waited on first node")
++	}
++	if m := a.metrics(); m.Members != 2 || m.SentBytes != 4000 {
++		t.Fatal(m)
++	}
++	b.leave() // queued reservation returned
++	if a.group.next.Sub(now) != 4*time.Millisecond {
++		t.Fatal("unused reservation survived close")
++	}
++	a.leave()
++	c.leave()
++	// Shutdown can win the race with peer lookup after the handshake.
++	c.s.ep.BindBrutalPeer("late-lookup")
++	if len(p.brutalGroups) != 0 {
++		t.Fatal("group leaked")
++	}
++}
++
++func TestBrutalSetOnConnectedSender(t *testing.T) {
++	st := stack.New(stack.Options{TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	if err := ConfigureBrutal(st, 125000, 20); err != nil {
++		t.Fatal(err)
++	}
++	p := protocolFromStack(st)
++	a, b := testConnectedSender(st, "bbr"), testConnectedSender(st, "brutal")
++	for _, e := range []*Endpoint{a, b} {
++		if err := e.SetBrutal("node#speed=62500000", 62500000, 25); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := a.SetBrutalWithDataCopies("node#speed=62500000", 62500000, 25, true); err != nil {
++		t.Fatal(err)
++	}
++	if a.snd.cc.(*brutalController).copyPolicy != brutalCopyAll || b.snd.cc.(*brutalController).copyPolicy != brutalCopyNone {
++		t.Fatal("data-copy selection leaked across connections sharing a pacing group")
++	}
++	check := func(e *Endpoint, rate int64, members, cwnd int) {
++		t.Helper()
++		m, ok := e.BrutalMetrics()
++		if !ok || e.cc != "brutal" || m.Target != rate || m.Rate != rate || m.Members != members || m.Cwnd != cwnd {
++			t.Fatal(m)
++		}
++	}
++	check(a, 62500000, 2, 125)
++	for _, arg := range []struct {
++		rate int64
++		gain int
++	}{{62499, 20}, {125000000001, 20}, {62500, 4}, {62500, 81}} {
++		if err := b.SetBrutal("invalid", arg.rate, arg.gain); err == nil {
++			t.Fatal("accepted", arg)
++		}
++	}
++	if err := b.SetBrutal("node#speed=1250000", 1250000, 20); err != nil {
++		t.Fatal(err)
++	}
++	check(b, 1250000, 1, 4)
++	check(a, 62500000, 1, 125)
++	if p.brutalRate != 125000 || p.brutalGain != 20 || len(p.brutalGroups) != 2 {
++		t.Fatal("global settings or group membership changed")
++	}
++	for _, e := range []*Endpoint{a, b} {
++		// Finish the connection through the same closed-state cleanup as a reset.
++		e.setEndpointState(StateClose)
++		e.Close()
++		if err := e.SetBrutal("closed", 62500, 20); err == nil {
++			t.Fatal("closed endpoint switched")
++		}
++	}
++	if len(p.brutalGroups) != 0 {
++		t.Fatal("groups leaked after close")
++	}
++}
++
++func testConnectedSender(st *stack.Stack, cc string) *Endpoint {
++	e := newEndpoint(st, protocolFromStack(st), 0, new(waiter.Queue))
++	e.cc = tcpip.CongestionControlOption(cc)
++	e.setEndpointState(StateEstablished)
++	e.snd = &sender{ep: e}
++	e.snd.MaxPayloadSize = 1250
++	e.snd.cc = e.snd.initCongestionControl(e.cc)
++	return e
++}
++
++func TestBrutalSwitchToBBR(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	if err := ConfigureBrutal(st, 125000, 20); err != nil {
++		t.Fatal(err)
++	}
++	p := protocolFromStack(st)
++	a, b := testConnectedSender(st, "brutal"), testConnectedSender(st, "brutal")
++	for _, e := range []*Endpoint{a, b} {
++		defer func() { e.setEndpointState(StateClose); e.Close() }()
++	}
++	a.snd.pacingTimer.init(clock, func() {})
++	a.snd.pacingTimer.enable(time.Second)
++	if err := a.SetCongestionControl("unknown"); err == nil {
++		t.Fatal("accepted unknown algorithm")
++	}
++	if err := a.SetCongestionControl("bbr"); err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := a.snd.cc.(*bbrController); !ok || a.cc != "bbr" {
++		t.Fatalf("controller %T, algorithm %q", a.snd.cc, a.cc)
++	}
++	if a.snd.pacingTimer.target != clock.NowMonotonic() {
++		t.Fatal("old pacing deadline survived switch")
++	}
++	if m, ok := b.BrutalMetrics(); !ok || m.Members != 1 {
++		t.Fatal(m)
++	}
++	prev := a.snd.cc
++	a.snd.SndCwnd = 123
++	if err := a.SetCongestionControl("bbr"); err != nil || a.snd.cc != prev || a.snd.SndCwnd != 123 {
++		t.Fatal("BBR selection reset sender state", err)
++	}
++	if err := b.SetCongestionControl("bbr"); err != nil {
++		t.Fatal(err)
++	}
++	if len(p.brutalGroups) != 0 {
++		t.Fatal("group survived last member switching out")
++	}
++	for _, cc := range []string{"cubic", "reno"} {
++		if err := a.SetCongestionControl(cc); err != nil || string(a.cc) != cc {
++			t.Fatal(cc, err)
++		}
++	}
++}
++
++func TestBrutalDSACKForKnownCopy(t *testing.T) {
++	st := stack.New(stack.Options{TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	ep := testConnectedSender(st, "brutal")
++	b := ep.snd.cc.(*brutalController)
++	defer b.leave()
++	base := seqnum.Value(0xffffff00)
++	b.copiedRanges = NewSACKScoreboard(1250, base)
++	b.copiedRanges.Insert(header.SACKBlock{Start: base, End: base.Add(1250)})
++	for _, tc := range []struct {
++		name         string
++		offset, size seqnum.Size
++		reordered    bool
++	}{
++		{"copy crosses wrap", 100, 1000, false},
++		{"partly covered", 1200, 100, true},
++		{"ordinary retransmission", 1500, 300, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ack := &segment{ackNumber: base.Add(4096)}
++			ack.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: base.Add(tc.offset), End: base.Add(tc.offset + tc.size)}}
++			reports := b.dsackReports
++			if !ep.snd.walkSACK(ack, nil) || b.dsackReports != reports+1 || ep.snd.rc.DSACKSeen != tc.reordered {
++				t.Fatalf("DSACK reports %d -> %d, RACK DSACKSeen=%t", reports, b.dsackReports, ep.snd.rc.DSACKSeen)
++			}
++		})
++	}
++}
++
++func TestBrutalCopyHistoryAcrossReceiveWindow(t *testing.T) {
++	const mss = 1200
++	base := seqnum.Value(0xffffff00)
++	ep := &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}
++	ep.SACKPermitted = true
++	s := &sender{ep: ep}
++	s.SndUna = base
++	s.MaxPayloadSize = mss
++	b := &brutalController{s: s, copyPolicy: brutalCopyAll}
++	first := segment{sequenceNumber: base, txSizePlusOne: mss + 1}
++	b.recordDataCopy(&first)
++	recordAt := func(una seqnum.Value) {
++		s.SndUna = una
++		next := segment{sequenceNumber: una, txSizePlusOne: mss + 1}
++		b.recordDataCopy(&next)
++	}
++	recordAt(base.Add(8 << 20))
++	if !b.copiedRanges.IsSACKED(first.sackBlock()) {
++		t.Fatal("lost copy history after advancing one receiver window")
++	}
++	hole := header.SACKBlock{Start: base.Add(mss), End: base.Add(2 * mss)}
++	if b.copiedRanges.IsSACKED(hole) {
++		t.Fatal("uncopied bytes classified as intentional duplicates")
++	}
++	recordAt(base.Add(copyDSACKHistory + mss))
++	if b.copiedRanges.IsSACKED(first.sackBlock()) {
++		t.Fatal("expired bytes still classified as copied")
++	}
++}
++
++func TestBrutalRefundMiddleReservation(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	t.Cleanup(st.Close)
++	if err := ConfigureBrutal(st, 1000000, 20); err != nil {
++		t.Fatal(err)
++	}
++	flow := func() *brutalController {
++		b := testConnectedSender(st, "brutal").snd.cc.(*brutalController)
++		b.s.pacingTimer.init(clock, func() {})
++		t.Cleanup(func() { b.leave(); b.s.pacingTimer.cleanup() })
++		return b
++	}
++	now := clock.NowMonotonic()
++	a, b, c, d := flow(), flow(), flow(), flow()
++	if !a.ready(now, 6000) {
++		t.Fatal("initial send was delayed")
++	}
++	a.settle(6000)
++	b.ready(now, 2000)
++	c.ready(now, 2000)
++	b.leave()
++	d.ready(now, 3000) // Too large for the hole left by B.
++	if d.start != c.start.Add(2*time.Millisecond) {
++		t.Fatalf("C starts at %v, D at %v", c.start.Sub(now), d.start.Sub(now))
++	}
++	b = flow()
++	b.ready(now, 1500)
++	if b.start.Sub(now) != 6*time.Millisecond {
++		t.Fatalf("middle refund not reused: %v", b.start.Sub(now))
++	}
++	b.settle(500) // The unused suffix joins the remaining half millisecond.
++	a.ready(now, 1500)
++	if a.start.Sub(now) != 6500*time.Microsecond {
++		t.Fatalf("partial refund: %v", a.start.Sub(now))
++	}
++	a.settle(0)
++	d.leave()
++	c.leave()
++	if a.group.next.Sub(now) != 6500*time.Microsecond {
++		t.Fatalf("tail coalescing: %v", a.group.next.Sub(now))
++	}
++	// The selected segment can grow while the pacing timer is pending.
++	// Rebook enough time for the larger send, including a repair copy.
++	c, d = flow(), flow()
++	probe := &segment{txSizePlusOne: 1001}
++	c.copyPolicy = brutalCopyRetransmissions
++	c.segmentBudget(probe, 1000, 1000)
++	d.ready(now, 1000)
++	probe.xmitCount = 1
++	c.segmentBudget(probe, 1000, 1000)
++	if c.start != d.start.Add(time.Millisecond) || c.reserved != 2*time.Millisecond {
++		t.Fatalf("resized repair reservation %v for %v; next sender at %v", c.start.Sub(now), c.reserved, d.start.Sub(now))
++	}
++	clock.Advance(20 * time.Millisecond)
++	a.ready(clock.NowMonotonic(), 1000)
++	if a.start.Before(clock.NowMonotonic().Add(-2 * time.Millisecond)) {
++		t.Fatal("reused an expired hole")
++	}
++}
++
++func TestBrutalBatchFitsRefundedInterval(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock})
++	defer st.Close()
++	now := clock.NowMonotonic()
++	g := &brutalGroup{next: now.Add(8 * time.Millisecond)}
++	// Another flow owns [5,8) ms. A canceled middle slot has 2.5 ms.
++	g.refund(now.Add(2500*time.Microsecond), now.Add(5*time.Millisecond), now)
++	s := &sender{ep: &Endpoint{stack: st}}
++	s.pacingTimer.init(clock, func() {})
++	defer s.pacingTimer.cleanup()
++	b := &brutalController{s: s, group: g, rate: 1000000}
++	if b.sendBudget(now, 3000, 1000) != 0 || b.start != now.Add(2500*time.Microsecond) {
++		t.Fatal("failed to book the middle slot")
++	}
++	clock.Advance(2500 * time.Microsecond)
++	// More data arrived before wakeup. Keep this appointment and send
++	// two MSS from the larger batch, leaving the half millisecond free.
++	if got := b.sendBudget(clock.NowMonotonic(), 8000, 1000); got != 2000 {
++		t.Fatalf("batch budget=%d, want 2000", got)
++	}
++	b.settle(2000)
++	if len(g.gaps) != 1 || g.gaps[0] != (pacingInterval{now.Add(4500 * time.Microsecond), now.Add(5 * time.Millisecond)}) || g.next != now.Add(8*time.Millisecond) {
++		t.Fatalf("remaining intervals=%v tail=%v", g.gaps, g.next)
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/brutal_transfer_test.go b/pkg/tcpip/transport/tcp/brutal_transfer_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..057a0bbebbc2f5d771c801b12a1a0b45d589ecc3
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/brutal_transfer_test.go
+@@ -0,0 +1,136 @@
++package tcp_test
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"sync"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++)
++
++// Blackhole the first flight, then hold application reads until the client
++// advertises a zero window. Both paths must resume on the same paced socket.
++func TestBrutalRepairAndWindowReopen(t *testing.T) {
++	t.Run("ordinary", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, false, false) })
++	t.Run("all data copies", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, true, false) })
++	t.Run("only retransmission copies", func(t *testing.T) { testBrutalRepairAndWindowReopen(t, true, true) })
++}
++
++func testBrutalRepairAndWindowReopen(t *testing.T, copies, repairOnly bool) {
++	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
++	defer cancel()
++	server, tx, ip := pacedTestStack(t, 1)
++	defer server.Close()
++	client, rx, _ := pacedTestStack(t, 2)
++	defer client.Close()
++	if err := tcp.ConfigureBrutal(server, 8<<20, 20); err != nil {
++		t.Fatal(err)
++	}
++	if err := tcp.SetBufferSizes(client, 0, 8192); err != nil {
++		t.Fatal(err)
++	}
++	cc := tcpip.CongestionControlOption("brutal")
++	if err := server.SetTransportProtocolOption(tcp.ProtocolNumber, &cc); err != nil {
++		t.Fatal(err)
++	}
++	recovery := tcpip.TCPRecovery(0)
++	if err := server.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); err != nil {
++		t.Fatal(err)
++	}
++	address := tcpip.FullAddress{NIC: 1, Addr: ip, Port: 8090}
++	ln, err := gonet.ListenTCP(server, address, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	closedWindow := make(chan struct{})
++	var wg sync.WaitGroup
++	initialSeqs := make(map[uint32]bool)
++	forward := func(src, dst *channel.Endpoint, toClient bool) {
++		defer wg.Done()
++		blackhole := true
++		var once sync.Once
++		for {
++			p := src.ReadContext(ctx)
++			if p == nil {
++				return
++			}
++			h := header.TCP(p.TransportHeader().Slice())
++			if toClient && blackhole && p.Data().Size() > 0 {
++				blackhole = server.Stats().TCP.Timeouts.Value() == 0
++				if blackhole {
++					if repairOnly && initialSeqs[h.SequenceNumber()] {
++						t.Errorf("original payload sent twice before first RTO at seq %d", h.SequenceNumber())
++					}
++					initialSeqs[h.SequenceNumber()] = true
++					p.DecRef()
++					continue
++				}
++			}
++			if !toClient && h.WindowSize() == 0 {
++				once.Do(func() { close(closedWindow) })
++			}
++			in := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: p.ToBuffer()})
++			dst.InjectInbound(ipv4.ProtocolNumber, in)
++			in.DecRef()
++			p.DecRef()
++		}
++	}
++	wg.Add(2)
++	go forward(tx, rx, true)
++	go forward(rx, tx, false)
++	defer func() { cancel(); wg.Wait() }()
++	receiver, err := gonet.DialContextTCP(ctx, client, address, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer receiver.Close()
++	sender, err := ln.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer sender.Close()
++	conn := sender.(*gonet.TCPConn)
++	if repairOnly {
++		err = conn.SetBrutalRepairCopies("peer", 8<<20, 20)
++	} else {
++		err = conn.SetBrutalWithDataCopies("peer", 8<<20, 20, copies)
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	deadline, _ := ctx.Deadline()
++	sender.SetDeadline(deadline)
++	receiver.SetDeadline(deadline)
++	payload := bytes.Repeat([]byte("test-paced-window"), 8192)
++	sent := make(chan error, 1)
++	go func() { _, err := sender.Write(payload); sent <- err }()
++	select {
++	case <-closedWindow:
++	case <-ctx.Done():
++		t.Fatal("receiver never closed window")
++	}
++	got := make([]byte, len(payload))
++	if _, err := io.ReadFull(receiver, got); err != nil {
++		t.Fatal(err)
++	}
++	if err := <-sent; err != nil {
++		t.Fatal(err)
++	}
++	metrics, ok := conn.BrutalMetrics()
++	if !ok || (metrics.DataCopies > 0) != copies {
++		t.Fatalf("copies=%v, metrics=%+v", copies, metrics)
++	}
++	if !bytes.Equal(payload, got) || server.Stats().TCP.Timeouts.Value() == 0 {
++		t.Fatal("missing RTO recovery or corrupt transfer")
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/buffer_sizes.go b/pkg/tcpip/transport/tcp/buffer_sizes.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdbe7af8881ddb204775b3ac190d15f665b6ee01
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/buffer_sizes.go
+@@ -0,0 +1,31 @@
++package tcp
++
++import (
++	"fmt"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++// SetBufferSizes fixes per-endpoint send and receive capacity before the
++// first handshake. Zero preserves that stack's native defaults and autotuning.
++func SetBufferSizes(st *stack.Stack, send, receive int) error {
++	for _, size := range []int{send, receive} {
++		if size != 0 && (size < MinBufferSize || size > 64<<20) {
++			return fmt.Errorf("TCP buffer %d outside [4096, 67108864] bytes", size)
++		}
++	}
++	if send != 0 {
++		opt := tcpip.TCPSendBufferSizeRangeOption{Min: send, Default: send, Max: send}
++		if err := st.SetTransportProtocolOption(ProtocolNumber, &opt); err != nil {
++			return fmt.Errorf("TCP send buffer: %v", err)
++		}
++	}
++	if receive != 0 {
++		opt := tcpip.TCPReceiveBufferSizeRangeOption{Min: receive, Default: receive, Max: receive}
++		if err := st.SetTransportProtocolOption(ProtocolNumber, &opt); err != nil {
++			return fmt.Errorf("TCP receive buffer: %v", err)
++		}
++	}
++	return nil
++}
+diff --git a/pkg/tcpip/transport/tcp/buffer_sizes_test.go b/pkg/tcpip/transport/tcp/buffer_sizes_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fd086ed56bd62f316e265665184b5dfb285b42e
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/buffer_sizes_test.go
+@@ -0,0 +1,33 @@
++package tcp_test
++
++import (
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++	"gvisor.dev/gvisor/pkg/waiter"
++	"testing"
++)
++
++func TestEndpointBufferSelection(t *testing.T) {
++	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}})
++	defer s.Close()
++	var defaults tcpip.TCPReceiveBufferSizeRangeOption
++	if err := s.TransportProtocolOption(tcp.ProtocolNumber, &defaults); err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct{ send, recv, wantRecv int }{{8192, 0, defaults.Default}, {65536, 131072, 131072}} {
++		if err := tcp.SetBufferSizes(s, tc.send, tc.recv); err != nil {
++			t.Fatal(err)
++		}
++		ep, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, new(waiter.Queue))
++		if err != nil {
++			t.Fatal(err)
++		}
++		tx, rx := ep.SocketOptions().GetSendBufferSize(), ep.SocketOptions().GetReceiveBufferSize()
++		ep.Close()
++		if tx != int64(tc.send) || rx != int64(tc.wantRecv) {
++			t.Fatalf("socket buffers %d/%d, want %d/%d", tx, rx, tc.send, tc.wantRecv)
++		}
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/endpoint.go b/pkg/tcpip/transport/tcp/endpoint.go
+index 0db7d5eae412c27250314c3b56f9e32a6b2b3d44..ca08fbe3587835bfa76f2c2cea0958013c068c16 100644
+--- a/pkg/tcpip/transport/tcp/endpoint.go
++++ b/pkg/tcpip/transport/tcp/endpoint.go
+@@ -20,7 +20,7 @@ import (
+ 	"io"
+ 	"math"
+ 	"runtime"
+-	"strings"
++	"slices"
+ 	"time"
+ 
+ 	"gvisor.dev/gvisor/pkg/atomicbitops"
+@@ -525,6 +525,9 @@ type Endpoint struct {
+ 	// default, which accepted endpoints should query when they are created.
+ 	ccSetBySockOpt bool
+ 
++	// Stable overlay peer key retained across congestion controller changes.
++	brutalPeer string
++
+ 	// keepalive manages TCP keepalive state. When the connection is idle
+ 	// (no data sent or received) for keepaliveIdle, we start sending
+ 	// keepalives every keepalive.interval. If we send keepalive.count
+@@ -1225,6 +1228,10 @@ func (e *Endpoint) cleanupLocked() {
+ 	if e.snd != nil {
+ 		e.snd.resendTimer.cleanup()
+ 		e.snd.probeTimer.cleanup()
++		if b, ok := e.snd.cc.(*brutalController); ok {
++			b.leave()
++		}
++		e.snd.pacingTimer.cleanup()
+ 		e.snd.reorderTimer.cleanup()
+ 		e.snd.corkTimer.cleanup()
+ 	}
+@@ -2043,6 +2050,44 @@ func (e *Endpoint) HasNIC(id int32) bool {
+ 	return id == 0 || e.stack.HasNIC(tcpip.NICID(id))
+ }
+ 
++// SetCongestionControl selects a registered algorithm, preserving the sender
++// state when the requested controller is already active.
++func (e *Endpoint) SetCongestionControl(cc string) error {
++	if err := e.setCongestionControl(tcpip.CongestionControlOption(cc)); err != nil {
++		return fmt.Errorf("set congestion control %q: %s", cc, err)
++	}
++	return nil
++}
++
++func (e *Endpoint) setCongestionControl(cc tcpip.CongestionControlOption) tcpip.Error {
++	e.LockUser()
++	defer e.UnlockUser()
++	if e.cc == cc {
++		e.ccSetBySockOpt = true
++		return nil
++	}
++	if e.closed {
++		return &tcpip.ErrInvalidEndpointState{}
++	}
++	// Linux returns ENOENT when an invalid congestion control algorithm is
++	// specified.
++	if !slices.Contains(e.protocol.availableCongestionControl, string(cc)) {
++		return &tcpip.ErrNoSuchFile{}
++	}
++	e.cc = cc
++	e.ccSetBySockOpt = true
++	if e.snd != nil && e.EndpointState().connected() {
++		if old, ok := e.snd.cc.(*brutalController); ok {
++			old.leave()
++		}
++		e.snd.cc = e.snd.initCongestionControl(e.cc)
++		if e.snd.pacingTimer.enabled() {
++			e.snd.pacingTimer.enable(0)
++		}
++	}
++	return nil
++}
++
+ // SetSockOpt sets a socket option.
+ //
+ // +checklocksexclude:e.segmentQueue.mu
+@@ -2071,34 +2116,7 @@ func (e *Endpoint) SetSockOpt(opt tcpip.SettableSocketOption) tcpip.Error {
+ 		e.UnlockUser()
+ 
+ 	case *tcpip.CongestionControlOption:
+-		// Query the available cc algorithms in the stack and
+-		// validate that the specified algorithm is actually
+-		// supported in the stack.
+-		var avail tcpip.TCPAvailableCongestionControlOption
+-		if err := e.stack.TransportProtocolOption(ProtocolNumber, &avail); err != nil {
+-			return err
+-		}
+-		availCC := strings.Split(string(avail), " ")
+-		for _, cc := range availCC {
+-			if *v == tcpip.CongestionControlOption(cc) {
+-				e.LockUser()
+-				state := e.EndpointState()
+-				e.cc = *v
+-				e.ccSetBySockOpt = true
+-				switch state {
+-				case StateEstablished:
+-					if e.EndpointState() == state {
+-						e.snd.cc = e.snd.initCongestionControl(e.cc)
+-					}
+-				}
+-				e.UnlockUser()
+-				return nil
+-			}
+-		}
+-
+-		// Linux returns ENOENT when an invalid congestion
+-		// control algorithm is specified.
+-		return &tcpip.ErrNoSuchFile{}
++		return e.setCongestionControl(*v)
+ 
+ 	case *tcpip.TCPLingerTimeoutOption:
+ 		e.LockUser()
+diff --git a/pkg/tcpip/transport/tcp/protocol.go b/pkg/tcpip/transport/tcp/protocol.go
+index aa4f2d15f217dd1161a3377acdb217a608a7f3a7..711117db2e8487d1dc56ec23b1080436f2cc78e3 100644
+--- a/pkg/tcpip/transport/tcp/protocol.go
++++ b/pkg/tcpip/transport/tcp/protocol.go
+@@ -82,12 +82,17 @@ const (
+ 
+ const (
+ 	ccReno  = "reno"
++	ccBBR   = "bbr"
+ 	ccCubic = "cubic"
+ )
+ 
+ // +stateify savable
+ type protocol struct {
+-	stack *stack.Stack
++	brutalGroups map[string]*brutalGroup
++	brutalRate   int64
++	brutalGain   int
++	bbrSettings  BBRSettings
++	stack        *stack.Stack
+ 
+ 	mu protocolRWMutex `state:"nosave"`
+ 
+@@ -616,7 +621,7 @@ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportP
+ 		},
+ 		sackEnabled:                true,
+ 		congestionControl:          cc,
+-		availableCongestionControl: []string{ccReno, ccCubic},
++		availableCongestionControl: []string{ccReno, ccCubic, ccBBR, "brutal"},
+ 		moderateReceiveBuffer:      true,
+ 		lingerTimeout:              DefaultTCPLingerTimeout,
+ 		timeWaitTimeout:            DefaultTCPTimeWaitTimeout,
+diff --git a/pkg/tcpip/transport/tcp/rack.go b/pkg/tcpip/transport/tcp/rack.go
+index f452f8a8f15160a9e1626a3d9bf75c1532207139..eb1d48a10cb3771bc7c2b04b4e236a24f5db756e 100644
+--- a/pkg/tcpip/transport/tcp/rack.go
++++ b/pkg/tcpip/transport/tcp/rack.go
+@@ -15,9 +15,11 @@
+ package tcp
+ 
+ import (
++	"math"
+ 	"time"
+ 
+ 	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
+ 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
+ )
+ 
+@@ -345,21 +347,22 @@ func (rc *rackControl) updateRACKReorderWindow() {
+ 	//   RACK.rtt_seq = SND.NXT
+ 	//   RACK.reo_wnd_persist = 16
+ 	if dsackSeen {
+-		rc.ReoWndIncr++
+-		dsackSeen = false
++		if rc.ReoWndIncr < math.MaxUint8 {
++			rc.ReoWndIncr++
++		}
+ 		rc.RTTSeq = snd.SndNxt
+ 		rc.ReoWndPersist = tcpRACKRecoveryThreshold
+-	} else if rc.exitedRecovery {
++	} else if rc.exitedRecovery && rc.ReoWndPersist > 0 {
+ 		// Else if exiting loss recovery:
+ 		//   RACK.reo_wnd_persist -= 1
+ 		//   If RACK.reo_wnd_persist <= 0:
+ 		//      RACK.reo_wnd_incr = 1
+ 		rc.ReoWndPersist--
+-		if rc.ReoWndPersist <= 0 {
++		if rc.ReoWndPersist == 0 {
+ 			rc.ReoWndIncr = 1
+ 		}
+-		rc.exitedRecovery = false
+ 	}
++	rc.exitedRecovery = false
+ 
+ 	// Reorder window is zero during loss recovery, or when the number of
+ 	// DUPACKs exceeds the classic DUPACKthreshold.
+@@ -407,8 +410,10 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
+ 	var timeout time.Duration
+ 	numLost := 0
+ 	clockResolution := rc.snd.ep.stack.ClockResolution()
++	var blocks [maxSACKBlocks]header.SACKBlock
++	scan := rc.snd.ep.scoreboard.scan(blocks[:0])
+ 	for seg := rc.snd.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
+-		if rc.snd.ep.scoreboard.IsSACKED(seg.sackBlock()) {
++		if covered, _ := scan.classify(seg.sackBlock()); covered {
+ 			continue
+ 		}
+ 
+@@ -425,6 +430,10 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
+ 			// zero during recovery.
+ 			timeRemaining := seg.xmitTime.Sub(rcvTime) + rc.RTT + rc.ReoWnd + clockResolution
+ 			if timeRemaining < 0 || (timeRemaining == 0 && clockResolution == 0) {
++				if b, ok := rc.snd.cc.(*brutalController); ok && !seg.lost {
++					b.rackLossMarks++
++					b.record(0, rc.snd.pCount(seg, rc.snd.MaxPayloadSize))
++				}
+ 				seg.lost = true
+ 				numLost++
+ 			} else {
+@@ -496,6 +505,8 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+ 	}
+ 
+ 	var dataSent bool
++	var blocks [maxSACKBlocks]header.SACKBlock
++	var scan sackScan
+ 	// Iterate the writeList and retransmit the segments which are marked
+ 	// as lost by RACK.
+ 	for seg := snd.writeList.Front(); seg != nil && seg.xmitCount > 0; seg = seg.Next() {
+@@ -507,8 +518,15 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+ 			continue
+ 		}
+ 
+-		// Reset seg.lost as it is already SACKed.
+-		if snd.ep.scoreboard.IsSACKED(seg.sackBlock()) {
++		// A GSO aggregate may straddle several holes. Split at SACK
++		// boundaries so the acknowledged prefix is skipped in one step
++		// and the unsent part of a repair stays marked for the next pass.
++		if scan.remaining == nil {
++			scan = snd.ep.scoreboard.scan(blocks[:0])
++		}
++		size, covered := scan.prefix(seg.sackBlock())
++		if covered {
++			snd.splitSeg(seg, int(size))
+ 			seg.lost = false
+ 			continue
+ 		}
+@@ -518,7 +536,8 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+ 			break
+ 		}
+ 
+-		if sent := snd.maybeSendSegment(seg, int(snd.ep.scoreboard.SMSS()), snd.SndUna.Add(snd.SndWnd)); !sent {
++		limit := min(int(size), int(snd.ep.scoreboard.SMSS()))
++		if sent := snd.maybeSendSegment(seg, limit, snd.SndUna.Add(snd.SndWnd)); !sent {
+ 			break
+ 		}
+ 		dataSent = true
+diff --git a/pkg/tcpip/transport/tcp/rack_sack_test.go b/pkg/tcpip/transport/tcp/rack_sack_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9eebbafdbbabcc80fac1d1ea27c813ae06442e5f
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/rack_sack_test.go
+@@ -0,0 +1,248 @@
++package tcp
++
++import (
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++func TestRACKDisjointSACKBlocks(t *testing.T) {
++	const mss = 1200
++	base := seqnum.Value(0xfffff700)
++	st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
++	defer st.Close()
++	s := &sender{ep: &Endpoint{stack: st, scoreboard: NewSACKScoreboard(mss, base)}}
++	s.MaxPayloadSize = mss
++	s.rc.init(s, base)
++	// Two fully delivered segments surround a GSO aggregate. The peer
++	// reports only the first MSS of the aggregate, in the earlier block.
++	var segs [3]segment
++	for i, offset := range []seqnum.Size{mss, 2 * mss, 5 * mss} {
++		seg := &segs[i]
++		seg.sequenceNumber = base.Add(offset)
++		seg.xmitCount = 1
++		seg.delivery = deliverySnapshot{bytes: uint64(i + 1), valid: true, sent: st.Clock().NowMonotonic().Add(time.Duration(i))}
++		seg.txSizePlusOne = mss + 1
++		s.writeList.writeList.PushBack(seg)
++	}
++	segs[1].txSizePlusOne = 2*mss + 1
++	ack := &segment{ackNumber: base, hasNewSACKInfo: true}
++	ack.parsedOptions.SACKBlocks = []header.SACKBlock{
++		{Start: base.Add(5 * mss), End: base.Add(6 * mss)},
++		{Start: base.Add(mss), End: base.Add(3 * mss)},
++	}
++	for _, sb := range ack.parsedOptions.SACKBlocks {
++		s.ep.scoreboard.Insert(sb)
++	}
++	var sample deliverySnapshot
++	s.walkSACK(ack, &sample)
++	if !sample.valid || sample.bytes != segs[2].delivery.bytes {
++		t.Fatalf("did not use the latest fully delivered segment: %+v", sample)
++	}
++	sample = deliverySnapshot{}
++	s.walkSACK(ack, &sample)
++	if sample.valid {
++		t.Fatal("duplicate SACK yielded another delivery sample")
++	}
++	if !segs[0].acked || segs[1].acked || !segs[2].acked || s.SackedOut != 2 {
++		t.Fatalf("acked %v/%v/%v, SackedOut %d", segs[0].acked, segs[1].acked, segs[2].acked, s.SackedOut)
++	}
++}
++
++func TestRACKLossOrderAtSameTransmitTime(t *testing.T) {
++	const mss = 1200
++	base := seqnum.Value(0xfffffc00)
++	st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
++	defer st.Close()
++	s := &sender{ep: &Endpoint{stack: st, scoreboard: NewSACKScoreboard(mss, base)}}
++	s.rc.init(s, base)
++	var segs [3]segment
++	for i := range segs {
++		seg := &segs[i]
++		seg.sequenceNumber = base.Add(seqnum.Size(i * mss))
++		seg.txSizePlusOne = mss + 1
++		seg.xmitCount = 1
++		s.writeList.writeList.PushBack(seg)
++	}
++	// The middle packet was delivered. Its two neighbours have the same
++	// transmission timestamp, but only the earlier one can be inferred lost.
++	s.rc.EndSequence = base.Add(2 * mss)
++	s.ep.scoreboard.Insert(segs[1].sackBlock())
++	if n := s.rc.detectLoss(s.rc.XmitTime); n != 1 || !segs[0].lost || segs[2].lost {
++		t.Fatalf("detected %d losses, earlier lost=%v later lost=%v", n, segs[0].lost, segs[2].lost)
++	}
++}
++
++func TestBBRSelectiveDeliveryAcrossWrap(t *testing.T) {
++	const mss = 1200
++	base := seqnum.Value(0xfffffc00)
++	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
++	s.SndUna = base
++	b := &bbrController{s: s}
++	prev := b.deliverySequence()
++	block := header.SACKBlock{Start: base.Add(mss), End: base.Add(4 * mss)}
++	s.ep.scoreboard.Insert(block)
++	if n := prev.Size(b.deliverySequence()); n != 3*mss {
++		t.Fatalf("newly reported SACK bytes %d", n)
++	}
++	prev = b.deliverySequence()
++	s.SndUna = block.End
++	s.ep.scoreboard.Delete(s.SndUna)
++	if n := prev.Size(b.deliverySequence()); n != mss {
++		t.Fatalf("hole repair counted %d bytes, want only the missing MSS", n)
++	}
++}
++
++func TestBBRSelectiveDeliveryAcrossRTO(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		recovery tcpip.TCPRecovery
++	}{{"sack", 0}, {"rack", tcpip.TCPRACKLossDetection}} {
++		t.Run(tc.name, func(t *testing.T) { testBBRSelectiveDeliveryAcrossRTO(t, tc.recovery) })
++	}
++}
++
++func testBBRSelectiveDeliveryAcrossRTO(t *testing.T, recovery tcpip.TCPRecovery) {
++	const mss = 1200
++	base := seqnum.Value(0xfffffc00)
++	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
++	s.ep.SACKPermitted = true
++	s.ep.tcpRecovery = recovery
++	s.SndUna = base
++	b := &bbrController{s: s}
++	s.cc = b
++	check := func(want seqnum.Size, update func()) {
++		t.Helper()
++		before := b.deliverySequence()
++		update()
++		if got := before.Size(b.deliverySequence()); got != want {
++			t.Fatalf("delivery advance = %d bytes, want %d", got, want)
++		}
++	}
++	block := header.SACKBlock{Start: base.Add(mss), End: base.Add(3 * mss)}
++	check(2*mss, func() { s.insertSACK(block) })
++	timeout := func() {
++		t.Helper()
++		s.resetSACKAfterRTO()
++		if !s.ep.scoreboard.Empty() {
++			t.Fatal("retransmission still uses pre-timeout SACK ranges")
++		}
++	}
++	timeout()
++	check(0, func() { s.insertSACK(block) })
++	// The next report repeats one MSS and adds one new MSS.
++	block = header.SACKBlock{Start: base.Add(2 * mss), End: base.Add(4 * mss)}
++	check(mss, func() { s.insertSACK(block) })
++	timeout()
++	// A partial cumulative ACK covers the hole and half of an already
++	// credited segment. Then a single ACK retires all remaining credit.
++	ack := func(n seqnum.Size) {
++		s.SndUna = base.Add(n)
++		s.retireSACK()
++	}
++	check(mss, func() { ack(mss + mss/2) })
++	check(mss, func() { ack(5 * mss) })
++	if b.deliverySACK != nil {
++		t.Fatal("delivery scoreboard retained after all ranges retired")
++	}
++	block = header.SACKBlock{Start: base.Add(6 * mss), End: base.Add(7 * mss)}
++	check(mss, func() { s.insertSACK(block) })
++}
++
++func TestRACKRepeatedDSACK(t *testing.T) {
++	s := &sender{}
++	s.rc.init(s, 0)
++	s.rc.minRTT = 100 * time.Millisecond
++	s.rtt.SRTT = 150 * time.Millisecond
++	for i := 0; i < 300; i++ {
++		s.SndUna = s.SndNxt
++		s.SndNxt++
++		s.rc.setDSACKSeen(true)
++		s.rc.exitRecovery()
++		s.rc.updateRACKReorderWindow()
++		if s.rc.ReoWnd == 0 {
++			t.Fatalf("DSACK round %d reset reorder window", i)
++		}
++	}
++	s.rc.setDSACKSeen(false)
++	s.rc.updateRACKReorderWindow()
++	if s.rc.ReoWndPersist != tcpRACKRecoveryThreshold {
++		t.Fatalf("ordinary ACK consumed recovery budget: %d", s.rc.ReoWndPersist)
++	}
++	for i := 0; i < tcpRACKRecoveryThreshold; i++ {
++		s.rc.exitRecovery()
++		s.rc.updateRACKReorderWindow()
++	}
++	if s.rc.ReoWndIncr != 1 || s.rc.ReoWndPersist != 0 {
++		t.Fatalf("recovery budget expired with multiplier %d, budget %d", s.rc.ReoWndIncr, s.rc.ReoWndPersist)
++	}
++}
++
++func TestBBRSelectiveACKWithoutRACK(t *testing.T) {
++	const mss = 1000
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	e := testConnectedSender(st, "bbr")
++	defer func() { e.setEndpointState(StateClose); e.Close() }()
++	s := e.snd
++	base := seqnum.Value(0xfffffc00)
++	e.SACKPermitted, e.tcpRecovery = true, 0
++	e.scoreboard = NewSACKScoreboard(mss, base)
++	s.SndUna, s.SndNxt, s.RTTMeasureSeqNum = base, base.Add(3000), base.Add(3000)
++	s.MaxPayloadSize, s.Outstanding, s.SndWnd = mss, 3, 64000
++	s.RTO = time.Second
++	s.resendTimer.init(clock, func() {})
++	s.probeTimer.init(clock, func() {})
++	s.writeList.set = make(map[*segment]struct{})
++	for _, off := range []int{0, 1000} {
++		size := mss + off
++		seg := newOutgoingSegment(e.TransportEndpointInfo.ID, clock, buffer.MakeWithData(make([]byte, size)), 0)
++		seg.sequenceNumber, seg.flags, seg.xmitCount = base.Add(seqnum.Size(off)), header.TCPFlagAck, 1
++		seg.delivery = deliverySnapshot{sent: clock.NowMonotonic(), lastACK: clock.NowMonotonic(), valid: true}
++		s.writeList.PushBack(seg)
++	}
++	e.sndQueueInfo.SndBufUsed = 3000
++	b := s.cc.(*bbrController)
++	clock.Advance(100 * time.Millisecond)
++	ack := func(cumulative, start, end int) {
++		in := &segment{ackNumber: base.Add(seqnum.Size(cumulative)), rcvdTime: clock.NowMonotonic(), window: s.SndWnd, txSizePlusOne: 1}
++		if start < end {
++			in.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: base.Add(seqnum.Size(start)), End: base.Add(seqnum.Size(end))}}
++		}
++		s.handleRcvdSegment(in)
++	}
++	ack(0, 1000, 1500)
++	if b.delivered != 500 || b.bw != 5000 {
++		t.Fatalf("partial GSO SACK: delivered=%d bw=%g", b.delivered, b.bw)
++	}
++	if s.rc.Reord || s.SackedOut != 0 || s.writeList.Back().acked {
++		t.Fatal("BBR sample changed RACK bookkeeping")
++	}
++	ack(0, 1000, 1500)
++	if b.acks != 1 {
++		t.Fatal("duplicate SACK sampled twice")
++	}
++	ack(1000, 1250, 2000)
++	if b.delivered != 2000 {
++		t.Fatalf("overlapping SACK plus cumulative ACK: %d", b.delivered)
++	}
++	// A retransmitted segment can contribute fresh delivery bytes, but its
++	// original send timestamp is ambiguous.
++	s.writeList.Back().xmitCount = 2
++	bw := b.bw
++	ack(1000, 2500, 3000)
++	if b.delivered != 2500 || b.bw != bw {
++		t.Fatalf("retransmitted SACK: delivered=%d bw=%g, previous %g", b.delivered, b.bw, bw)
++	}
++	ack(3000, 0, 0)
++	if b.delivered != 3000 {
++		t.Fatalf("final delivery: %d", b.delivered)
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/resend_timer_test.go b/pkg/tcpip/transport/tcp/resend_timer_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7e62d55761fc0a1b5bf3b6d36c2801841839763
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/resend_timer_test.go
+@@ -0,0 +1,81 @@
++package tcp
++
++import (
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++func TestSACKRepairRestartsResendTimer(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
++	defer st.Close()
++	link := channel.New(8, 1500, "")
++	defer link.Close()
++	if err := st.CreateNIC(1, link); err != nil {
++		t.Fatal(err)
++	}
++	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
++	remote := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
++	if err := st.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: local.WithPrefix()}, stack.AddressProperties{}); err != nil {
++		t.Fatal(err)
++	}
++	st.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
++	route, err := st.FindRoute(1, local, remote, ipv4.ProtocolNumber, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer route.Release()
++	ep := &Endpoint{stack: st, route: route}
++	ep.SACKPermitted = true
++	ep.rcv = &receiver{ep: ep}
++	s := &sender{ep: ep}
++	ep.snd = s
++	s.MaxPayloadSize = 1200
++	s.RTO = 200 * time.Millisecond
++	s.resendTimer.init(clock, func() {})
++	defer s.resendTimer.cleanup()
++	seg := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.MakeWithData([]byte("payload")), 0)
++	defer seg.DecRef()
++	seg.flags = header.TCPFlagAck
++	if err := s.sendSegment(seg); err != nil {
++		t.Fatal(err)
++	}
++	if !s.resendTimer.enabled() {
++		t.Fatal("first successful data send did not arm the timer")
++	}
++	original := s.resendTimer.target
++	clock.Advance(90 * time.Millisecond)
++	if err := s.sendSegment(seg); err != nil {
++		t.Fatal(err)
++	}
++	if s.resendTimer.target != original {
++		t.Fatal("send outside recovery postponed the timer")
++	}
++	clock.Advance(90 * time.Millisecond)
++	s.FastRecovery.Active = true
++	if err := s.sendSegment(seg); err != nil {
++		t.Fatal(err)
++	}
++	if remaining := s.resendTimer.target.Sub(clock.NowMonotonic()); remaining != s.RTO {
++		t.Fatalf("successful repair has %s before timeout, want %s", remaining, s.RTO)
++	}
++	deadline := s.resendTimer.target
++	clock.Advance(10 * time.Millisecond)
++	if err := st.DisableNIC(1); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.sendSegment(seg); err == nil {
++		t.Fatal("send succeeded through disabled NIC")
++	}
++	if s.resendTimer.target != deadline {
++		t.Fatal("failed repair postponed the timer")
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/sack_recovery.go b/pkg/tcpip/transport/tcp/sack_recovery.go
+index 87b26af501d6d35f134fa6fbf7178e64bd2b247d..77324f0d1e413cf0b6dd571496842585c2c398f2 100644
+--- a/pkg/tcpip/transport/tcp/sack_recovery.go
++++ b/pkg/tcpip/transport/tcp/sack_recovery.go
+@@ -14,7 +14,10 @@
+ 
+ package tcp
+ 
+-import "gvisor.dev/gvisor/pkg/tcpip/seqnum"
++import (
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++)
+ 
+ // sackRecovery stores the variables related to TCP SACK loss recovery
+ // algorithm.
+@@ -33,20 +36,34 @@ func newSACKRecovery(s *sender) *sackRecovery {
+ // +checklocks:sr.s.ep.mu
+ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSent bool) {
+ 	snd := sr.s
+-	snd.SetPipe()
++	// handleRcvdSegment updated Pipe after processing the SACK blocks
++	// and after advancing SndUna. On fast retransmit resendSegment
++	// updated it again after setting HighRxt.
+ 
+-	if smss := int(snd.ep.scoreboard.SMSS()); limit > smss {
+-		// Cap segment size limit to s.smss as SACK recovery requires
+-		// that all retransmissions or new segments send during recovery
+-		// be of <= SMSS.
+-		limit = smss
++	// Each retransmission stays within one SMSS. New data can use GSO:
++	// the peer still sees individual MSS-sized TCP segments.
++	smss := int(snd.ep.scoreboard.SMSS())
++	limit = min(limit, smss)
++	newDataLimit := limit
++	if snd.gso && limit == snd.MaxPayloadSize && limit == smss {
++		newDataLimit = int(snd.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
++		if b, ok := snd.cc.(*bbrController); ok {
++			newDataLimit = min(newDataLimit, b.settings.PacingBurst*smss)
++		}
+ 	}
+ 
++	if snd.Outstanding >= snd.SndCwnd {
++		return false
++	}
++	// ACK processing holds the endpoint lock. All NextSeg calls for this ACK
++	// can use the same scoreboard snapshot, even when the hint moves back.
++	var blocks [maxSACKBlocks]header.SACKBlock
++	scan := snd.ep.scoreboard.scan(blocks[:0])
+ 	nextSegHint := snd.writeList.Front()
+ 	for snd.Outstanding < snd.SndCwnd {
+ 		var nextSeg *segment
+ 		var rescueRtx bool
+-		nextSeg, nextSegHint, rescueRtx = snd.NextSeg(nextSegHint)
++		nextSeg, nextSegHint, rescueRtx = snd.NextSeg(nextSegHint, scan)
+ 		if nextSeg == nil {
+ 			return dataSent
+ 		}
+@@ -62,13 +79,14 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
+ 			// updated to reflect the transmission of
+ 			// previously unsent data."
+ 			//
+-			// We pass s.smss as the limit as the Step 2) requires that
+-			// new data sent should be of size s.smss or less.
+-			if sent := snd.maybeSendSegment(nextSeg, limit, end); !sent {
++			// Bound the aggregate by the available congestion window.
++			available := uint64(snd.SndCwnd-snd.Outstanding) * uint64(smss)
++			segmentLimit := int(min(uint64(newDataLimit), available))
++			if sent := snd.maybeSendSegment(nextSeg, segmentLimit, end); !sent {
+ 				return dataSent
+ 			}
+ 			dataSent = true
+-			snd.Outstanding++
++			snd.Outstanding += snd.pCount(nextSeg, smss)
+ 			snd.updateWriteNext(nextSeg.Next())
+ 			continue
+ 		}
+@@ -80,6 +98,12 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
+ 		// "The estimate of the amount of data outstanding in the network
+ 		// must be updated by incrementing pipe by the number of octets
+ 		// transmitted in (C.1)."
++		if b, ok := snd.cc.(*brutalController); ok {
++			size := nextSeg.payloadSize()
++			if size > 0 && b.segmentBudget(nextSeg, size, size) == 0 {
++				return dataSent
++			}
++		}
+ 		snd.Outstanding++
+ 		dataSent = true
+ 		snd.sendSegment(nextSeg)
+diff --git a/pkg/tcpip/transport/tcp/sack_scan_test.go b/pkg/tcpip/transport/tcp/sack_scan_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..05205c3b5aec2f917293cf09578356f41bc3be1e
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/sack_scan_test.go
+@@ -0,0 +1,128 @@
++package tcp
++
++import (
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++)
++
++func TestSACKScan(t *testing.T) {
++	for _, base := range []seqnum.Value{0, 0xffffff00} {
++		for _, smss := range []uint16{16, 1460, 40000} {
++			s := NewSACKScoreboard(smss, base)
++			for _, n := range []seqnum.Size{0, 31, 72, 151, 237, 288} {
++				s.Insert(header.SACKBlock{Start: base.Add(n), End: base.Add(n + 19)})
++			}
++			for _, length := range []seqnum.Size{1, 17, 48, 512} {
++				var scratch [maxSACKBlocks]header.SACKBlock
++				scan := s.scan(scratch[:0])
++				for i := range 330 {
++					r := header.SACKBlock{Start: base.Add(seqnum.Size(i)), End: base.Add(seqnum.Size(i) + length)}
++					sacked, lost := scan.classify(r)
++					if sacked != s.IsSACKED(r) || lost != s.IsRangeLost(r) {
++						t.Fatalf("MSS %d range %v: sacked=%t lost=%t", smss, r, sacked, lost)
++					}
++				}
++			}
++		}
++	}
++}
++
++// Two jumbo MSS exceed 16 bits. One 16 KiB SACK block above a hole
++// cannot declare that hole lost on byte count alone.
++func TestSACKLargeMSS(t *testing.T) {
++	s := NewSACKScoreboard(40000, 0)
++	s.Insert(header.SACKBlock{Start: 40000, End: 56000})
++	hole := header.SACKBlock{Start: 0, End: 40000}
++	var scratch [maxSACKBlocks]header.SACKBlock
++	scan := s.scan(scratch[:0])
++	if _, lost := scan.classify(hole); lost || s.IsRangeLost(hole) {
++		t.Fatal("declared loss below the byte threshold")
++	}
++}
++
++func BenchmarkSACKScan(b *testing.B) {
++	s := NewSACKScoreboard(1200, 0)
++	for i := range 50 {
++		start := seqnum.Value(i * 20 * 1200)
++		s.Insert(header.SACKBlock{Start: start, End: start.Add(19 * 1200)})
++	}
++	for _, scanOnce := range []bool{false, true} {
++		name := "tree"
++		if scanOnce {
++			name = "scan"
++		}
++		b.Run(name, func(b *testing.B) {
++			for b.Loop() {
++				var scratch [maxSACKBlocks]header.SACKBlock
++				var scan sackScan
++				if scanOnce {
++					scan = s.scan(scratch[:0])
++				}
++				for i := range 1000 {
++					start := seqnum.Value(i * 1200)
++					r := header.SACKBlock{Start: start, End: start.Add(1200)}
++					if scanOnce {
++						scan.classify(r)
++					} else if !s.IsSACKED(r) {
++						s.IsRangeLost(r)
++					}
++				}
++			}
++		})
++	}
++}
++
++func TestSACKMergeAtCapacity(t *testing.T) {
++	const mss = 1200
++	base := seqnum.Value(0xfffffc00)
++	board := NewSACKScoreboard(mss, base)
++	block := func(first, end int) header.SACKBlock {
++		return header.SACKBlock{Start: base.Add(seqnum.Size(first * mss)), End: base.Add(seqnum.Size(end * mss))}
++	}
++	for i := range maxSACKBlocks {
++		board.Insert(block(2*i, 2*i+1))
++	}
++	// A disjoint range exceeds the budget, but filling an existing hole
++	// releases a slot for the next report.
++	extra := block(2*maxSACKBlocks, 2*maxSACKBlocks+1)
++	high := board.MaxSACKED()
++	board.Insert(extra)
++	if board.IsSACKED(extra) || board.MaxSACKED() != high {
++		t.Fatal("accepted a disjoint range beyond capacity")
++	}
++	board.Insert(block(1, 2))
++	if !board.IsSACKED(block(0, 3)) {
++		t.Fatal("full scoreboard ignored a hole repair")
++	}
++	board.Insert(extra)
++	if !board.IsSACKED(extra) || board.Sacked() != (maxSACKBlocks+2)*mss {
++		t.Fatalf("failed to reuse merged slot, SACKed bytes = %d", board.Sacked())
++	}
++}
++
++func TestSACKPrefixAcrossWrap(t *testing.T) {
++	base := seqnum.Value(0xfffffff0)
++	board := NewSACKScoreboard(16, base)
++	board.Insert(header.SACKBlock{Start: base.Add(5), End: base.Add(21)})
++	board.Insert(header.SACKBlock{Start: base.Add(28), End: base.Add(30)})
++	var blocks [maxSACKBlocks]header.SACKBlock
++	scan := board.scan(blocks[:0])
++	for _, test := range []struct {
++		start, end, length seqnum.Size
++		covered            bool
++	}{
++		{0, 32, 5, false},
++		{5, 19, 14, true},
++		{19, 32, 2, true},
++		{21, 32, 7, false},
++		{28, 32, 2, true},
++		{30, 32, 2, false},
++	} {
++		length, covered := scan.prefix(header.SACKBlock{Start: base.Add(test.start), End: base.Add(test.end)})
++		if length != test.length || covered != test.covered {
++			t.Fatalf("[%d,%d) prefix length=%d covered=%t, want %d/%t", test.start, test.end, length, covered, test.length, test.covered)
++		}
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/sack_scoreboard.go b/pkg/tcpip/transport/tcp/sack_scoreboard.go
+index 708efee1d9c2d81966671d0cc69f8f880181c2a2..0de219ea8fc2f163356a92f785234c9734ea9d63 100644
+--- a/pkg/tcpip/transport/tcp/sack_scoreboard.go
++++ b/pkg/tcpip/transport/tcp/sack_scoreboard.go
+@@ -25,9 +25,9 @@ import (
+ 
+ const (
+ 	// maxSACKBlocks is the maximum number of distinct SACKBlocks the
+-	// scoreboard will track. Once there are 100 distinct blocks, new
+-	// insertions will fail.
+-	maxSACKBlocks = 100
++	// scoreboard will track. At capacity, existing blocks can still
++	// grow or merge.
++	maxSACKBlocks = 512
+ 
+ 	// defaultBtreeDegree is set to 2 as btree.New(2) results in a 2-3-4
+ 	// tree.
+@@ -74,15 +74,8 @@ func (s *SACKScoreboard) Reset() {
+ 
+ // Insert inserts/merges the provided SACKBlock into the scoreboard.
+ func (s *SACKScoreboard) Insert(r header.SACKBlock) {
+-	if s.ranges.Len() >= maxSACKBlocks {
+-		return
+-	}
+-
+ 	// Check if we can merge the new range with a range before or after it.
+ 	var toDelete []header.SACKBlock
+-	if s.maxSACKED.LessThan(r.End - 1) {
+-		s.maxSACKED = r.End - 1
+-	}
+ 	s.ranges.AscendGreaterOrEqual(r, func(sacked header.SACKBlock) bool {
+ 		if sacked == r {
+ 			return true
+@@ -133,6 +126,12 @@ func (s *SACKScoreboard) Insert(r header.SACKBlock) {
+ 		toDelete = append(toDelete, sacked)
+ 		return true
+ 	})
++	if len(toDelete) == 0 && s.ranges.Len() >= maxSACKBlocks {
++		return
++	}
++	if s.maxSACKED.LessThan(r.End - 1) {
++		s.maxSACKED = r.End - 1
++	}
+ 	for _, sb := range toDelete {
+ 		if _, ok := s.ranges.Delete(sb); ok {
+ 			s.sacked -= sb.Start.Size(sb.End)
+@@ -185,7 +184,7 @@ func (s *SACKScoreboard) Delete(seq seqnum.Value) {
+ 	}
+ 	var toDelete []header.SACKBlock
+ 	var toInsert []header.SACKBlock
+-	r := header.SACKBlock{seq, seq.Add(1)}
++	r := header.SACKBlock{Start: seq, End: seq.Add(1)}
+ 	s.ranges.DescendLessOrEqual(r, func(sb header.SACKBlock) bool {
+ 		if sb == r {
+ 			return true
+@@ -194,7 +193,7 @@ func (s *SACKScoreboard) Delete(seq seqnum.Value) {
+ 		if sb.End.LessThanEq(seq) {
+ 			s.sacked -= sb.Start.Size(sb.End)
+ 		} else {
+-			newSB := header.SACKBlock{seq, sb.End}
++			newSB := header.SACKBlock{Start: seq, End: sb.End}
+ 			toInsert = append(toInsert, newSB)
+ 			s.sacked -= sb.Start.Size(seq)
+ 		}
+@@ -274,7 +273,7 @@ func (s *SACKScoreboard) IsRangeLost(r header.SACKBlock) bool {
+ // IsLost implements the IsLost(SeqNum) operation defined in RFC 6675 section 4.
+ // See IsRangeLost for the loss thresholds.
+ func (s *SACKScoreboard) IsLost(seq seqnum.Value) bool {
+-	return s.IsRangeLost(header.SACKBlock{seq, seq.Add(1)})
++	return s.IsRangeLost(header.SACKBlock{Start: seq, End: seq.Add(1)})
+ }
+ 
+ // Empty returns true if the SACK scoreboard has no entries, false otherwise.
+@@ -297,3 +296,57 @@ func (s *SACKScoreboard) MaxSACKED() seqnum.Value {
+ func (s *SACKScoreboard) SMSS() uint16 {
+ 	return s.smss
+ }
++
++// sackScan answers SetPipe's queries in ascending sequence order.
++type sackScan struct {
++	remaining []header.SACKBlock
++	bytes     seqnum.Size
++	threshold seqnum.Size
++}
++
++func (s *SACKScoreboard) scan(scratch []header.SACKBlock) sackScan {
++	scan := sackScan{remaining: scratch, threshold: (nDupAckThreshold - 1) * seqnum.Size(s.smss)}
++	s.ranges.Ascend(func(b header.SACKBlock) bool {
++		scan.remaining = append(scan.remaining, b)
++		scan.bytes += b.Start.Size(b.End)
++		return true
++	})
++	return scan
++}
++
++func (s *sackScan) advance(start seqnum.Value) {
++	for len(s.remaining) > 0 && s.remaining[0].End.LessThanEq(start) {
++		s.bytes -= s.remaining[0].Start.Size(s.remaining[0].End)
++		s.remaining = s.remaining[1:]
++	}
++}
++
++// prefix returns the initial contiguous run of acknowledged or missing bytes
++// in r. Recovery can skip or retransmit this run without crossing a SACK edge.
++func (s *sackScan) prefix(r header.SACKBlock) (seqnum.Size, bool) {
++	s.advance(r.Start)
++	size := r.Start.Size(r.End)
++	if len(s.remaining) == 0 {
++		return size, false
++	}
++	first := s.remaining[0]
++	if r.Start.LessThan(first.Start) {
++		return min(size, r.Start.Size(first.Start)), false
++	}
++	return min(size, r.Start.Size(first.End)), true
++}
++
++func (s *sackScan) classify(r header.SACKBlock) (sacked, lost bool) {
++	s.advance(r.Start)
++	count, bytes := len(s.remaining), s.bytes
++	if count > 0 && s.remaining[0].Start.LessThanEq(r.Start) {
++		first := s.remaining[0]
++		if first.Contains(r) {
++			return true, false
++		}
++		// A block covering only the prefix does not count toward IsLost.
++		count--
++		bytes -= first.Start.Size(first.End)
++	}
++	return false, count >= nDupAckThreshold || bytes > s.threshold
++}
+diff --git a/pkg/tcpip/transport/tcp/segment.go b/pkg/tcpip/transport/tcp/segment.go
+index dee7cbd905c30f5c8c909da9148a59872aa8b564..a35056377b0b79150b1a7d8eaeca1e8188dd7e76 100644
+--- a/pkg/tcpip/transport/tcp/segment.go
++++ b/pkg/tcpip/transport/tcp/segment.go
+@@ -53,6 +53,13 @@ var segmentPool = sync.Pool{
+ // +stateify savable
+ type segment struct {
+ 	segmentEntry
++	// Keep the fields used to scan the retransmit list near the list links.
++	// Cache the size of outgoing payloads in the retransmit list. Zero
++	// selects the packet's size (incoming packets and restored segments).
++	txSizePlusOne int32 `state:"nosave"`
++
++	sequenceNumber seqnum.Value
++	flags          header.TCPFlags
+ 	segmentRefs
+ 
+ 	ep     *Endpoint
+@@ -61,10 +68,8 @@ type segment struct {
+ 
+ 	pkt *stack.PacketBuffer
+ 
+-	sequenceNumber seqnum.Value
+-	ackNumber      seqnum.Value
+-	flags          header.TCPFlags
+-	window         seqnum.Size
++	ackNumber seqnum.Value
++	window    seqnum.Size
+ 	// csum is only populated for received segments.
+ 	csum uint16
+ 	// csumValid is true if the csum in the received segment is valid.
+@@ -78,6 +83,7 @@ type segment struct {
+ 	// xmitTime is the last transmit time of this segment.
+ 	xmitTime  tcpip.MonotonicTime
+ 	xmitCount uint32
++	delivery  deliverySnapshot
+ 
+ 	// acked indicates if the segment has already been SACKed.
+ 	acked bool
+@@ -147,6 +153,7 @@ func newOutgoingSegment(id stack.TransportEndpointID, clock tcpip.Clock, buf buf
+ 		Payload: buf,
+ 		Mark:    mark,
+ 	})
++	s.txSizePlusOne = int32(s.pkt.Data().Size() + 1)
+ 	s.dataMemSize = s.pkt.MemSize()
+ 	return s
+ }
+@@ -160,11 +167,13 @@ func (s *segment) clone() *segment {
+ 	t.window = s.window
+ 	t.rcvdTime = s.rcvdTime
+ 	t.xmitTime = s.xmitTime
++	t.delivery = s.delivery
+ 	t.xmitCount = s.xmitCount
+ 	t.ep = s.ep
+ 	t.qFlags = s.qFlags
+ 	t.dataMemSize = s.dataMemSize
+ 	t.pkt = s.pkt.Clone()
++	t.txSizePlusOne = s.txSizePlusOne
+ 	return t
+ }
+ 
+@@ -178,6 +187,8 @@ func newSegment() *segment {
+ // merge merges data in oth and clears oth.
+ func (s *segment) merge(oth *segment) {
+ 	s.pkt.Data().Merge(oth.pkt.Data())
++	s.refreshTxSize()
++	oth.txSizePlusOne = 0
+ 	s.dataMemSize = s.pkt.MemSize()
+ 	oth.dataMemSize = oth.pkt.MemSize()
+ }
+@@ -231,6 +242,9 @@ func (s *segment) logicalLen() seqnum.Size {
+ 
+ // payloadSize is the size of s.data.
+ func (s *segment) payloadSize() int {
++	if s.txSizePlusOne != 0 {
++		return int(s.txSizePlusOne) - 1
++	}
+ 	return s.pkt.Data().Size()
+ }
+ 
+@@ -245,10 +259,21 @@ func (s *segment) sackBlock() header.SACKBlock {
+ 	return header.SACKBlock{Start: s.sequenceNumber, End: s.sequenceNumber.Add(s.logicalLen())}
+ }
+ 
++func (s *segment) refreshTxSize() {
++	if s.txSizePlusOne != 0 {
++		s.txSizePlusOne = int32(s.pkt.Data().Size() + 1)
++	}
++}
++
+ func (s *segment) TrimFront(ackLeft seqnum.Size) {
+ 	s.pkt.Data().TrimFront(int(ackLeft))
++	s.refreshTxSize()
+ }
+ 
+ func (s *segment) ReadTo(dst io.Writer, peek bool) (int, error) {
+-	return s.pkt.Data().ReadTo(dst, peek)
++	n, err := s.pkt.Data().ReadTo(dst, peek)
++	if !peek {
++		s.refreshTxSize()
++	}
++	return n, err
+ }
+diff --git a/pkg/tcpip/transport/tcp/segment_size_test.go b/pkg/tcpip/transport/tcp/segment_size_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..29c7b06e9e3841fba80e62e8605b72a21b1906fc
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/segment_size_test.go
+@@ -0,0 +1,187 @@
++package tcp
++
++import (
++	"bytes"
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++func TestOutgoingPayloadSize(t *testing.T) {
++	makeSegment := func(s string) *segment {
++		seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData([]byte(s)), 0)
++		t.Cleanup(seg.DecRef)
++		return seg
++	}
++	check := func(s *segment, want int) {
++		t.Helper()
++		if n := s.payloadSize(); n != want || n != s.pkt.Data().Size() {
++			t.Fatalf("cached size %d, packet size %d, want %d", n, s.pkt.Data().Size(), want)
++		}
++	}
++	s, tail := makeSegment("abc"), makeSegment("defg")
++	s.merge(tail)
++	check(s, 7)
++	check(tail, 0)
++	clone := s.clone()
++	defer clone.DecRef()
++	clone.TrimFront(3)
++	check(clone, 4)
++	check(s, 7)
++	var out bytes.Buffer
++	if _, err := clone.ReadTo(&out, true); err != nil {
++		t.Fatal(err)
++	}
++	check(clone, 4)
++	out.Reset()
++	if _, err := clone.ReadTo(&out, false); err != nil || out.String() != "defg" {
++		t.Fatalf("read %q: %v", out.String(), err)
++	}
++	check(clone, 0)
++	s.txSizePlusOne = 0 // Uncached after restoring a snapshot.
++	s.TrimFront(4)
++	check(s, 3)
++}
++
++// A fully SACKed GSO segment should stay intact while recovery searches
++// for the next hole, including when the write list crosses sequence zero.
++func TestNextSegSkipsAcknowledgedAggregate(t *testing.T) {
++	const mss = 1200
++	base := seqnum.Value(0xfffffff0)
++	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
++	s.MaxPayloadSize = mss
++	s.writeList.set = make(map[*segment]struct{})
++	t.Cleanup(func() {
++		for seg := s.writeList.Front(); seg != nil; seg = s.writeList.Front() {
++			s.writeList.Remove(seg)
++			seg.DecRef()
++		}
++	})
++	appendData := func(start seqnum.Value, size int) *segment {
++		seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, size)), 0)
++		seg.flags = header.TCPFlagAck
++		seg.sequenceNumber = start
++		s.writeList.PushBack(seg)
++		return seg
++	}
++	first := appendData(base, 4*mss)
++	hole := appendData(base.Add(4*mss), 2*mss)
++	s.SndNxt = base.Add(8 * mss)
++	s.FastRecovery.HighRxt = base - 1
++	s.ep.scoreboard.Insert(first.sackBlock())
++	s.ep.scoreboard.Insert(header.SACKBlock{Start: base.Add(6 * mss), End: s.SndNxt})
++	var scratch [maxSACKBlocks]header.SACKBlock
++	got, _, _ := s.NextSeg(first, s.ep.scoreboard.scan(scratch[:0]))
++	if got != hole || got.payloadSize() != mss || first.Next() != hole || first.payloadSize() != 4*mss {
++		t.Fatal("recovery split acknowledged data or selected the wrong retransmission")
++	}
++}
++
++func BenchmarkSetPipeActiveFlows(b *testing.B) {
++	const mss = 1200
++	flows := make([]sender, 96)
++	for i := range flows {
++		s := &flows[i]
++		s.ep = &Endpoint{scoreboard: NewSACKScoreboard(mss, 0)}
++		s.ep.SACKPermitted = true
++		s.FastRecovery.Active = true
++		s.SndNxt = 128 * mss
++	}
++	// Interleave connections as a busy relay does. Each write list scans
++	// packet metadata from more than one cache line apart in memory.
++	for j := range 128 {
++		for i := range flows {
++			s := &flows[i]
++			start := seqnum.Value(j * mss)
++			seg := &segment{sequenceNumber: start, flags: header.TCPFlagAck, txSizePlusOne: mss + 1}
++			s.writeList.writeList.PushBack(seg)
++			if j%11 == 1 {
++				s.ep.scoreboard.Insert(header.SACKBlock{Start: start, End: start.Add(9 * mss)})
++			}
++		}
++	}
++	i := 0
++	for b.Loop() {
++		flows[i].SetPipe()
++		i = (i + 1) % len(flows)
++	}
++}
++
++func TestRACKRepairOfPartiallySACKedAggregate(t *testing.T) {
++	const mss = 1200
++	base := seqnum.Value(0xfffffc00)
++	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
++	s.ep.SACKPermitted = true
++	s.MaxPayloadSize = mss
++	s.SndUna = base - 1
++	s.SndNxt = base.Add(4 * mss)
++	s.SndCwnd = 4
++	s.rc.init(s, base)
++	s.cc = &bbrController{s: s}
++	s.writeList.set = make(map[*segment]struct{})
++	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)), 0)
++	seg.flags = header.TCPFlagAck
++	seg.sequenceNumber = base
++	seg.xmitCount = 1
++	seg.lost = true
++	s.writeList.PushBack(seg)
++	defer func() {
++		for seg := s.writeList.Front(); seg != nil; seg = s.writeList.Front() {
++			s.writeList.Remove(seg)
++			seg.DecRef()
++		}
++	}()
++	s.ep.scoreboard.Insert(header.SACKBlock{Start: base, End: base.Add(2 * mss)})
++	// A closed receiver window prevents retransmission. Recovery should
++	// skip the acknowledged prefix and leave the missing suffix pending.
++	s.rc.DoRecovery(nil, false)
++	var missing seqnum.Size
++	for part := s.writeList.Front(); part != nil; part = part.Next() {
++		if part.flags&header.TCPFlagPsh != 0 {
++			t.Fatal("split introduced a PUSH flag")
++		}
++		if part.lost {
++			if part.sequenceNumber.LessThan(base.Add(2 * mss)) {
++				t.Fatal("SACKed prefix still marked for retransmission")
++			}
++			missing += seqnum.Size(part.payloadSize())
++		}
++	}
++	if missing != 2*mss {
++		t.Fatalf("pending repair = %d bytes, want %d", missing, 2*mss)
++	}
++}
++
++func TestNextSegRepairsOnlyMissingBytes(t *testing.T) {
++	const mss = 1200
++	base := seqnum.Value(0xffffff00)
++	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
++	s.writeList.set = make(map[*segment]struct{})
++	s.SndNxt = base.Add(4 * mss)
++	s.FastRecovery.HighRxt = base - 1
++	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)), 0)
++	seg.sequenceNumber = base
++	seg.flags = header.TCPFlagAck
++	s.writeList.PushBack(seg)
++	defer func() {
++		for part := s.writeList.Front(); part != nil; part = s.writeList.Front() {
++			s.writeList.Remove(part)
++			part.DecRef()
++		}
++	}()
++	// The only hole falls within the first MSS and crosses sequence zero.
++	s.ep.scoreboard.Insert(header.SACKBlock{Start: base, End: base.Add(200)})
++	s.ep.scoreboard.Insert(header.SACKBlock{Start: base.Add(700), End: s.SndNxt})
++	var blocks [maxSACKBlocks]header.SACKBlock
++	got, _, _ := s.NextSeg(seg, s.ep.scoreboard.scan(blocks[:0]))
++	if got == nil {
++		t.Fatal("skipped a partially acknowledged segment with a known hole")
++	}
++	if got.sequenceNumber != base.Add(200) || got.payloadSize() != 500 {
++		t.Fatalf("repair starts at %v and covers %d bytes, want %v and 500", got.sequenceNumber, got.payloadSize(), base.Add(200))
++	}
++}
+diff --git a/pkg/tcpip/transport/tcp/snd.go b/pkg/tcpip/transport/tcp/snd.go
+index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf7931dc2758 100644
+--- a/pkg/tcpip/transport/tcp/snd.go
++++ b/pkg/tcpip/transport/tcp/snd.go
+@@ -17,7 +17,6 @@ package tcp
+ import (
+ 	"fmt"
+ 	"math"
+-	"sort"
+ 	"time"
+ 
+ 	"gvisor.dev/gvisor/pkg/buffer"
+@@ -180,6 +179,7 @@ type sender struct {
+ 
+ 	// reorderTimer is the timer used to retransmit the segments after RACK
+ 	// detects them as lost.
++	pacingTimer  timer `state:"nosave"`
+ 	reorderTimer timer `state:"nosave"`
+ 
+ 	// probeTimer is used to schedule PTO for RACK TLP algorithm.
+@@ -312,6 +312,7 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
+ 	}
+ 
+ 	ep.snd.resendTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.retransmitTimerExpired))
++	ep.snd.pacingTimer.init(ep.stack.Clock(), timerHandler(ep, ep.snd.pacingExpired))
+ 	ep.snd.reorderTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.rc.reorderTimerExpired))
+ 	ep.snd.probeTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.probeTimerExpired))
+ 	ep.snd.corkTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.corkTimerExpired))
+@@ -352,6 +353,10 @@ func (s *sender) initCongestionControl(congestionControlName tcpip.CongestionCon
+ 	s.Ssthresh = InitialSsthresh
+ 
+ 	switch congestionControlName {
++	case "brutal":
++		return newBrutal(s)
++	case ccBBR:
++		return newBBR(s)
+ 	case ccCubic:
+ 		return newCubicCC(s)
+ 	case ccReno:
+@@ -674,7 +679,10 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
+ 	// NOTE: We take the stricter interpretation and just expunge all
+ 	// information as we lack more rigorous checks to validate if the SACK
+ 	// information is usable after an RTO.
+-	s.ep.scoreboard.Reset()
++	s.resetSACKAfterRTO()
++	if b, ok := s.cc.(*brutalController); ok {
++		b.sackCredit = 0
++	}
+ 	s.updateWriteNext(s.writeList.Front())
+ 
+ 	// RFC 1122 4.2.2.17: Start sending zero window probes when we still see a
+@@ -723,7 +731,9 @@ func (s *sender) splitSeg(seg *segment, size int) {
+ 	}
+ 	// Split this segment up.
+ 	nSeg := seg.clone()
+-	nSeg.pkt.Data().TrimFront(size)
++	nSeg.lost = seg.lost
++	nSeg.acked = seg.acked
++	nSeg.TrimFront(seqnum.Size(size))
+ 	nSeg.sequenceNumber.UpdateForward(seqnum.Size(size))
+ 	s.writeList.InsertAfter(seg, nSeg)
+ 
+@@ -737,9 +747,10 @@ func (s *sender) splitSeg(seg *segment, size int) {
+ 	// ref: net/ipv4/tcp_output.c::tcp_write_xmit(), tcp_mss_split_point()
+ 	// ref: net/ipv4/tcp_output.c::tcp_write_wakeup(), tcp_snd_wnd_test()
+ 	if seg.payloadSize() > s.MaxPayloadSize {
+-		seg.flags ^= header.TCPFlagPsh
++		seg.flags &^= header.TCPFlagPsh
+ 	}
+ 	seg.pkt.Data().CapLength(size)
++	seg.refreshTxSize()
+ }
+ 
+ // NextSeg implements the RFC6675 NextSeg() operation.
+@@ -754,7 +765,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
+ // described by Step 4) of the NextSeg algorithm.
+ //
+ // +checklocks:s.ep.mu
+-func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRtx bool) {
++func (s *sender) NextSeg(nextSegHint *segment, scan sackScan) (nextSeg, hint *segment, rescueRtx bool) {
+ 	var s3 *segment
+ 	var s4 *segment
+ 	// Step 1.
+@@ -768,63 +779,60 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
+ 			break
+ 		}
+ 		segSeq := seg.sequenceNumber
+-		if smss := s.ep.scoreboard.SMSS(); seg.payloadSize() > int(smss) {
+-			s.splitSeg(seg, int(smss))
++		// SACK edges need not align to the original MSS. Skip the entire
++		// covered prefix, or return at most one MSS from the first hole.
++		size, covered := scan.prefix(seg.sackBlock())
++		if covered {
++			s.splitSeg(seg, int(size))
++			continue
+ 		}
+-
+-		// See RFC 6675 Section 4
++		s.splitSeg(seg, min(int(size), int(s.ep.scoreboard.SMSS())))
++		_, lost := scan.classify(header.SACKBlock{Start: segSeq, End: segSeq.Add(1)})
++		// NextSeg():
+ 		//
+-		//     1. If there exists a smallest unSACKED sequence number
+-		//     'S2' that meets the following 3 criteria for determinig
+-		//     loss, the sequence range of one segment of up to SMSS
+-		//     octets starting with S2 MUST be returned.
+-		if !s.ep.scoreboard.IsSACKED(header.SACKBlock{Start: segSeq, End: segSeq.Add(1)}) {
++		//    (1.a) S2 is greater than HighRxt
++		//    (1.b) S2 is less than highest octet covered by
++		//    any received SACK.
++		if s.FastRecovery.HighRxt.LessThan(segSeq) && segSeq.LessThan(s.ep.scoreboard.maxSACKED) {
+ 			// NextSeg():
+-			//
+-			//    (1.a) S2 is greater than HighRxt
+-			//    (1.b) S2 is less than highest octet covered by
+-			//    any received SACK.
+-			if s.FastRecovery.HighRxt.LessThan(segSeq) && segSeq.LessThan(s.ep.scoreboard.maxSACKED) {
+-				// NextSeg():
+-				//     (1.c) IsLost(S2) returns true.
+-				if s.ep.scoreboard.IsLost(segSeq) {
+-					return seg, seg.Next(), false
+-				}
+-
+-				// NextSeg():
+-				//
+-				// (3): If the conditions for rules (1) and (2)
+-				// fail, but there exists an unSACKed sequence
+-				// number S3 that meets the criteria for
+-				// detecting loss given in steps 1.a and 1.b
+-				// above (specifically excluding (1.c)) then one
+-				// segment of upto SMSS octets starting with S3
+-				// SHOULD be returned.
+-				if s3 == nil {
+-					s3 = seg
+-					hint = seg.Next()
+-				}
++			//     (1.c) IsLost(S2) returns true.
++			if lost {
++				return seg, seg.Next(), false
+ 			}
++
+ 			// NextSeg():
+ 			//
+-			//     (4) If the conditions for (1), (2) and (3) fail,
+-			//     but there exists outstanding unSACKED data, we
+-			//     provide the opportunity for a single "rescue"
+-			//     retransmission per entry into loss recovery. If
+-			//     HighACK is greater than RescueRxt (or RescueRxt
+-			//     is undefined), then one segment of upto SMSS
+-			//     octets that MUST include the highest outstanding
+-			//     unSACKed sequence number SHOULD be returned, and
+-			//     RescueRxt set to RecoveryPoint. HighRxt MUST NOT
+-			//     be updated.
+-			if s.FastRecovery.RescueRxt.LessThan(s.SndUna - 1) {
+-				if s4 != nil {
+-					if s4.sequenceNumber.LessThan(segSeq) {
+-						s4 = seg
+-					}
+-				} else {
++			// (3): If the conditions for rules (1) and (2)
++			// fail, but there exists an unSACKed sequence
++			// number S3 that meets the criteria for
++			// detecting loss given in steps 1.a and 1.b
++			// above (specifically excluding (1.c)) then one
++			// segment of upto SMSS octets starting with S3
++			// SHOULD be returned.
++			if s3 == nil {
++				s3 = seg
++				hint = seg.Next()
++			}
++		}
++		// NextSeg():
++		//
++		//     (4) If the conditions for (1), (2) and (3) fail,
++		//     but there exists outstanding unSACKED data, we
++		//     provide the opportunity for a single "rescue"
++		//     retransmission per entry into loss recovery. If
++		//     HighACK is greater than RescueRxt (or RescueRxt
++		//     is undefined), then one segment of upto SMSS
++		//     octets that MUST include the highest outstanding
++		//     unSACKed sequence number SHOULD be returned, and
++		//     RescueRxt set to RecoveryPoint. HighRxt MUST NOT
++		//     be updated.
++		if s.FastRecovery.RescueRxt.LessThan(s.SndUna - 1) {
++			if s4 != nil {
++				if s4.sequenceNumber.LessThan(segSeq) {
+ 					s4 = seg
+ 				}
++			} else {
++				s4 = seg
+ 			}
+ 		}
+ 	}
+@@ -860,6 +868,12 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
+ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (sent bool) {
+ 	// We abuse the flags field to determine if we have already
+ 	// assigned a sequence number to this segment.
++	if b, ok := s.cc.(*brutalController); ok {
++		// Match a roughly one-millisecond TCP segmentation batch at this rate.
++		mss := s.MaxPayloadSize
++		quantum := max(2, b.rate/1024/int64(mss)) * int64(mss)
++		limit = int(min(int64(limit), quantum))
++	}
+ 	newData := !s.isAssignedSequenceNumber(seg)
+ 	if newData {
+ 		// Merge segments if allowed.
+@@ -997,6 +1011,14 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
+ 			available = s.MaxPayloadSize
+ 		}
+ 
++		if b, ok := s.cc.(*brutalController); ok {
++			available = b.segmentBudget(seg, min(seg.payloadSize(), available), s.MaxPayloadSize)
++			if available == 0 {
++				// Flags are assigned below, so an unsent segment stays
++				// distinguishable from retransmissions.
++				return false
++			}
++		}
+ 		if newData {
+ 			seg.flags = header.TCPFlagAck | header.TCPFlagPsh
+ 		}
+@@ -1121,6 +1143,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
+ // +checklocksexclude:s.rtt.rttMutex
+ func (s *sender) sendData() {
+ 	limit := s.MaxPayloadSize
++	bbr, _ := s.cc.(*bbrController)
+ 	if s.gso {
+ 		limit = int(s.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
+ 	}
+@@ -1130,9 +1153,14 @@ func (s *sender) sendData() {
+ 	// "A TCP SHOULD set cwnd to no more than RW before beginning
+ 	// transmission if the TCP has not sent data in the interval exceeding
+ 	// the retrasmission timeout."
+-	if !s.FastRecovery.Active && s.state != tcpip.RTORecovery && s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
+-		if s.SndCwnd > InitialCwnd {
+-			s.SndCwnd = InitialCwnd
++	_, brutal := s.cc.(*brutalController)
++	if !brutal && !s.FastRecovery.Active && s.state != tcpip.RTORecovery && s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
++		restartWindow := InitialCwnd
++		if bbr != nil {
++			restartWindow = bbr.settings.InitialCwnd
++		}
++		if s.SndCwnd > restartWindow {
++			s.SndCwnd = restartWindow
+ 			s.cc.HandleWindowRestart()
+ 		}
+ 	}
+@@ -1150,7 +1178,15 @@ func (s *sender) sendData() {
+ 			s.updateWriteNext(seg.Next())
+ 			continue
+ 		}
+-		if sent := s.maybeSendSegment(seg, limit, end); !sent {
++		segmentLimit := limit
++		if bbr != nil {
++			budget := bbr.sendBudget()
++			if budget == 0 {
++				break
++			}
++			segmentLimit = min(segmentLimit, budget)
++		}
++		if sent := s.maybeSendSegment(seg, segmentLimit, end); !sent {
+ 			break
+ 		}
+ 		dataSent = true
+@@ -1227,12 +1263,23 @@ func (s *sender) SetPipe() {
+ 	if !s.ep.SACKPermitted || !s.FastRecovery.Active {
+ 		return
+ 	}
++	// Both the write list and scoreboard are ordered by sequence number.
++	// Snapshot the bounded scoreboard once and consume it in one pass.
++	var blocks [maxSACKBlocks]header.SACKBlock
++	scan := s.ep.scoreboard.scan(blocks[:0])
+ 	pipe := 0
+ 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
+-	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
++	for s1 := s.writeList.Front(); s1 != nil && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
++		size := s1.payloadSize()
++		if size == 0 {
++			break
++		}
++		if !s1.sequenceNumber.LessThan(s.SndNxt) {
++			continue
++		}
+ 		// With GSO each segment can be much larger than SMSS. So check the segment
+ 		// in SMSS sized ranges.
+-		segEnd := s1.sequenceNumber.Add(seqnum.Size(s1.payloadSize()))
++		segEnd := s1.sequenceNumber.Add(seqnum.Size(size))
+ 		for startSeq := s1.sequenceNumber; startSeq.LessThan(segEnd); startSeq = startSeq.Add(smss) {
+ 			endSeq := startSeq.Add(smss)
+ 			if segEnd.LessThan(endSeq) {
+@@ -1244,10 +1291,8 @@ func (s *sender) SetPipe() {
+ 			// After initializing pipe to zero, the following steps are
+ 			// taken for each octet 'S1' in the sequence space between
+ 			// HighACK and HighData that has not been SACKed:
+-			if !s1.sequenceNumber.LessThan(s.SndNxt) {
+-				break
+-			}
+-			if s.ep.scoreboard.IsSACKED(sb) {
++			sacked, lost := scan.classify(sb)
++			if sacked {
+ 				continue
+ 			}
+ 
+@@ -1258,7 +1303,7 @@ func (s *sender) SetPipe() {
+ 			// NOTE: here we mark the whole segment as lost. We do not try
+ 			// and test every byte in our write buffer as we maintain our
+ 			// pipe in terms of outstanding packets and not bytes.
+-			if !s.ep.scoreboard.IsRangeLost(sb) {
++			if !lost {
+ 				pipe++
+ 			}
+ 			// SetPipe():
+@@ -1370,14 +1415,15 @@ func (s *sender) isDupAck(seg *segment) bool {
+ // steps 2 and 3.
+ //
+ // +checklocks:s.ep.mu
+-func (s *sender) walkSACK(rcvdSeg *segment) bool {
++func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot) bool {
+ 	s.rc.setDSACKSeen(false)
+ 
+ 	// Look for DSACK block.
+ 	hasDSACK := false
+-	idx := 0
+-	n := len(rcvdSeg.parsedOptions.SACKBlocks)
+ 	if checkDSACK(rcvdSeg) {
++		if b, ok := s.cc.(*brutalController); ok {
++			b.dsackReports++
++		}
+ 		dsackBlock := rcvdSeg.parsedOptions.SACKBlocks[0]
+ 		numDSACK := uint64(dsackBlock.End-dsackBlock.Start) / uint64(s.MaxPayloadSize)
+ 		// numDSACK can be zero when DSACK is sent for subsegments.
+@@ -1385,39 +1431,71 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
+ 			numDSACK = 1
+ 		}
+ 		s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(numDSACK)
+-		s.rc.setDSACKSeen(true)
+-		idx = 1
+-		n--
++		// A deliberate duplicate can elicit a DSACK on an ordered path.
++		// Keep all other DSACK accounting and spurious recovery detection.
++		b, paced := s.cc.(*brutalController)
++		if !paced || b.copiedRanges == nil || !b.copiedRanges.IsSACKED(dsackBlock) {
++			s.rc.setDSACKSeen(true)
++		}
+ 		hasDSACK = true
+ 	}
+ 
+-	if n == 0 {
++	if !rcvdSeg.hasNewSACKInfo {
+ 		return hasDSACK
+ 	}
+-
+-	// Sort the SACK blocks. The first block is the most recent unacked
+-	// block. The following blocks can be in arbitrary order.
+-	sackBlocks := make([]header.SACKBlock, n)
+-	copy(sackBlocks, rcvdSeg.parsedOptions.SACKBlocks[idx:])
+-	sort.Slice(sackBlocks, func(i, j int) bool {
+-		return sackBlocks[j].Start.LessThan(sackBlocks[i].Start)
+-	})
+-
+-	seg := s.writeList.Front()
+-	for _, sb := range sackBlocks {
+-		for seg != nil && seg.sequenceNumber.LessThan(sb.End) && seg.xmitCount != 0 {
+-			if sb.Start.LessThanEq(seg.sequenceNumber) && !seg.acked {
+-				s.rc.update(seg, rcvdSeg)
+-				s.rc.detectReorder(seg)
+-				seg.acked = true
+-				s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
++	// The scoreboard contains the validated union of the peer's SACK ranges.
++	// Scan both lists in sequence order. A SACK covering just the first
++	// packets in a GSO segment must not acknowledge the entire segment.
++	var blocks [maxSACKBlocks]header.SACKBlock
++	scan := s.ep.scoreboard.scan(blocks[:0])
++	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0 && len(scan.remaining) != 0; seg = seg.Next() {
++		if seg.acked {
++			continue
++		}
++		if covered, _ := scan.classify(seg.sackBlock()); covered {
++			s.rc.update(seg, rcvdSeg)
++			s.rc.detectReorder(seg)
++			seg.acked = true
++			if best != nil {
++				best.consider(seg)
+ 			}
+-			seg = seg.Next()
++			s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
+ 		}
+ 	}
+ 	return hasDSACK
+ }
+ 
++// resetSACKAfterRTO drops all SACK evidence used for retransmission. BBR
++// keeps the old ranges solely to recognize bytes it has already credited.
++func (s *sender) resetSACKAfterRTO() {
++	board := s.ep.scoreboard
++	if b, ok := s.cc.(*bbrController); ok && s.ep.SACKPermitted && b.deliverySACK == nil && !board.Empty() {
++		b.deliverySACK = board
++		s.ep.scoreboard = NewSACKScoreboard(board.SMSS(), board.MaxSACKED())
++		return
++	}
++	board.Reset()
++}
++
++// While BBR holds pre-timeout credit, record new delivery in both boards.
++// Only the live board is used to decide what to retransmit.
++func (s *sender) insertSACK(block header.SACKBlock) {
++	s.ep.scoreboard.Insert(block)
++	if b, ok := s.cc.(*bbrController); ok && b.deliverySACK != nil {
++		b.deliverySACK.Insert(block)
++	}
++}
++
++func (s *sender) retireSACK() {
++	s.ep.scoreboard.Delete(s.SndUna)
++	if b, ok := s.cc.(*bbrController); ok && b.deliverySACK != nil {
++		b.deliverySACK.Delete(s.SndUna)
++		if b.deliverySACK.Empty() && s.ep.scoreboard.Empty() {
++			b.deliverySACK = nil
++		}
++	}
++}
++
+ // checkDSACK checks if a DSACK is reported.
+ func checkDSACK(rcvdSeg *segment) bool {
+ 	n := len(rcvdSeg.parsedOptions.SACKBlocks)
+@@ -1559,6 +1637,7 @@ func (s *sender) inRecovery() bool {
+ // +checklocksexclude:s.rtt.rttMutex
+ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 	bestRTT := unknownRTT
++	brutal, _ := s.cc.(*brutalController)
+ 
+ 	// Check if we can extract an RTT measurement from this ack. Measure against
+ 	// the ACK's ingress time (rcvdSeg.rcvdTime), not the current clock: if the
+@@ -1576,6 +1655,15 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 		s.ep.updateRecentTimestamp(rcvdSeg.parsedOptions.TSVal, s.MaxSentAck, rcvdSeg.sequenceNumber)
+ 	}
+ 
++	bbr, _ := s.cc.(*bbrController)
++	var snapshot deliverySnapshot
++	rackEnabled := s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0
++	var selectiveSample *deliverySnapshot
++	var deliveredBefore seqnum.Value
++	if bbr != nil && s.ep.SACKPermitted {
++		selectiveSample = &snapshot
++		deliveredBefore = bbr.deliverySequence()
++	}
+ 	// Insert SACKBlock information into our scoreboard.
+ 	hasDSACK := false
+ 	if s.ep.SACKPermitted {
+@@ -1593,7 +1681,19 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 			// which have start/end before sndUna and are used to
+ 			// indicate spurious retransmissions.
+ 			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
+-				s.ep.scoreboard.Insert(sb)
++				before := s.ep.scoreboard.Sacked()
++				var candidate deliverySnapshot
++				if selectiveSample != nil && !rackEnabled {
++					candidate = bbr.sampleSACK(sb)
++				}
++				s.insertSACK(sb)
++				if candidate.valid && bbr.deliveryBoard().IsSACKED(sb) &&
++					(!selectiveSample.valid || selectiveSample.sent.Before(candidate.sent)) {
++					*selectiveSample = candidate
++				}
++				if brutal != nil {
++					brutal.sackChange(before, s.ep.scoreboard.Sacked())
++				}
+ 				rcvdSeg.hasNewSACKInfo = true
+ 			}
+ 		}
+@@ -1612,7 +1712,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 		//		RACK.fack, then the corresponding packet has been
+ 		//		reordered and RACK.reord is set to TRUE.
+ 		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
+-			hasDSACK = s.walkSACK(rcvdSeg)
++			hasDSACK = s.walkSACK(rcvdSeg, selectiveSample)
+ 		}
+ 		s.SetPipe()
+ 	}
+@@ -1696,6 +1796,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 		// Remove all acknowledged data from the write list.
+ 		acked := s.SndUna.Size(ack)
+ 		s.SndUna = ack
++		var sample *deliverySnapshot
++		ackedPackets := 0
+ 		ackLeft := acked
+ 		originalOutstanding := s.Outstanding
+ 		for ackLeft > 0 {
+@@ -1709,11 +1811,22 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 			}
+ 
+ 			datalen := seg.logicalLen()
++			if selectiveSample != nil {
++				covered := header.SACKBlock{Start: seg.sequenceNumber, End: seg.sequenceNumber.Add(min(datalen, ackLeft))}
++				if !seg.acked && !bbr.deliveryBoard().IsSACKED(covered) {
++					selectiveSample.consider(seg)
++				}
++			} else if bbr != nil && seg.xmitCount == 1 && seg.delivery.valid {
++				snapshot = seg.delivery
++				sample = &snapshot
++			}
+ 			if datalen > ackLeft {
+ 				prevCount := s.pCount(seg, s.MaxPayloadSize)
+ 				seg.TrimFront(ackLeft)
+ 				seg.sequenceNumber.UpdateForward(ackLeft)
+-				s.Outstanding -= prevCount - s.pCount(seg, s.MaxPayloadSize)
++				delta := prevCount - s.pCount(seg, s.MaxPayloadSize)
++				ackedPackets += delta
++				s.Outstanding -= delta
+ 				break
+ 			}
+ 
+@@ -1727,6 +1840,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 				s.rc.detectReorder(seg)
+ 			}
+ 
++			if brutal != nil && seg.payloadSize() > 0 {
++				ackedPackets += s.pCount(seg, s.MaxPayloadSize)
++			}
+ 			s.writeList.Remove(seg)
+ 
+ 			// If SACK is enabled then only reduce outstanding if
+@@ -1741,8 +1857,17 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 			ackLeft -= datalen
+ 		}
+ 
++		if bbr != nil && selectiveSample == nil {
++			bbr.ack(int(acked), bestRTT, sample)
++		}
+ 		// Clear SACK information for all acked data.
+-		s.ep.scoreboard.Delete(s.SndUna)
++		before := s.ep.scoreboard.Sacked()
++		s.retireSACK()
++		if brutal != nil {
++			// Cumulative ACKs retire credit already recorded from SACK blocks.
++			credit := brutal.takeSACKCredit(before-s.ep.scoreboard.Sacked(), ackedPackets)
++			brutal.record(ackedPackets-credit, 0)
++		}
+ 
+ 		// Eifel compares the ACK's echo to the retransmission time (RFC 3522, section 3.2).
+ 		// Like Linux, treat a zero echo as unavailable for this comparison.
+@@ -1755,13 +1880,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 		if !s.FastRecovery.Active {
+ 			s.cc.Update(originalOutstanding-s.Outstanding, bestRTT, rcvdSeg.rcvdTime)
+ 			if s.FastRecovery.Last.LessThan(s.SndUna) {
+-				s.state = tcpip.Open
+ 				// Update RACK when we are exiting fast or RTO
+ 				// recovery as described in the RFC
+ 				// draft-ietf-tcpm-rack-08 Section-7.2 Step 4.
+-				if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
++				if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 && s.inRecovery() {
+ 					s.rc.exitRecovery()
+ 				}
++				s.state = tcpip.Open
+ 				s.reorderTimer.disable()
+ 			}
+ 		}
+@@ -1789,6 +1914,16 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 		}
+ 	}
+ 
++	if selectiveSample != nil {
++		if after := bbr.deliverySequence(); deliveredBefore.LessThan(after) {
++			if !selectiveSample.valid {
++				selectiveSample = nil
++			} else if bestRTT <= 0 {
++				bestRTT = rcvdSeg.rcvdTime.Sub(selectiveSample.sent)
++			}
++			bbr.ack(int(deliveredBefore.Size(after)), bestRTT, selectiveSample)
++		}
++	}
+ 	if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
+ 		// Update RACK reorder window.
+ 		// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
+@@ -1813,6 +1948,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 		}
+ 	}
+ 
++	if brutal != nil {
++		brutal.refresh()
++	}
++
+ 	// Now that we've popped all acknowledged data from the retransmit
+ 	// queue, retransmit if needed.
+ 	if s.FastRecovery.Active && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection == 0 {
+@@ -1847,10 +1986,35 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
+ 		}
+ 	}
+ 	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
++	if b, ok := s.cc.(*bbrController); ok {
++		b.onSend(seg)
++	}
++	// RACK counts a marked loss when detecting it. Other recovery paths
++	// account a repair here once the payload has been handed to the link.
++	repair := seg.xmitCount > 0 && !seg.lost
+ 	seg.xmitCount++
+ 	seg.lost = false
+-
+ 	err := s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber)
++	if b, ok := s.cc.(*brutalController); ok {
++		if err != nil {
++			b.settle(0)
++		} else {
++			sent := seg.payloadSize()
++			duplicate := b.copiesPayload(seg.xmitCount > 1)
++			if duplicate && sent > 0 && seg.flags&header.TCPFlagFin == 0 {
++				// Both wire copies represent one sequence range in the send queue.
++				// Only bytes successfully handed to the link incur pacing debt.
++				if s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber) == nil {
++					b.recordDataCopy(seg)
++					sent += seg.payloadSize()
++				}
++			}
++			b.settle(sent)
++			if repair && seg.payloadSize() > 0 {
++				b.record(0, s.pCount(seg, s.MaxPayloadSize))
++			}
++		}
++	}
+ 
+ 	if seg.payloadSize() != 0 {
+ 		switch {
+@@ -1858,12 +2022,17 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
+ 			if !s.resendTimer.enabled() {
+ 				s.resendTimer.enable(s.RTO)
+ 			}
+-		case s.FastRecovery.Active && s.ep.SACKPermitted && seg.xmitCount > 1 && seg == s.writeList.Front():
+-			// Allow a full RTO after retransmitting the oldest outstanding
+-			// data (RFC 6298, section 5). Retransmitting later holes in SACK
+-			// recovery must not postpone the oldest segment's deadline.
++		case s.FastRecovery.Active && s.ep.SACKPermitted && seg.xmitCount > 1:
++			// RFC 6675 section 6 permits a full RTO after each successful
++			// SACK repair, not only a repair of the oldest outstanding
++			// segment. On lossy long-RTT paths recovery of many holes can
++			// outlast one RTO, and the RTO collapses the window.
+ 			s.probeTimer.disable()
+ 			s.resendTimer.enable(s.RTO)
++		case !s.resendTimer.enabled() && !s.probeTimer.enabled():
++			// Other successful data sends start the timer if no timer is
++			// running, and never postpone a running deadline.
++			s.resendTimer.enable(s.RTO)
+ 		}
+ 	}
+ 

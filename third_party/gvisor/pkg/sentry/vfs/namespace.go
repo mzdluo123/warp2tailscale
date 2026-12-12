@@ -15,6 +15,7 @@
 package vfs
 
 import (
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -29,11 +30,18 @@ import (
 //
 // +stateify savable
 type MountNamespace struct {
+	// ID is the immutable mount namespace ID.
+	ID uint64
+
 	// Refs is the reference count for this mount namespace.
 	Refs refs.TryRefCounter
 
 	// Owner is the usernamespace that owns this mount namespace.
 	Owner *auth.UserNamespace
+
+	// vfs is the vfs this namespace belongs to.
+	// vfs is immutable.
+	vfs *VirtualFilesystem
 
 	// root is the MountNamespace's root mount.
 	root *Mount
@@ -57,12 +65,42 @@ type MountNamespace struct {
 
 	// pending is the total number of pending mounts in this mount namespace.
 	pending uint32
+
+	// anon indicates whether the mount namespace is anonymous.
+	anon bool
+
+	// For anonymous mount namespaces, originatorID is the ID of the mount
+	// namespace where the tree originated from. Used for permission checks.
+	// 0 is a special value that indicates "no permission checks required."
+	// All non-anonymous mount namespaces will have originatorID == 0. Some
+	// anonymous mount namespaces may have originatorID == 0 (such as "fresh"
+	// trees created using fsmount(2)).
+	originatorID uint64
+
+	// Poller is notified on every mount namespace change (mount, unmount,
+	// remount, move). Used by /proc/[pid]/mounts and /proc/[pid]/mountinfo
+	// to support poll().
+	Poller DynamicBytesPoller
 }
 
 // Namespace is the namespace interface.
 type Namespace interface {
 	Type() string
 	Destroy(ctx context.Context)
+	UserNamespace() *auth.UserNamespace
+}
+
+// newMountNamespace initializes a new mount namespace.
+// This method is not intended to be used directly; instead, use one of the
+// NewMountNamespace*() methods, which will set up the ns root as well.
+func (vfs *VirtualFilesystem) newMountNamespace(owner *auth.UserNamespace, anon bool) *MountNamespace {
+	return &MountNamespace{
+		ID:          vfs.lastMountNamespaceID.Add(1),
+		vfs:         vfs,
+		Owner:       owner,
+		mountpoints: make(map[*Dentry]uint32),
+		anon:        anon,
+	}
 }
 
 // NewMountNamespace returns a new mount namespace with a root filesystem
@@ -86,7 +124,7 @@ func (vfs *VirtualFilesystem) NewMountNamespace(
 	if err != nil {
 		return nil, err
 	}
-	return vfs.NewMountNamespaceFrom(ctx, creds, fs, root, opts, nsfs), nil
+	return vfs.NewMountNamespaceFrom(ctx, creds, fs, root, opts, nsfs, false /* anon */), nil
 }
 
 type namespaceDefaultRefs struct {
@@ -112,11 +150,9 @@ func (vfs *VirtualFilesystem) NewMountNamespaceFrom(
 	root *Dentry,
 	opts *MountOptions,
 	nsfs NamespaceInodeGetter,
+	anon bool,
 ) *MountNamespace {
-	mntns := &MountNamespace{
-		Owner:       creds.UserNamespace,
-		mountpoints: make(map[*Dentry]uint32),
-	}
+	mntns := vfs.newMountNamespace(creds.UserNamespace, anon)
 	if nsfs == nil {
 		refs := &namespaceDefaultRefs{destroy: mntns.Destroy}
 		refs.InitRefs()
@@ -164,11 +200,7 @@ func (vfs *VirtualFilesystem) CloneMountNamespace(
 	cwd *VirtualDentry,
 	nsfs NamespaceInodeGetter,
 ) (*MountNamespace, error) {
-	newns := &MountNamespace{
-		Owner:       uns,
-		mountpoints: make(map[*Dentry]uint32),
-	}
-
+	newns := vfs.newMountNamespace(uns, false)
 	newns.Refs = nsfs.GetNamespaceInode(ctx, newns)
 	vfs.lockMounts()
 	defer vfs.unlockMounts(ctx)
@@ -194,19 +226,99 @@ func (vfs *VirtualFilesystem) CloneMountNamespace(
 	return newns, nil
 }
 
+// CloneTreeToAnonNS implements open_tree(2)'s OPEN_TREE_CLONE. It makes a copy of the existing
+// mount tree at fromVd, placing it at the root of a new anonymous mount namespace.
+func (vfs *VirtualFilesystem) CloneTreeToAnonNS(
+	ctx context.Context,
+	taskMountNs *MountNamespace,
+	fromVd VirtualDentry,
+	nsfs NamespaceInodeGetter,
+	recursive bool,
+) (*MountNamespace, error) {
+	newNs := vfs.newMountNamespace(taskMountNs.Owner, true)
+	newNs.Refs = nsfs.GetNamespaceInode(ctx, newNs)
+	newNsCleanup := cleanup.Make(func() {
+		newNs.DecRef(ctx)
+	})
+	defer newNsCleanup.Clean()
+
+	fromMnt := fromVd.mount
+
+	vfs.lockMounts()
+	defer vfs.unlockMounts(ctx)
+
+	// Keep track of the originator of this anon ns for later permission checking.
+	if fromMnt.ns != nil {
+		if fromMnt.ns.anon {
+			newNs.originatorID = fromMnt.ns.originatorID
+		} else {
+			newNs.originatorID = fromMnt.ns.ID
+		}
+	}
+
+	// Sanity checks
+
+	// TODO(b/305893463): When MS_UNBINDABLE is added,
+	// MS_UNBINDABLE mounts should be rejected here.
+
+	fsName := fromMnt.Filesystem().FilesystemType().Name()
+	// fromMnt must not have been detached from its mount tree (e.g. via
+	// umount(MNT_DETACH)). Note that fromMnt.ns is not cleared on detach,
+	// only fromMnt.umounted is set, so this must be checked independently
+	// of the namespace-membership check below.
+	if fromMnt.umounted {
+		return nil, linuxerr.EINVAL
+	}
+	// fromMnt must be either:
+	// - In the same mount ns as the current task
+	// - In an appropriate anonymous mount namespace
+	// nsfs mounts are exempted from these requirements.
+	// TODO(b/513023394): when pidfd-fs is implemented, it will also be exempted.
+	if fromMnt.ns != taskMountNs && (fromMnt.ns == nil || !fromMnt.ns.anonCanBeOperatedOn(taskMountNs)) && fsName != nsfsName {
+		return nil, linuxerr.EINVAL
+	}
+
+	if !recursive && vfs.mountHasLockedChildren(fromMnt, fromVd) {
+		return nil, linuxerr.EINVAL
+	}
+
+	var newRoot *Mount
+	var err error
+	if recursive {
+		newRoot, err = vfs.cloneMountTree(ctx, fromMnt, fromVd.dentry, 0, nil)
+	} else {
+		newRoot, err = vfs.cloneMount(fromMnt, fromVd.dentry, nil, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+	newNs.root = newRoot
+	newNs.root.ns = newNs
+	vfs.commitChildren(ctx, newRoot)
+	newNsCleanup.Release()
+	return newNs, nil
+}
+
 // Destroy implements nsfs.Namespace.Destroy.
 func (mntns *MountNamespace) Destroy(ctx context.Context) {
-	vfs := mntns.root.fs.VirtualFilesystem()
+	vfs := mntns.vfs
 	vfs.lockMounts()
-	vfs.umountTreeLocked(mntns.root, &umountRecursiveOptions{
-		disconnectHierarchy: true,
-	})
+	if mntns.root != nil {
+		vfs.umountTreeLocked(mntns.root, &umountRecursiveOptions{
+			disconnectHierarchy: true,
+		})
+	}
 	vfs.unlockMounts(ctx)
 }
 
 // Type implements nsfs.Namespace.Type.
 func (mntns *MountNamespace) Type() string {
 	return "mnt"
+}
+
+// UserNamespace implements nsfs.Namespace.UserNamespace.
+func (mntns *MountNamespace) UserNamespace() *auth.UserNamespace {
+	return mntns.Owner
 }
 
 // IncRef increments mntns' refcount.
@@ -224,9 +336,19 @@ func (mntns *MountNamespace) TryIncRef() bool {
 	return mntns.Refs.TryIncRef()
 }
 
+// Anon returns whether the namespace is anonymous or not.
+func (mntns *MountNamespace) Anon() bool {
+	return mntns.anon
+}
+
 // Root returns mntns' root. If the root is over-mounted, it returns the top
 // mount.
+// May return an empty virtual dentry if mntns is an anonymous mount namespace and its root
+// has been moved to another mountpoint.
 func (mntns *MountNamespace) Root(ctx context.Context) VirtualDentry {
+	if mntns.root == nil {
+		return VirtualDentry{}
+	}
 	vfs := mntns.root.fs.VirtualFilesystem()
 	vd := VirtualDentry{
 		mount:  mntns.root,
@@ -248,16 +370,40 @@ func (mntns *MountNamespace) Root(ctx context.Context) VirtualDentry {
 }
 
 func (mntns *MountNamespace) checkMountCount(ctx context.Context, mnt *Mount) error {
-	if mntns.mounts > MountMax {
+	mountMax := uint64(mnt.vfs.MountMax.Load())
+	cur := uint64(mntns.mounts)
+	if cur > mountMax {
 		return linuxerr.ENOSPC
 	}
-	if mntns.mounts+mntns.pending > MountMax {
+	pending := uint64(mntns.pending)
+	if cur+pending > mountMax {
 		return linuxerr.ENOSPC
 	}
 	mnts := mnt.countSubmountsLocked()
-	if mntns.mounts+mntns.pending+mnts > MountMax {
+	if cur+pending+uint64(mnts) > mountMax {
 		return linuxerr.ENOSPC
 	}
 	mntns.pending += mnts
 	return nil
+}
+
+// anonCanBeOperatedOn checks whether the mount namespace is both anonymous
+// and accessible by the mount namespace `by`.
+//
+// It is analogous to fs/namespace.c:check_anonymous_mnt() in Linux.
+func (mntns *MountNamespace) anonCanBeOperatedOn(by *MountNamespace) bool {
+	if !mntns.anon {
+		return false
+	}
+
+	return mntns.originatorID == 0 || mntns.originatorID == by.ID
+}
+
+// notify notifies poll waiters of a mount namespace change.
+// Analogous to Linux's touch_mnt_namespace().
+func (mntns *MountNamespace) notify() {
+	if mntns == nil {
+		return
+	}
+	mntns.Poller.Notify()
 }

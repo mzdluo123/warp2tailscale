@@ -22,9 +22,15 @@ import (
 	"runtime"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
+
+// syscallStubMessageOffset is the offset of the stub message in the syscall
+// thread message. It is passed to the stub in a register, since the page size
+// is only known at runtime on arm64.
+var syscallStubMessageOffset = uintptr(hostarch.PageSize)
 
 func (t *syscallThread) detach() {
 	p := t.thread
@@ -37,6 +43,7 @@ func (t *syscallThread) detach() {
 	regs.Sp = 0
 	regs.Regs[12] = uint64(t.stubAddr)
 	regs.Regs[13] = uint64(t.sentryMessage.state + 1)
+	regs.Regs[19] = uint64(t.stubAddr + syscallStubMessageOffset)
 	if t.seccompNotify != nil {
 		regs.Regs[9] = _RUN_SECCOMP_LOOP
 	} else {

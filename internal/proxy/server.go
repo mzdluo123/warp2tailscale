@@ -24,15 +24,28 @@ import (
 const handshakeTimeout = 15 * time.Second
 
 type Dial func(context.Context, netip.AddrPort) (net.Conn, error)
+
+// Server holds per-device Brutal accounting and must not be copied after first use.
 type Server struct {
-	DialTCP, DialUDP          Dial
-	Ready                     func() bool
-	ListenPacket              func(string, string) (net.PacketConn, error)
-	PeerID                    func(context.Context, netip.AddrPort) string
-	MaxMbps                   float64
+	DialTCP, DialUDP Dial
+	// DNS answers a wire query, such as exit.Resolver.Exchange. When nil,
+	// each lookup opens its own TCP connection to 1.1.1.1 through DialTCP.
+	DNS          func(context.Context, []byte) ([]byte, error)
+	Ready        func() bool
+	ListenPacket func(string, string) (net.PacketConn, error)
+	PeerID       func(context.Context, netip.AddrPort) string
+	MaxMbps      float64 // per requested rate; 0 means 1,000,000
+	// MaxMbpsPerPeer caps the sum of one device's distinct active Brutal
+	// rates; 0 uses the effective MaxMbps. MaxBrutalGroupsPerPeer caps how many
+	// distinct rates it may hold; 0 uses DefaultMaxBrutalGroups.
+	MaxMbpsPerPeer            float64
+	MaxBrutalGroupsPerPeer    int
 	Gain                      int
-	IdleTimeout               time.Duration
+	IdleTimeout               time.Duration // SOCKS5 UDP association
+	TCPIdleTimeout            time.Duration // relayed TCP; 0 uses exit.DefaultTCPIdleTimeout
 	DNSOnly, BlockQUIC, Quiet bool
+
+	brutal brutalLedger
 }
 
 // Serve owns l and waits for every accepted flow during shutdown.
@@ -84,6 +97,14 @@ type session struct {
 	*peekConn
 	src      netip.AddrPort
 	protocol string
+	release  func() // returns this connection's Brutal reservation
+}
+
+func (f *session) releaseBrutal() {
+	if f.release != nil {
+		f.release()
+		f.release = nil
+	}
 }
 
 func (s *Server) handle(ctx context.Context, c net.Conn) {
@@ -98,6 +119,7 @@ func (s *Server) handle(ctx context.Context, c net.Conn) {
 		return
 	}
 	f := &session{Server: s, peekConn: &peekConn{c, reader}, src: src, protocol: "HTTP"}
+	defer f.releaseBrutal()
 	if first[0] == 5 {
 		f.protocol = "SOCKS5"
 		f.socks(ctx)
@@ -145,6 +167,7 @@ func parseSpeed(password string, limit float64, gain int) (int64, int, error) {
 	return int64(math.Round(mbps * 125000)), gain, nil
 }
 func (f *session) selectCongestionControl(ctx context.Context, user, password string) error {
+	f.releaseBrutal()
 	if (user != "speed" && user != "speed-redundant" && user != "speed-repair") || strings.EqualFold(password, "bbr") {
 		if ep, ok := f.Conn.(interface{ SetCongestionControl(string) error }); ok {
 			return ep.SetCongestionControl("bbr")
@@ -170,6 +193,24 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
 	if peer == "" {
 		peer = f.src.Addr().String()
 	}
+	limit := f.MaxMbpsPerPeer
+	if limit == 0 {
+		limit = f.MaxMbps
+	}
+	if limit == 0 {
+		limit = 1e6
+	}
+	groups := f.MaxBrutalGroupsPerPeer
+	if groups == 0 {
+		groups = DefaultMaxBrutalGroups
+	}
+	release, err := f.brutal.acquire(peer, rate, int64(math.Round(limit*125000)), groups)
+	if err != nil {
+		if !f.Quiet {
+			log.Printf("proxy=%s src=%s peer=%s brutal_bytes_per_second=%d: %v", f.protocol, f.src, peer, rate, err)
+		}
+		return err
+	}
 	key := fmt.Sprintf("%s#speed=%d", peer, rate)
 	if user == "speed-repair" {
 		conn, ok := f.Conn.(interface {
@@ -190,10 +231,15 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
 	} else {
 		err = ep.SetBrutal(key, rate, gain)
 	}
-	if err == nil && !f.Quiet {
+	if err != nil {
+		release()
+		return err
+	}
+	f.release = release
+	if !f.Quiet {
 		log.Printf("proxy=%s src=%s brutal_bytes_per_second=%d gain_tenths=%d data_copies=%t policy=%s", f.protocol, f.src, rate, gain, user != "speed", user)
 	}
-	return err
+	return nil
 }
 func (f *session) logOpen(c net.Conn, dst netip.AddrPort) {
 	if !f.Quiet {
@@ -203,7 +249,7 @@ func (f *session) logOpen(c net.Conn, dst netip.AddrPort) {
 }
 func (f *session) tunnel(ctx context.Context, client, c net.Conn, dst netip.AddrPort) {
 	f.logOpen(c, dst)
-	up, down := exit.Relay(ctx, client, c)
+	up, down := exit.Relay(ctx, client, c, f.TCPIdleTimeout)
 	if !f.Quiet {
 		metrics.TCP(f.Conn, f.src, dst, up, down)
 	}

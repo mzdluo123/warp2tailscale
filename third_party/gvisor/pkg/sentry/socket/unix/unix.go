@@ -69,6 +69,10 @@ type Socket struct {
 
 var _ = socket.Socket(&Socket{})
 
+func isAbstract(path string) bool {
+	return len(path) == 0 || path[0] == 0
+}
+
 // NewSockfsFile creates a new socket file in the global sockfs mount and
 // returns a corresponding file description.
 func NewSockfsFile(t *kernel.Task, ep transport.Endpoint, stype linux.SockType) (*vfs.FileDescription, *syserr.Error) {
@@ -106,6 +110,7 @@ func NewFileDescription(ep transport.Endpoint, stype linux.SockType, flags uint3
 		DenyPRead:         true,
 		DenyPWrite:        true,
 		UseDentryMetadata: true,
+		SpecialFile:       true,
 	}); err != nil {
 		return nil, err
 	}
@@ -224,7 +229,7 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 	}
 
 	// If path is empty, the socket is autobound to an abstract address.
-	if len(p) == 0 || p[0] == 0 {
+	if isAbstract(p) {
 		// Abstract socket. See net/unix/af_unix.c:unix_bind_abstract().
 		asn := s.namespace.AbstractSockets()
 		p, err := asn.Bind(t, p, bep, s)
@@ -469,8 +474,8 @@ func extractPath(sockaddr []byte) (string, *syserr.Error) {
 
 	// The address is trimmed by GetAddress.
 	p := addr.Addr
-	if len(p) > 0 && p[len(p)-1] == '/' {
-		// Weird, they tried to bind '/a/b/c/'?
+	if !isAbstract(p) && p[len(p)-1] == '/' {
+		// Weird, they tried to bind '/a/b/c/' on a filesystem socket?
 		return "", syserr.ErrIsDir
 	}
 
@@ -578,7 +583,7 @@ func (s *Socket) extractEndpoint(t *kernel.Task, sockaddr []byte) (transport.Bou
 	}
 
 	// Is it abstract?
-	if path[0] == 0 {
+	if isAbstract(path) {
 		ep := s.namespace.AbstractSockets().BoundEndpoint(path[1:])
 		if ep == nil {
 			// No socket found.
@@ -630,7 +635,7 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 		// Linux for abstract sockets returns ErrConnectionRefused
 		// instead of ErrWrongProtocolForSocket.
 		path, _ := extractPath(sockaddr)
-		if len(path) > 0 && path[0] == 0 {
+		if isAbstract(path) {
 			err = syserr.ErrConnectionRefused
 		}
 	}
@@ -800,11 +805,16 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 		}
 	}()
 
-	// If MSG_TRUNC is set with a zero byte destination then we still need
-	// to read the message and discard it, or in the case where MSG_PEEK is
-	// set, leave it be. In both cases the full message length must be
-	// returned.
-	if trunc && dst.Addrs.NumBytes() == 0 {
+	// A receive with a zero byte destination still interacts with the
+	// message queue. If the queue is empty, it blocks or returns
+	// EWOULDBLOCK as usual. On packet sockets, it dequeues the next
+	// message and returns its control messages; the payload is discarded.
+	// If MSG_PEEK is set, the message is left queued instead. On stream
+	// sockets, no payload is consumed, but the control messages at the
+	// current read position are returned (and consumed, unless peeking).
+	// With MSG_TRUNC, packet sockets return the full message length
+	// instead of 0.
+	if dst.Addrs.NumBytes() == 0 {
 		doRead = func() (int64, error) {
 			err := r.Truncate()
 			// Always return zero for bytes read since the destination size is

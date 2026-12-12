@@ -1,0 +1,650 @@
+diff --git a/http3/client_test.go b/http3/client_test.go
+index fedf2874fd683ba38a7ee6abbc188c8d6fb8cfa6..a5ce4fab03ed176a3bb34c1bbf3bd6c732402522 100644
+--- a/http3/client_test.go
++++ b/http3/client_test.go
+@@ -399,6 +399,52 @@ func testClientExtendedConnect(t *testing.T, enabled bool) {
+ 	}
+ }
+ 
++func TestClientExtendedConnectIgnoringSetting(t *testing.T) {
++	clientConn, serverConn := newConnPair(t)
++
++	cc := (&Transport{}).NewClientConn(clientConn)
++	settingsStr, err := serverConn.OpenUniStream()
++	require.NoError(t, err)
++	_, err = settingsStr.Write((&settingsFrame{}).Append(quicvarint.Append(nil, streamTypeControlStream)))
++	require.NoError(t, err)
++	select {
++	case <-cc.ReceivedSettings():
++	case <-time.After(time.Second):
++		t.Fatal("timeout waiting for settings")
++	}
++	require.False(t, cc.Settings().EnableExtendedConnect)
++
++	newReq := func() *http.Request {
++		req, err := http.NewRequest(http.MethodConnect, "https://quic-go.net/masque", nil)
++		require.NoError(t, err)
++		req.Proto = "cf-connect-ip"
++		return req
++	}
++	str, err := cc.OpenRequestStream(context.Background())
++	require.NoError(t, err)
++	require.EqualError(t, str.SendRequestHeader(newReq()), "http3: server didn't enable Extended CONNECT")
++
++	str, err = cc.OpenRequestStream(context.Background())
++	require.NoError(t, err)
++	require.NoError(t, str.SendRequestHeaderIgnoringExtendedConnectSetting(newReq()))
++	require.EqualError(t, str.SendRequestHeaderIgnoringExtendedConnectSetting(newReq()), "http3: invalid duplicate use of RequestStream.SendRequestHeader")
++
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	for {
++		serverStr, err := serverConn.AcceptStream(ctx)
++		require.NoError(t, err)
++		if serverStr.StreamID() != str.StreamID() {
++			continue
++		}
++		fp := &frameParser{r: serverStr}
++		f, err := fp.ParseNext(nil)
++		require.NoError(t, err)
++		require.IsType(t, &headersFrame{}, f)
++		return
++	}
++}
++
+ func TestClientExtendedConnectCancelBeforeSettings(t *testing.T) {
+ 	clientConn, _ := newConnPair(t)
+ 
+diff --git a/http3/conn.go b/http3/conn.go
+index a71598a877b1789b343c7b20c3cc58c4d20e6c2b..85b5f400f100d352f77fcc1b3dd5f1689db46d8a 100644
+--- a/http3/conn.go
++++ b/http3/conn.go
+@@ -9,6 +9,7 @@ import (
+ 	"maps"
+ 	"net"
+ 	"net/http"
++	"os"
+ 	"sync"
+ 	"sync/atomic"
+ 
+@@ -33,6 +34,7 @@ type rawConn struct {
+ 	logger *slog.Logger
+ 
+ 	enableDatagrams bool
++	useDatagramRing bool
+ 
+ 	decoder             *qpack.Decoder
+ 	maxFieldSectionSize int // the SETTINGS_MAX_FIELD_SECTION_SIZE we send
+@@ -68,6 +70,7 @@ func newRawConn(
+ 		conn:                quicConn,
+ 		logger:              logger,
+ 		enableDatagrams:     enableDatagrams,
++		useDatagramRing:     enableDatagrams && os.Getenv("QUIC_GO_HTTP3_DATAGRAM_RING") == "true",
+ 		decoder:             qpack.NewDecoder(),
+ 		maxFieldSectionSize: maxFieldSectionSize,
+ 		receivedSettings:    make(chan struct{}),
+@@ -176,9 +179,12 @@ func (c *rawConn) openControlStream(settings *settingsFrame) (*quic.SendStream,
+ }
+ 
+ func (c *rawConn) TrackStream(str *quic.Stream) *stateTrackingStream {
+-	hstr := newStateTrackingStream(str, c, func(b []byte) error { return c.sendDatagram(str.StreamID(), b) })
++	hstr := newStateTrackingStream(str, c, func(prefix, b []byte) error {
++		return c.sendDatagram(str.StreamID(), prefix, b)
++	})
+ 
+ 	c.streamMx.Lock()
++	hstr.useRing = c.useDatagramRing
+ 	c.streams[str.StreamID()] = hstr
+ 	c.streamMx.Unlock()
+ 	return hstr
+@@ -338,22 +344,21 @@ func (c *rawConn) handleControlStream(str *quic.ReceiveStream) {
+ 	c.controlStrHandler(str, fp)
+ }
+ 
+-func (c *rawConn) sendDatagram(streamID quic.StreamID, b []byte) error {
+-	// TODO: this creates a lot of garbage and an additional copy
+-	data := make([]byte, 0, len(b)+8)
++func (c *rawConn) sendDatagram(streamID quic.StreamID, prefix, b []byte) error {
+ 	quarterStreamID := uint64(streamID / 4)
+-	data = quicvarint.Append(data, uint64(streamID/4))
+-	data = append(data, b...)
++	var buf [8]byte
++	header := quicvarint.Append(buf[:0], quarterStreamID)
+ 	if c.qlogger != nil {
++		payloadLen := len(prefix) + len(b)
+ 		c.qlogger.RecordEvent(qlog.DatagramCreated{
+ 			QuarterStreamID: quarterStreamID,
+ 			Raw: qlog.RawInfo{
+-				Length:        len(data),
+-				PayloadLength: len(b),
++				Length:        len(header) + payloadLen,
++				PayloadLength: payloadLen,
+ 			},
+ 		})
+ 	}
+-	return c.conn.SendDatagram(data)
++	return c.conn.SendDatagramParts(header, prefix, b)
+ }
+ 
+ func (c *rawConn) receiveDatagrams() error {
+diff --git a/http3/conn_test.go b/http3/conn_test.go
+index eb12e6d6d6f84dff8ea75463f52a687e279fb838..663e746ffb0528df38775e52cbd551fe545e2735 100644
+--- a/http3/conn_test.go
++++ b/http3/conn_test.go
+@@ -422,7 +422,8 @@ func TestConnSendAndReceiveDatagram(t *testing.T) {
+ 	require.Equal(t, []byte("bar"), data)
+ 
+ 	// now send a datagram
+-	require.NoError(t, datagramStr.SendDatagram([]byte("foobaz")))
++	request := &RequestStream{str: &Stream{datagramStream: datagramStr}}
++	require.NoError(t, request.SendDatagram([]byte("foobaz")))
+ 
+ 	expected := quicvarint.Append([]byte{}, strID/4)
+ 	expected = append(expected, []byte("foobaz")...)
+@@ -441,6 +442,23 @@ func TestConnSendAndReceiveDatagram(t *testing.T) {
+ 	data, err = serverConn.ReceiveDatagram(ctx)
+ 	require.NoError(t, err)
+ 	require.Equal(t, expected, data)
++
++	// The prefix is part of the HTTP Datagram payload, after the quarter stream ID.
++	require.NoError(t, request.SendDatagramWithPrefix([]byte{0}, []byte("payload")))
++	expected = append(quicvarint.Append(nil, strID/4), 0)
++	expected = append(expected, "payload"...)
++	data, err = serverConn.ReceiveDatagram(ctx)
++	require.NoError(t, err)
++	require.Equal(t, expected, data)
++	require.Equal(t,
++		[]qlogwriter.Event{
++			qlog.DatagramCreated{
++				QuarterStreamID: strID / 4,
++				Raw:             qlog.RawInfo{PayloadLength: 8, Length: len(expected)},
++			},
++		},
++		eventRecorder.Events(qlog.DatagramCreated{}),
++	)
+ }
+ 
+ func TestConnDatagramFailures(t *testing.T) {
+diff --git a/http3/mock_datagram_stream_test.go b/http3/mock_datagram_stream_test.go
+index 76ae8a5b8f845023cc44c551e83f5cc33e029c25..953883904a4eef11ae67f5b0e132eec51190bd08 100644
+--- a/http3/mock_datagram_stream_test.go
++++ b/http3/mock_datagram_stream_test.go
+@@ -306,40 +306,40 @@ func (c *MockDatagramStreamReceiveDatagramCall) DoAndReturn(f func(context.Conte
+ 	return c
+ }
+ 
+-// SendDatagram mocks base method.
+-func (m *MockDatagramStream) SendDatagram(b []byte) error {
++// SendDatagramWithPrefix mocks base method.
++func (m *MockDatagramStream) SendDatagramWithPrefix(prefix, b []byte) error {
+ 	m.ctrl.T.Helper()
+-	ret := m.ctrl.Call(m, "SendDatagram", b)
++	ret := m.ctrl.Call(m, "SendDatagramWithPrefix", prefix, b)
+ 	ret0, _ := ret[0].(error)
+ 	return ret0
+ }
+ 
+-// SendDatagram indicates an expected call of SendDatagram.
+-func (mr *MockDatagramStreamMockRecorder) SendDatagram(b any) *MockDatagramStreamSendDatagramCall {
++// SendDatagramWithPrefix indicates an expected call of SendDatagramWithPrefix.
++func (mr *MockDatagramStreamMockRecorder) SendDatagramWithPrefix(prefix, b any) *MockDatagramStreamSendDatagramWithPrefixCall {
+ 	mr.mock.ctrl.T.Helper()
+-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendDatagram", reflect.TypeOf((*MockDatagramStream)(nil).SendDatagram), b)
+-	return &MockDatagramStreamSendDatagramCall{Call: call}
++	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SendDatagramWithPrefix", reflect.TypeOf((*MockDatagramStream)(nil).SendDatagramWithPrefix), prefix, b)
++	return &MockDatagramStreamSendDatagramWithPrefixCall{Call: call}
+ }
+ 
+-// MockDatagramStreamSendDatagramCall wrap *gomock.Call
+-type MockDatagramStreamSendDatagramCall struct {
++// MockDatagramStreamSendDatagramWithPrefixCall wrap *gomock.Call
++type MockDatagramStreamSendDatagramWithPrefixCall struct {
+ 	*gomock.Call
+ }
+ 
+ // Return rewrite *gomock.Call.Return
+-func (c *MockDatagramStreamSendDatagramCall) Return(arg0 error) *MockDatagramStreamSendDatagramCall {
++func (c *MockDatagramStreamSendDatagramWithPrefixCall) Return(arg0 error) *MockDatagramStreamSendDatagramWithPrefixCall {
+ 	c.Call = c.Call.Return(arg0)
+ 	return c
+ }
+ 
+ // Do rewrite *gomock.Call.Do
+-func (c *MockDatagramStreamSendDatagramCall) Do(f func([]byte) error) *MockDatagramStreamSendDatagramCall {
++func (c *MockDatagramStreamSendDatagramWithPrefixCall) Do(f func([]byte, []byte) error) *MockDatagramStreamSendDatagramWithPrefixCall {
+ 	c.Call = c.Call.Do(f)
+ 	return c
+ }
+ 
+ // DoAndReturn rewrite *gomock.Call.DoAndReturn
+-func (c *MockDatagramStreamSendDatagramCall) DoAndReturn(f func([]byte) error) *MockDatagramStreamSendDatagramCall {
++func (c *MockDatagramStreamSendDatagramWithPrefixCall) DoAndReturn(f func([]byte, []byte) error) *MockDatagramStreamSendDatagramWithPrefixCall {
+ 	c.Call = c.Call.DoAndReturn(f)
+ 	return c
+ }
+diff --git a/http3/state_tracking_stream.go b/http3/state_tracking_stream.go
+index 67075d610d46834ef47fe16514cc22a9da531558..7632b01dfc44fa10777f2f20c32f6801d11c7516 100644
+--- a/http3/state_tracking_stream.go
++++ b/http3/state_tracking_stream.go
+@@ -7,6 +7,7 @@ import (
+ 	"sync"
+ 
+ 	"github.com/quic-go/quic-go"
++	"github.com/quic-go/quic-go/internal/utils/ringbuffer"
+ )
+ 
+ const streamDatagramQueueLen = 32
+@@ -21,9 +22,11 @@ const streamDatagramQueueLen = 32
+ type stateTrackingStream struct {
+ 	*quic.Stream
+ 
+-	sendDatagram func([]byte) error
++	sendDatagram func(prefix, b []byte) error
+ 	hasData      chan struct{}
+-	queue        [][]byte // TODO: use a ring buffer
++	queue        [][]byte
++	useRing      bool
++	ring         *ringbuffer.RingBuffer[[]byte]
+ 
+ 	mx                sync.Mutex
+ 	sendStreamDone    bool
+@@ -39,7 +42,7 @@ type streamClearer interface {
+ 	clearStream(quic.StreamID)
+ }
+ 
+-func newStateTrackingStream(s *quic.Stream, clearer streamClearer, sendDatagram func([]byte) error) *stateTrackingStream {
++func newStateTrackingStream(s *quic.Stream, clearer streamClearer, sendDatagram func(prefix, b []byte) error) *stateTrackingStream {
+ 	t := &stateTrackingStream{
+ 		Stream:       s,
+ 		clearer:      clearer,
+@@ -120,11 +123,11 @@ func (s *stateTrackingStream) Read(b []byte) (int, error) {
+ 	return n, err
+ }
+ 
+-func (s *stateTrackingStream) SendDatagram(b []byte) error {
++func (s *stateTrackingStream) SendDatagramWithPrefix(prefix, b []byte) error {
+ 	if err := context.Cause(s.Context()); err != nil {
+ 		return err
+ 	}
+-	return s.sendDatagram(b)
++	return s.sendDatagram(prefix, b)
+ }
+ 
+ func (s *stateTrackingStream) signalHasDatagram() {
+@@ -138,8 +141,11 @@ func (s *stateTrackingStream) signalHasDatagram() {
+ func (s *stateTrackingStream) RejectDatagrams() {
+ 	s.mx.Lock()
+ 	s.datagramsRejected = true
+-	rcvdDatagram := len(s.queue) > 0
++	rcvdDatagram := len(s.queue) > 0 || (s.ring != nil && !s.ring.Empty())
+ 	s.queue = nil
++	if s.ring != nil {
++		s.ring.Clear()
++	}
+ 	s.mx.Unlock()
+ 
+ 	if rcvdDatagram {
+@@ -173,10 +179,21 @@ func (s *stateTrackingStream) enqueueDatagram(data []byte) {
+ 	if s.recvErr != nil {
+ 		return
+ 	}
+-	if len(s.queue) >= streamDatagramQueueLen {
+-		return
++	if s.useRing {
++		if s.ring == nil {
++			s.ring = new(ringbuffer.RingBuffer[[]byte])
++			s.ring.Init(streamDatagramQueueLen)
++		}
++		if s.ring.Len() == streamDatagramQueueLen {
++			return
++		}
++		s.ring.PushBack(data)
++	} else {
++		if len(s.queue) == streamDatagramQueueLen {
++			return
++		}
++		s.queue = append(s.queue, data)
+ 	}
+-	s.queue = append(s.queue, data)
+ 	s.signalHasDatagram()
+ }
+ 
+@@ -186,6 +203,11 @@ func (s *stateTrackingStream) ReceiveDatagram(ctx context.Context) ([]byte, erro
+ 	}
+ start:
+ 	s.mx.Lock()
++	if s.ring != nil && !s.ring.Empty() {
++		data := s.ring.PopFront()
++		s.mx.Unlock()
++		return data, nil
++	}
+ 	if len(s.queue) > 0 {
+ 		data := s.queue[0]
+ 		s.queue = s.queue[1:]
+diff --git a/http3/state_tracking_stream_test.go b/http3/state_tracking_stream_test.go
+index bc7f4fea9adce624fbb5a29d86db6c3054407117..7b7fb7b50e65e57ea1b044865b76d17adcf1e449 100644
+--- a/http3/state_tracking_stream_test.go
++++ b/http3/state_tracking_stream_test.go
+@@ -52,7 +52,7 @@ func checkDatagramReceiveError(t *testing.T, str *stateTrackingStream, expectedE
+ 
+ func checkDatagramSend(t *testing.T, str *stateTrackingStream) {
+ 	t.Helper()
+-	require.NoError(t, str.SendDatagram([]byte("test")))
++	require.NoError(t, str.SendDatagramWithPrefix(nil, []byte("test")))
+ }
+ 
+ type mockStreamClearer struct {
+@@ -76,7 +76,7 @@ func testStateTrackingStreamRead(t *testing.T, reset bool) {
+ 	client, server := newStreamPair(t)
+ 
+ 	var clearer mockStreamClearer
+-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
++	str := newStateTrackingStream(client, &clearer, func([]byte, []byte) error { return nil })
+ 
+ 	// deadline errors are ignored
+ 	client.SetReadDeadline(time.Now())
+@@ -113,14 +113,14 @@ func testStateTrackingStreamRead(t *testing.T, reset bool) {
+ 	require.Nil(t, clearer.cleared)
+ 	checkDatagramReceiveError(t, str, expectedErr)
+ 	// the send side is still open
+-	require.NoError(t, str.SendDatagram([]byte("foo")))
++	require.NoError(t, str.SendDatagramWithPrefix(nil, []byte("foo")))
+ }
+ 
+ func TestStateTrackingStreamRemoteCancelation(t *testing.T) {
+ 	client, server := newStreamPair(t)
+ 
+ 	var clearer mockStreamClearer
+-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
++	str := newStateTrackingStream(client, &clearer, func([]byte, []byte) error { return nil })
+ 
+ 	_, err := str.Write([]byte("foo"))
+ 	require.NoError(t, err)
+@@ -146,21 +146,22 @@ func TestStateTrackingStreamRemoteCancelation(t *testing.T) {
+ 	}
+ 	expectedErr := &quic.StreamError{Remote: true, StreamID: server.StreamID(), ErrorCode: 123}
+ 	// SendDatagram fails as soon as the context is canceled, even if Write wasn't called
+-	require.ErrorIs(t, str.SendDatagram([]byte("test")), expectedErr)
++	require.ErrorIs(t, str.SendDatagramWithPrefix(nil, []byte("test")), expectedErr)
+ 	// closing the stream doesn't replace the peer's error
+ 	str.Close()
+-	require.ErrorIs(t, str.SendDatagram([]byte("test")), expectedErr)
++	require.ErrorIs(t, str.SendDatagramWithPrefix(nil, []byte("test")), expectedErr)
+ 	_, err = str.Write([]byte("bar"))
+ 	require.ErrorIs(t, err, expectedErr)
+ 	require.Nil(t, clearer.cleared)
+ 	checkDatagramReceive(t, str)
++	require.ErrorIs(t, str.SendDatagramWithPrefix(nil, []byte("test")), expectedErr)
+ }
+ 
+ func TestStateTrackingStreamLocalCancelation(t *testing.T) {
+ 	client, _ := newStreamPair(t)
+ 
+ 	var clearer mockStreamClearer
+-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
++	str := newStateTrackingStream(client, &clearer, func([]byte, []byte) error { return nil })
+ 
+ 	_, err := str.Write([]byte("foobar"))
+ 	require.NoError(t, err)
+@@ -171,21 +172,21 @@ func TestStateTrackingStreamLocalCancelation(t *testing.T) {
+ 	str.CancelWrite(1337)
+ 	require.Nil(t, clearer.cleared)
+ 	checkDatagramReceive(t, str)
+-	require.ErrorIs(t, str.SendDatagram([]byte("test")), &quic.StreamError{StreamID: client.StreamID(), ErrorCode: 1337})
++	require.ErrorIs(t, str.SendDatagramWithPrefix(nil, []byte("test")), &quic.StreamError{StreamID: client.StreamID(), ErrorCode: 1337})
+ }
+ 
+ func TestStateTrackingStreamClose(t *testing.T) {
+ 	client, _ := newStreamPair(t)
+ 
+ 	var clearer mockStreamClearer
+-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
++	str := newStateTrackingStream(client, &clearer, func([]byte, []byte) error { return nil })
+ 
+ 	require.Nil(t, clearer.cleared)
+ 	checkDatagramReceive(t, str)
+ 	checkDatagramSend(t, str)
+ 
+ 	require.NoError(t, client.Close())
+-	require.ErrorIs(t, str.SendDatagram([]byte("test")), quic.ErrStreamClosed)
++	require.ErrorIs(t, str.SendDatagramWithPrefix(nil, []byte("test")), quic.ErrStreamClosed)
+ 	checkDatagramReceive(t, str)
+ 	require.Nil(t, clearer.cleared)
+ }
+@@ -194,7 +195,7 @@ func TestStateTrackingStreamReceiveThenSend(t *testing.T) {
+ 	client, server := newStreamPair(t)
+ 
+ 	var clearer mockStreamClearer
+-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
++	str := newStateTrackingStream(client, &clearer, func([]byte, []byte) error { return nil })
+ 
+ 	_, err := server.Write([]byte("foobar"))
+ 	require.NoError(t, err)
+@@ -211,7 +212,7 @@ func TestStateTrackingStreamReceiveThenSend(t *testing.T) {
+ 	id := client.StreamID()
+ 	_, err = str.Write([]byte("bar"))
+ 	require.ErrorIs(t, err, &quic.StreamError{StreamID: id, ErrorCode: 123})
+-	require.ErrorIs(t, str.SendDatagram([]byte("test")), &quic.StreamError{StreamID: id, ErrorCode: 123})
++	require.ErrorIs(t, str.SendDatagramWithPrefix(nil, []byte("test")), &quic.StreamError{StreamID: id, ErrorCode: 123})
+ 
+ 	require.Equal(t, &id, clearer.cleared)
+ }
+@@ -220,7 +221,7 @@ func TestStateTrackingStreamSendThenReceive(t *testing.T) {
+ 	client, server := newStreamPair(t)
+ 
+ 	var clearer mockStreamClearer
+-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
++	str := newStateTrackingStream(client, &clearer, func([]byte, []byte) error { return nil })
+ 
+ 	server.CancelRead(1234)
+ 
+@@ -233,7 +234,7 @@ func TestStateTrackingStreamSendThenReceive(t *testing.T) {
+ 	expectedErr := &quic.StreamError{Remote: true, StreamID: id, ErrorCode: 1234}
+ 	require.ErrorIs(t, writeErr, expectedErr)
+ 	require.Nil(t, clearer.cleared)
+-	require.ErrorIs(t, str.SendDatagram([]byte("test")), expectedErr)
++	require.ErrorIs(t, str.SendDatagramWithPrefix(nil, []byte("test")), expectedErr)
+ 
+ 	_, err := server.Write([]byte("foobar"))
+ 	require.NoError(t, err)
+@@ -248,7 +249,7 @@ func TestStateTrackingStreamSendThenReceive(t *testing.T) {
+ 
+ func TestStateTrackingStreamRejectDatagrams(t *testing.T) {
+ 	client, server := newStreamPair(t)
+-	str := newStateTrackingStream(client, &mockStreamClearer{}, func([]byte) error { return nil })
++	str := newStateTrackingStream(client, &mockStreamClearer{}, func([]byte, []byte) error { return nil })
+ 	str.enqueueDatagram([]byte("foo"))
+ 	str.RejectDatagrams()
+ 	expectStreamReadReset(t, server, quic.StreamErrorCode(ErrCodeDatagramError))
+@@ -256,7 +257,7 @@ func TestStateTrackingStreamRejectDatagrams(t *testing.T) {
+ 
+ 	// datagrams received after the peer closed the stream are dropped
+ 	client, server = newStreamPair(t)
+-	str = newStateTrackingStream(client, &mockStreamClearer{}, func([]byte) error { return nil })
++	str = newStateTrackingStream(client, &mockStreamClearer{}, func([]byte, []byte) error { return nil })
+ 	require.NoError(t, server.Close())
+ 	_, err := client.Read([]byte{0})
+ 	require.ErrorIs(t, err, io.EOF)
+@@ -265,10 +266,22 @@ func TestStateTrackingStreamRejectDatagrams(t *testing.T) {
+ 	require.NoError(t, str.Context().Err())
+ }
+ 
++func TestStateTrackingStreamRejectDatagramsRing(t *testing.T) {
++	client, server := newStreamPair(t)
++	str := newStateTrackingStream(client, &mockStreamClearer{}, func([]byte, []byte) error { return nil })
++	str.useRing = true
++	str.enqueueDatagram([]byte("foo"))
++	require.NotNil(t, str.ring)
++	str.RejectDatagrams()
++	require.True(t, str.ring.Empty())
++	expectStreamReadReset(t, server, quic.StreamErrorCode(ErrCodeDatagramError))
++	expectStreamWriteReset(t, server, quic.StreamErrorCode(ErrCodeDatagramError))
++}
++
+ func TestDatagramReceiving(t *testing.T) {
+ 	client, _ := newStreamPair(t)
+ 
+-	str := newStateTrackingStream(client, nil, func(b []byte) error { return nil })
++	str := newStateTrackingStream(client, nil, func([]byte, []byte) error { return nil })
+ 	type result struct {
+ 		data []byte
+ 		err  error
+@@ -328,14 +341,72 @@ func TestDatagramSending(t *testing.T) {
+ 	errors := []error{nil, nil, assert.AnError}
+ 	client, _ := newStreamPair(t)
+ 
+-	str := newStateTrackingStream(client, nil, func(b []byte) error {
+-		sendQueue = append(sendQueue, b)
++	str := newStateTrackingStream(client, nil, func(prefix, b []byte) error {
++		sendQueue = append(sendQueue, append(prefix, b...))
+ 		err := errors[0]
+ 		errors = errors[1:]
+ 		return err
+ 	})
+-	require.NoError(t, str.SendDatagram([]byte("foo")))
+-	require.NoError(t, str.SendDatagram([]byte("bar")))
+-	require.ErrorIs(t, str.SendDatagram([]byte("baz")), assert.AnError)
+-	require.Equal(t, [][]byte{[]byte("foo"), []byte("bar"), []byte("baz")}, sendQueue)
++	require.NoError(t, str.SendDatagramWithPrefix(nil, []byte("foo")))
++	require.NoError(t, str.SendDatagramWithPrefix([]byte{0}, []byte("bar")))
++	require.ErrorIs(t, str.SendDatagramWithPrefix(nil, []byte("baz")), assert.AnError)
++	require.Equal(t, [][]byte{[]byte("foo"), []byte("\x00bar"), []byte("baz")}, sendQueue)
++}
++
++func TestReceivedDatagramRingWrapAndOverflow(t *testing.T) {
++	s := &stateTrackingStream{hasData: make(chan struct{}, 1), useRing: true}
++	for i := range streamDatagramQueueLen {
++		s.enqueueDatagram([]byte{byte(i)})
++	}
++	// Keep the ring full while both indices repeatedly wrap. The new arrival
++	// at capacity must be dropped without replacing an older datagram.
++	const steps = 3 * streamDatagramQueueLen
++	for i := range steps {
++		s.enqueueDatagram([]byte{255})
++		data, err := s.ReceiveDatagram(t.Context())
++		require.NoError(t, err)
++		require.Equal(t, []byte{byte(i)}, data)
++		s.enqueueDatagram([]byte{byte(i + streamDatagramQueueLen)})
++	}
++	s.closeReceive(io.EOF)
++	for i := range streamDatagramQueueLen {
++		data, err := s.ReceiveDatagram(t.Context())
++		require.NoError(t, err)
++		require.Equal(t, []byte{byte(steps + i)}, data)
++	}
++	_, err := s.ReceiveDatagram(t.Context())
++	require.ErrorIs(t, err, io.EOF)
++}
++
++func BenchmarkStreamDatagramQueue(b *testing.B) {
++	s := &stateTrackingStream{hasData: make(chan struct{}, 1), useRing: true}
++	payload := make([]byte, 1200)
++	for range streamDatagramQueueLen / 2 {
++		s.enqueueDatagram(payload)
++	}
++	ctx := b.Context()
++	b.ReportAllocs()
++	for b.Loop() {
++		s.enqueueDatagram(payload)
++		if _, err := s.ReceiveDatagram(ctx); err != nil {
++			b.Fatal(err)
++		}
++	}
++}
++
++func TestDatagramRingSelection(t *testing.T) {
++	client, _ := newStreamPair(t)
++	for _, tc := range []struct {
++		setting string
++		enabled bool
++		want    bool
++	}{{"", true, false}, {"false", true, false}, {"true", false, false}, {"true", true, true}} {
++		t.Setenv("QUIC_GO_HTTP3_DATAGRAM_RING", tc.setting)
++		conn := newRawConn(nil, tc.enabled, 0, func() {}, nil, nil, nil)
++		str := conn.TrackStream(client)
++		require.Equal(t, tc.want, str.useRing)
++		require.Nil(t, str.ring)
++		str.enqueueDatagram([]byte("datagram"))
++		require.Equal(t, tc.want, str.ring != nil)
++	}
+ }
+diff --git a/http3/stream.go b/http3/stream.go
+index 8120b25505e3df03a0989f7d5ab57d89f9161515..a531a80829dff586e4872e759641dc5b78f6e7c7 100644
+--- a/http3/stream.go
++++ b/http3/stream.go
+@@ -27,7 +27,7 @@ type datagramStream interface {
+ 	SetWriteDeadline(time.Time) error
+ 	SetPriority(urgency int8, incremental bool)
+ 	TryWriteAll([]byte) error
+-	SendDatagram(b []byte) error
++	SendDatagramWithPrefix(prefix, b []byte) error
+ 	ReceiveDatagram(ctx context.Context) ([]byte, error)
+ 
+ 	QUICStream() *quic.Stream
+@@ -424,11 +424,17 @@ func (s *Stream) QlogTrace() qlogwriter.Trace {
+ }
+ 
+ func (s *Stream) SendDatagram(b []byte) error {
++	return s.SendDatagramWithPrefix(nil, b)
++}
++
++// SendDatagramWithPrefix sends an HTTP Datagram containing prefix followed by b.
++// Neither slice is retained after the call returns.
++func (s *Stream) SendDatagramWithPrefix(prefix, b []byte) error {
+ 	s.addQlogProducer()
+ 	defer s.removeQlogProducer()
+ 
+ 	// TODO: reject if datagrams are not negotiated (yet)
+-	return maybeReplaceError(s.datagramStream.SendDatagram(b))
++	return maybeReplaceError(s.datagramStream.SendDatagramWithPrefix(prefix, b))
+ }
+ 
+ func (s *Stream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+@@ -459,6 +465,8 @@ type RequestStream struct {
+ 	requestedGzip bool
+ 	isConnect     bool
+ 	isHead        bool
++
++	ignoreExtendedConnectSetting bool
+ }
+ 
+ func newRequestStream(
+@@ -567,6 +575,12 @@ func (s *RequestStream) SendDatagram(b []byte) error {
+ 	return s.str.SendDatagram(b)
+ }
+ 
++// SendDatagramWithPrefix is like SendDatagram, but sends prefix followed by b.
++// Neither slice is retained after the call returns.
++func (s *RequestStream) SendDatagramWithPrefix(prefix, b []byte) error {
++	return s.str.SendDatagramWithPrefix(prefix, b)
++}
++
+ // ReceiveDatagram receives HTTP Datagrams (RFC 9297).
+ //
+ // It is only possible if HTTP Datagram support was enabled using [Transport.EnableDatagrams].
+@@ -593,12 +607,24 @@ func (s *RequestStream) SendRequestHeader(req *http.Request) error {
+ 	return s.sendRequestHeader(req)
+ }
+ 
++// SendRequestHeaderIgnoringExtendedConnectSetting is like SendRequestHeader,
++// but it sends an Extended CONNECT request without requiring the server's
++// SETTINGS to enable Extended CONNECT (RFC 8441, Section 3), and without
++// waiting for them. Some MASQUE servers accept Extended CONNECT without
++// advertising SETTINGS_ENABLE_CONNECT_PROTOCOL.
++func (s *RequestStream) SendRequestHeaderIgnoringExtendedConnectSetting(req *http.Request) error {
++	if !s.sentRequest {
++		s.ignoreExtendedConnectSetting = true
++	}
++	return s.SendRequestHeader(req)
++}
++
+ func (s *RequestStream) sendRequestHeader(req *http.Request) error {
+ 	if s.sentRequest {
+ 		return errors.New("http3: invalid duplicate use of RequestStream.SendRequestHeader")
+ 	}
+ 	// RFC 8441, Section 3 allows Extended CONNECT only once the server's SETTINGS enabled it.
+-	if isExtendedConnectRequest(req) {
++	if isExtendedConnectRequest(req) && !s.ignoreExtendedConnectSetting {
+ 		if err := s.conn.WaitForExtendedConnect(s.str.Context()); err != nil {
+ 			return maybeReplaceError(err)
+ 		}

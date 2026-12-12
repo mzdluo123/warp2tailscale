@@ -57,9 +57,15 @@ type PageTables struct {
 	// own the ranges that are shared with other Pagetables.
 	readOnlyShared bool
 
-	// largeAddressesEnabled indicates the Pagetables support addresess
+	// largeAddressesEnabled indicates the Pagetables support addresses
 	// larger than 48 bits.
 	largeAddressesEnabled bool
+}
+
+// PageSize returns the size of the memory mapped by a last-level page table
+// entry, i.e. the page size of the translation granule used by page tables.
+func PageSize() uintptr {
+	return pteSize
 }
 
 // Init initializes a set of PageTables.
@@ -308,7 +314,7 @@ func (*lookupVisitor) requiresSplit() bool { return false }
 //
 //go:nosplit
 func (p *PageTables) Lookup(addr hostarch.Addr, findFirst bool) (virtual hostarch.Addr, physical, size uintptr, opts MapOpts) {
-	mask := uintptr(hostarch.PageSize - 1)
+	mask := uintptr(pteSize - 1)
 	addr &^= hostarch.Addr(mask)
 	w := lookupWalker{
 		pageTables: p,
@@ -330,4 +336,18 @@ func (p *PageTables) Lookup(addr hostarch.Addr, findFirst bool) (virtual hostarc
 // It is usually used on the pagetables that are used as the upper
 func (p *PageTables) MarkReadOnlyShared() {
 	p.readOnlyShared = true
+}
+
+// PrefaultRootTable touches the root table page to be sure that its physical
+// page is mapped. The runtime allocator backs PTEs with plain Go heap pages
+// (new(PTEs), no mlock / MAP_POPULATE / memfile pinning), so Linux can
+// reclaim the root page under memory pressure. Touching it from sentry
+// context right before SwitchToUser guarantees the page is resident when
+// iret/sysret loads CR3, avoiding rare host page faults that have been
+// observed to manifest as vCPU bounce stalls (state=7, userExits stuck).
+//
+//go:nosplit
+//go:noinline
+func (p *PageTables) PrefaultRootTable() PTE {
+	return p.root[0]
 }

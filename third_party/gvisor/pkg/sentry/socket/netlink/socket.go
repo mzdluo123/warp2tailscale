@@ -62,7 +62,11 @@ const (
 	maxSendBufferSize = 4 << 20 // 4MB
 
 	// supportedGroups is the set of multicast groups that are supported.
-	supportedGroups = 1 << (linux.RTNLGRP_LINK - 1)
+	supportedGroups = 1<<(linux.RTNLGRP_LINK-1) |
+		1<<(linux.RTNLGRP_IPV4_IFADDR-1) |
+		1<<(linux.RTNLGRP_IPV4_ROUTE-1) |
+		1<<(linux.RTNLGRP_IPV6_IFADDR-1) |
+		1<<(linux.RTNLGRP_IPV6_ROUTE-1)
 )
 
 var errNoFilter = syserr.New("no filter attached", errno.ENOENT)
@@ -98,7 +102,7 @@ type Socket struct {
 
 	// connection is the kernel's connection to ep, used to write messages
 	// sent to userspace.
-	connection transport.ConnectedEndpoint
+	connection transport.Sender
 
 	// netns is the network namespace associated with the socket.
 	// A netlink socket is immutably bound to a network namespace.
@@ -444,6 +448,45 @@ func (s *Socket) HandleInterfaceDeleteEvent(ctx context.Context, idx int32, i in
 	s.SendResponse(ctx, ms)
 }
 
+// HandleAddressEvent implements inet.NetlinkSocket.HandleAddressEvent.
+func (s *Socket) HandleAddressEvent(ctx context.Context, idx int32, i inet.Interface, a inet.InterfaceAddr, added bool) {
+	routeProtocol, ok := s.protocol.(RouteProtocol)
+	if !ok {
+		panic(fmt.Sprintf("Non-ROUTE netlink socket (protocol %d) cannot handle address events", s.Protocol()))
+	}
+
+	typ := uint16(linux.RTM_NEWADDR)
+	if !added {
+		typ = linux.RTM_DELADDR
+	}
+	// IPv4 notifications carry the requester's port ID and sequence number
+	// (rtmsg_ifa); IPv6 notifications leave both 0 (inet6_ifa_notify).
+	var origin inet.NetlinkOrigin
+	if a.Family == linux.AF_INET {
+		origin = inet.NetlinkOriginFromContext(ctx)
+	}
+	ms := nlmsg.NewMessageSet(origin.PortID, origin.Seq)
+	routeProtocol.AddAddrMessage(ms, typ, idx, i, a)
+	s.SendResponse(ctx, ms)
+}
+
+// HandleRouteEvent implements inet.NetlinkSocket.HandleRouteEvent.
+func (s *Socket) HandleRouteEvent(ctx context.Context, rt inet.Route, added bool, nlFlags uint16) {
+	routeProtocol, ok := s.protocol.(RouteProtocol)
+	if !ok {
+		panic(fmt.Sprintf("Non-ROUTE netlink socket (protocol %d) cannot handle route events", s.Protocol()))
+	}
+
+	typ := uint16(linux.RTM_NEWROUTE)
+	if !added {
+		typ = linux.RTM_DELROUTE
+	}
+	origin := inet.NetlinkOriginFromContext(ctx)
+	ms := nlmsg.NewMessageSet(origin.PortID, origin.Seq)
+	routeProtocol.AddRouteMessage(ms, typ, nlFlags, rt, nil /* prefSrc */)
+	s.SendResponse(ctx, ms)
+}
+
 // Bind implements socket.Socket.Bind.
 func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 	a, err := ExtractSockAddr(sockaddr)
@@ -516,29 +559,20 @@ func (s *Socket) Shutdown(t *kernel.Task, how int) *syserr.Error {
 }
 
 // GetSockOpt implements socket.Socket.GetSockOpt.
-func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, outLen int) (marshal.Marshallable, *syserr.Error) {
+func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, _ int) (marshal.Marshallable, *syserr.Error) {
 	switch level {
 	case linux.SOL_SOCKET:
 		switch name {
 		case linux.SO_SNDBUF:
-			if outLen < sizeOfInt32 {
-				return nil, syserr.ErrInvalidArgument
-			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			return primitive.AllocateInt32(int32(s.sendBufferSize)), nil
 
 		case linux.SO_RCVBUF:
-			if outLen < sizeOfInt32 {
-				return nil, syserr.ErrInvalidArgument
-			}
 			// We don't have limit on receiving size.
 			return primitive.AllocateInt32(math.MaxInt32), nil
 
 		case linux.SO_PASSCRED:
-			if outLen < sizeOfInt32 {
-				return nil, syserr.ErrInvalidArgument
-			}
 			var passcred primitive.Int32
 			if s.Passcred() {
 				passcred = 1
@@ -546,26 +580,17 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch
 			return &passcred, nil
 
 		case linux.SO_SNDTIMEO:
-			if outLen < linux.SizeOfTimeval {
-				return nil, syserr.ErrInvalidArgument
-			}
 			sendTimeout := linux.NsecToTimeval(s.SendTimeout())
 			return &sendTimeout, nil
 
 		case linux.SO_RCVTIMEO:
-			if outLen < linux.SizeOfTimeval {
-				return nil, syserr.ErrInvalidArgument
-			}
 			recvTimeout := linux.NsecToTimeval(s.RecvTimeout())
 			return &recvTimeout, nil
 		}
 	case linux.SOL_NETLINK:
 		switch name {
 		case linux.NETLINK_LIST_MEMBERSHIPS:
-			if outLen < sizeOfInt32 {
-				return nil, syserr.ErrInvalidArgument
-			}
-			return primitive.AllocateUint64(s.groups.Load()), nil
+			return &memberships{Uint64: primitive.Uint64(s.groups.Load())}, nil
 
 		case linux.NETLINK_BROADCAST_ERROR,
 			linux.NETLINK_CAP_ACK,
@@ -579,6 +604,22 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch
 	}
 	// TODO(b/68878065): other sockopts are not supported.
 	return nil, syserr.ErrProtocolNotAvailable
+}
+
+// memberships copies NETLINK_LIST_MEMBERSHIPS results in whole uint32 words,
+// as Linux netlink_getsockopt does, while reporting the full bitmap size.
+type memberships struct {
+	primitive.Uint64
+}
+
+// SizeBytes implements marshal.Marshallable.SizeBytes, including nil receivers.
+func (*memberships) SizeBytes() int {
+	return (*primitive.Uint64)(nil).SizeBytes()
+}
+
+// CopyOutN implements marshal.Marshallable.CopyOutN.
+func (m *memberships) CopyOutN(cc marshal.CopyContext, addr hostarch.Addr, limit int) (int, error) {
+	return m.Uint64.CopyOutN(cc, addr, limit/sizeOfInt32*sizeOfInt32)
 }
 
 // SetSockOpt implements socket.Socket.SetSockOpt.
@@ -853,7 +894,7 @@ func (s *Socket) sendBufs(ctx context.Context, bufs [][]byte, cms transport.Cont
 		return err
 	}
 	if notify {
-		s.connection.SendNotify()
+		s.connection.NotifyDataReady()
 	}
 	return nil
 }
@@ -889,7 +930,7 @@ func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr
 		})
 
 		// Add the dump_done_errno payload.
-		m.Put(primitive.AllocateInt64(0))
+		m.Put(primitive.AllocateInt32(0))
 
 		if err := s.sendBufs(ctx, [][]byte{m.Finalize()}, cms, 0 /* srcPort */); err != nil {
 			return err
@@ -943,7 +984,9 @@ func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error 
 		ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
 		if err := s.protocol.ProcessMessage(ctx, s, msg, ms); err != nil {
 			DumpErrorMessage(hdr, ms, err)
-		} else if hdr.Flags&linux.NLM_F_ACK == linux.NLM_F_ACK {
+		} else if hdr.Flags&linux.NLM_F_ACK == linux.NLM_F_ACK && !ms.Multi {
+			// Linux does not ack a dump that started. See
+			// net/netlink/af_netlink.c:netlink_rcv_skb.
 			DumpAckMessage(hdr, ms)
 		}
 

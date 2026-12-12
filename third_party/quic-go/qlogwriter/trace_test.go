@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go/internal/protocol"
-	"github.com/quic-go/quic-go/internal/synctest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -21,15 +21,11 @@ func nopWriteCloser(w io.Writer) io.WriteCloser {
 	return &nopWriteCloserImpl{Writer: w}
 }
 
-func unmarshal(data []byte, v any) error {
-	if bytes.Equal(data[:1], recordSeparator) {
-		data = data[1:]
-	}
-	return json.Unmarshal(data, v)
-}
-
 func TestTraceMetadata(t *testing.T) {
 	t.Run("non-connection trace", func(t *testing.T) {
+		resetEventSchemas(t)
+		RegisterEventSchema("urn:ietf:params:qlog:events:foo")
+
 		synctest.Test(t, func(t *testing.T) {
 			buf := &bytes.Buffer{}
 			trace := NewFileSeq(nopWriteCloser(buf))
@@ -37,23 +33,22 @@ func TestTraceMetadata(t *testing.T) {
 			producer := trace.AddProducer()
 			producer.Close()
 
-			testTraceMetadata(t, buf, "transport", "", []string{})
+			testTraceMetadata(t, buf, "transport", "", []string{"urn:ietf:params:qlog:events:foo"})
 		})
 	})
 
 	t.Run("connection trace", func(t *testing.T) {
+		resetEventSchemas(t)
+		RegisterEventSchema("urn:ietf:params:qlog:events:foo")
+		RegisterEventSchema("urn:ietf:params:qlog:events:bar")
+
 		synctest.Test(t, func(t *testing.T) {
 			buf := &bytes.Buffer{}
 			trace := NewConnectionFileSeq(
 				nopWriteCloser(buf),
 				false,
 				protocol.ParseConnectionID([]byte{0xde, 0xad, 0xbe, 0xef}),
-				[]string{"urn:ietf:params:qlog:events:foo", "urn:ietf:params:qlog:events:bar"},
 			)
-
-			require.False(t, trace.SupportsSchemas("urn:ietf:params:qlog:events:baz"))
-			require.True(t, trace.SupportsSchemas("urn:ietf:params:qlog:events:foo"))
-			require.True(t, trace.SupportsSchemas("urn:ietf:params:qlog:events:bar"))
 
 			go trace.Run()
 			producer := trace.AddProducer()
@@ -75,41 +70,64 @@ func testTraceMetadata(t *testing.T,
 	expectedGroupID string,
 	expectedEventSchemas []string,
 ) {
-	var m map[string]any
-	require.NoError(t, unmarshal(buf.Bytes(), &m))
-	require.Equal(t, "0.3", m["qlog_version"])
-	require.Contains(t, m, "title")
-	require.Contains(t, m, "trace")
-	tr := m["trace"].(map[string]any)
-	require.Contains(t, tr, "common_fields")
-	commonFields := tr["common_fields"].(map[string]any)
-	if expectedGroupID != "" {
-		require.Contains(t, commonFields, "group_id")
-		require.Equal(t, expectedGroupID, commonFields["group_id"])
-	} else {
-		require.NotContains(t, commonFields, "group_id")
-	}
-	require.Contains(t, commonFields, "reference_time")
-	referenceTimeMap := commonFields["reference_time"].(map[string]any)
-	require.Contains(t, referenceTimeMap, "clock_type")
-	require.Equal(t, "monotonic", referenceTimeMap["clock_type"])
-	require.Contains(t, referenceTimeMap, "epoch")
-	require.Equal(t, "unknown", referenceTimeMap["epoch"])
-	require.Contains(t, referenceTimeMap, "wall_clock_time")
-	wallClockTimeStr := referenceTimeMap["wall_clock_time"].(string)
-	wallClockTime, err := time.Parse(time.RFC3339Nano, wallClockTimeStr)
+	t.Helper()
+
+	data := buf.Bytes()
+	require.NotEmpty(t, data)
+	require.Equal(t, RecordSeparator, data[0])
+	require.Equal(t, byte('\n'), data[len(data)-1])
+
+	// file_schema and serialization_format SHOULD be in the first 256 bytes,
+	// see https://www.ietf.org/archive/id/draft-ietf-quic-qlog-main-schema-15.html#section-3
+	dec := json.NewDecoder(bytes.NewReader(data[1:256]))
+	_, err := dec.Token() // opening brace
 	require.NoError(t, err)
-	require.Equal(t, time.Now().UTC(), wallClockTime.UTC())
-	require.Contains(t, tr, "vantage_point")
-	vantagePoint := tr["vantage_point"].(map[string]any)
-	require.Equal(t, expectedVantagePoint, vantagePoint["type"])
-	if len(expectedEventSchemas) > 0 {
-		require.Contains(t, tr, "event_schemas")
-		eventSchemas := tr["event_schemas"].([]any)
-		for i, schema := range eventSchemas {
-			require.Equal(t, expectedEventSchemas[i], schema)
+	fields := make(map[string]any)
+	for { // decoding fails at the field cut off at byte 256
+		key, err := dec.Token()
+		if err != nil {
+			break
 		}
-	} else {
-		require.NotContains(t, tr, "event_schemas")
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			break
+		}
+		fields[key.(string)] = val
 	}
+	require.Equal(t, "urn:ietf:params:qlog:file:sequential", fields["file_schema"])
+	require.Equal(t, "application/qlog+json-seq", fields["serialization_format"])
+
+	commonFields := map[string]any{
+		"reference_time": map[string]any{
+			"clock_type":      "monotonic",
+			"epoch":           "unknown",
+			"wall_clock_time": time.Now().Format(time.RFC3339Nano),
+		},
+	}
+	if expectedGroupID != "" {
+		commonFields["group_id"] = expectedGroupID
+	}
+	trace := map[string]any{
+		"common_fields": commonFields,
+		"vantage_point": map[string]any{
+			"type": expectedVantagePoint,
+		},
+		"implementation": map[string]any{
+			"name":    "quic-go",
+			"version": quicGoVersion,
+		},
+	}
+	if len(expectedEventSchemas) > 0 {
+		trace["event_schemas"] = expectedEventSchemas
+	}
+	expected, err := json.Marshal(map[string]any{
+		"file_schema":          "urn:ietf:params:qlog:file:sequential",
+		"serialization_format": "application/qlog+json-seq",
+		"title":                "quic-go qlog",
+		"qlog_format":          "JSON-SEQ",
+		"qlog_version":         "0.3",
+		"trace":                trace,
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, string(expected), string(data[1:]))
 }

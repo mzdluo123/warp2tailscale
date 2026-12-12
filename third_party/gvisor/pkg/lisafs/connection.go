@@ -18,6 +18,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/flipcall"
@@ -32,7 +33,7 @@ import (
 //
 // Each connection is set up using a unix domain socket. One end is owned by
 // the server and the other end is owned by the client. The connection may
-// spawn additional comunicational channels for the same mount for increased
+// spawn additional communication channels for the same mount for increased
 // RPC concurrency.
 //
 // Reference model:
@@ -45,25 +46,34 @@ type Connection struct {
 	// associated with it for its entire lifetime.
 	server *Server
 
+	// impl is the implementation that owns this connection's mount behavior and
+	// advertised protocol configuration.
+	impl ConnectionImpl
+
 	// mountPath is the path to a file inside the server that is served to this
 	// connection as its root FD. IOW, this connection is mounted at this path.
 	// mountPath is trusted because it is configured by the server (trusted) as
 	// per the user's sandbox configuration. mountPath is immutable.
 	mountPath string
 
-	// maxMessageSize is the cached value of server.impl.MaxMessageSize().
+	// maxMessageSize is the cached value of impl.MaxMessageSize().
 	maxMessageSize uint32
 
-	// readonly indicates if this connection is readonly. All write operations
-	// will fail with EROFS.
-	readonly bool
+	// supported caches information about which messages are supported. It is
+	// indexed by MID. An MID is supported if supported[MID] is true.
+	supported []bool
+
+	// opts defines connection-specific behavior.
+	opts ConnectionOpts
 
 	// sockComm is the main socket by which this connections is established.
 	sockComm *sockCommunicator
 
-	// channelsMu protects channels.
 	channelsMu sync.Mutex
+
 	// channels keeps track of all open channels.
+	//
+	// +checklocks:channelsMu
 	channels []*channel
 
 	// activeWg represents active channels.
@@ -76,30 +86,51 @@ type Connection struct {
 	channelAlloc *flipcall.PacketWindowAllocator
 
 	fdsMu sync.RWMutex
-	// fds keeps tracks of open FDs on this server. It is protected by fdsMu.
+
+	// fds tracks this connection's open FDs.
+	//
+	// +checklocks:fdsMu
 	fds map[FDID]genericFD
-	// nextFDID is the next available FDID. It is protected by fdsMu.
+	// nextFDID is the next available FDID.
+	//
+	// +checklocks:fdsMu
 	nextFDID FDID
 }
 
 // CreateConnection initializes a new connection which will be mounted at
 // mountPath. The connection must be started separately.
-func (s *Server) CreateConnection(sock *unet.Socket, mountPath string, readonly bool) (*Connection, error) {
+func (s *Server) CreateConnection(sock *unet.Socket, mountPath string, opts ConnectionOpts, impl ConnectionImpl) (*Connection, error) {
 	mountPath = path.Clean(mountPath)
 	if !filepath.IsAbs(mountPath) {
 		log.Warningf("mountPath %q is not absolute", mountPath)
+		return nil, unix.EINVAL
+	}
+	if impl == nil {
+		log.Warningf("ConnectionImpl must not be nil")
+		return nil, unix.EINVAL
+	}
+	maxMessageSize := impl.MaxMessageSize()
+	if maxMessageSize == 0 {
+		log.Warningf("ConnectionImpl.MaxMessageSize() must not return 0")
 		return nil, unix.EINVAL
 	}
 
 	c := &Connection{
 		sockComm:       newSockComm(sock),
 		server:         s,
-		maxMessageSize: s.impl.MaxMessageSize(),
+		impl:           impl,
+		maxMessageSize: maxMessageSize,
+		opts:           opts,
 		mountPath:      mountPath,
-		readonly:       readonly,
 		channels:       make([]*channel, 0, maxChannels()),
 		fds:            make(map[FDID]genericFD),
 		nextFDID:       InvalidFDID + 1,
+	}
+
+	supportedMs := impl.SupportedMessages()
+	c.supported = make([]bool, slices.Max(supportedMs)+1)
+	for _, m := range supportedMs {
+		c.supported[m] = true
 	}
 
 	alloc, err := flipcall.NewPacketWindowAllocator()
@@ -110,12 +141,16 @@ func (s *Server) CreateConnection(sock *unet.Socket, mountPath string, readonly 
 	return c, nil
 }
 
-// ServerImpl returns the associated server implementation.
-func (c *Connection) ServerImpl() ServerImpl {
-	return c.server.impl
+// Impl returns the connection implementation.
+func (c *Connection) Impl() ConnectionImpl {
+	return c.impl
 }
 
 // Run defines the lifecycle of a connection.
+//
+// +checklocksexclude:c.channelsMu
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) Run() {
 	defer c.close()
 
@@ -169,6 +204,9 @@ func (c *Connection) respondError(comm Communicator, err unix.Errno) (MID, uint3
 	return Error, respLen, nil
 }
 
+// +checklocksexclude:c.channelsMu
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) handleMsg(comm Communicator, m MID, payloadLen uint32) (retM MID, retPayloadLen uint32, retFDs []int) {
 	if payloadLen > c.maxMessageSize {
 		log.Warningf("received payload is too large: %d bytes", payloadLen)
@@ -199,6 +237,12 @@ func (c *Connection) handleMsg(comm Communicator, m MID, payloadLen uint32) (ret
 		return c.respondError(comm, unix.EOPNOTSUPP)
 	}
 
+	// Check if the message is supported by the connection.
+	if int(m) >= len(c.supported) || !c.supported[m] {
+		log.Warningf("received request which is not supported on this connection, MID = %d", m)
+		return c.respondError(comm, unix.EOPNOTSUPP)
+	}
+
 	// Try handling the request.
 	respPayloadLen, err := c.server.handlers[m](c, comm, payloadLen)
 	fds := comm.ReleaseFDs()
@@ -215,6 +259,9 @@ func (c *Connection) handleMsg(comm Communicator, m MID, payloadLen uint32) (ret
 	return m, respPayloadLen, fds
 }
 
+// +checklocksexclude:c.channelsMu
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) close() {
 	// Wait for completion of all inflight requests. This is mostly so that if
 	// a request is stuck, the sandbox supervisor has the opportunity to kill
@@ -252,6 +299,8 @@ func (c *Connection) close() {
 }
 
 // Postcondition: The caller gains a ref on the FD on success.
+//
+// +checklocksexclude:c.fdsMu
 func (c *Connection) lookupFD(id FDID) (genericFD, error) {
 	c.fdsMu.RLock()
 	defer c.fdsMu.RUnlock()
@@ -266,6 +315,9 @@ func (c *Connection) lookupFD(id FDID) (genericFD, error) {
 
 // lookupControlFD retrieves the control FD identified by id on this
 // connection. On success, the caller gains a ref on the FD.
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) lookupControlFD(id FDID) (*ControlFD, error) {
 	fd, err := c.lookupFD(id)
 	if err != nil {
@@ -282,6 +334,9 @@ func (c *Connection) lookupControlFD(id FDID) (*ControlFD, error) {
 
 // lookupOpenFD retrieves the open FD identified by id on this
 // connection. On success, the caller gains a ref on the FD.
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) lookupOpenFD(id FDID) (*OpenFD, error) {
 	fd, err := c.lookupFD(id)
 	if err != nil {
@@ -298,6 +353,9 @@ func (c *Connection) lookupOpenFD(id FDID) (*OpenFD, error) {
 
 // lookupBoundSocketFD retrieves the boundSockedFD identified by id on this
 // connection. On success, the caller gains a ref on the FD.
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) lookupBoundSocketFD(id FDID) (*BoundSocketFD, error) {
 	fd, err := c.lookupFD(id)
 	if err != nil {
@@ -312,8 +370,10 @@ func (c *Connection) lookupBoundSocketFD(id FDID) (*BoundSocketFD, error) {
 	return bsfd, nil
 }
 
-// insertFD inserts the passed fd into the internal datastructure to track FDs.
+// insertFD inserts the passed fd into the internal data structure to track FDs.
 // The caller must hold a ref on fd which is transferred to the connection.
+//
+// +checklocksexclude:c.fdsMu
 func (c *Connection) insertFD(fd genericFD) FDID {
 	c.fdsMu.Lock()
 	defer c.fdsMu.Unlock()
@@ -328,6 +388,9 @@ func (c *Connection) insertFD(fd genericFD) FDID {
 }
 
 // removeFD makes c stop tracking the passed FDID and drops its ref on it.
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
 func (c *Connection) removeFD(id FDID) {
 	c.fdsMu.Lock()
 	fd := c.stopTrackingFD(id)
@@ -339,11 +402,14 @@ func (c *Connection) removeFD(id FDID) {
 	}
 }
 
-// removeControlFDLocked is the same as removeFD with added preconditions.
+// removeControlFDLocked removes a control FD with the server's rename mutex
+// already held at least for reading, avoiding its reacquisition during
+// destruction.
 //
-// Preconditions:
-//   - server's rename mutex must at least be read locked.
-//   - id must be pointing to a control FD.
+// Precondition: id must point to a control FD.
+//
+// +checklocksread:c.server.renameMu
+// +checklocksexclude:c.fdsMu
 func (c *Connection) removeControlFDLocked(id FDID) {
 	c.fdsMu.Lock()
 	fd := c.stopTrackingFD(id)
@@ -351,14 +417,16 @@ func (c *Connection) removeControlFDLocked(id FDID) {
 	if fd != nil {
 		// Drop the ref held by c. This can take arbitrarily long. So do not hold
 		// c.fdsMu while calling it.
-		fd.(*ControlFD).decRefLocked()
+		// The removed FD belongs to c, whose server.renameMu is held.
+		// checklocks cannot recover its owner through the connection map.
+		fd.(*ControlFD).decRefLocked() // +checklocksignore
 	}
 }
 
 // stopTrackingFD makes c stop tracking the passed FDID. Note that the caller
 // must drop ref on the returned fd (preferably without holding c.fdsMu).
 //
-// Precondition: c.fdsMu is locked.
+// +checklocks:c.fdsMu
 func (c *Connection) stopTrackingFD(id FDID) genericFD {
 	fd := c.fds[id]
 	if fd == nil {

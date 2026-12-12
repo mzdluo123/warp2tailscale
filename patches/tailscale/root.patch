@@ -1,0 +1,10 @@
+diff --git a/go.mod b/go.mod
+index 9c56368b7676f5e2f5f89da2f229e85e3b1a2547..4b51fcce952c51d1b9afff7fceaf64d3dc791c55 100644
+--- a/go.mod
++++ b/go.mod
+@@ -558,3 +558,5 @@ tool (
+ 	github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+ 	github.com/stacklok/frizbee
+ )
++
++replace gvisor.dev/gvisor => ../gvisor

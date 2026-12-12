@@ -69,8 +69,8 @@ func (fd *fileDescription) statusFlags() uint32 {
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *fileDescription) Release(ctx context.Context) {
 	// no need to release if FUSE server doesn't implement Open.
-	conn := fd.inode().fs.conn
-	if conn.noOpen {
+	fs := fd.inode().fs
+	if fs.conn.noOpen {
 		return
 	}
 
@@ -88,23 +88,23 @@ func (fd *fileDescription) Release(ctx context.Context) {
 	} else {
 		opcode = linux.FUSE_RELEASE
 	}
-	// Ignoring errors and FUSE server replies is analogous to Linux's behavior.
-	req := conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, opcode, &in)
-	// The reply will be ignored since no callback is defined in asyncCallBack().
-	conn.Call(ctx, req)
+	// As in Linux, FUSE_RELEASE is sent as a forced background request.
+	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, opcode, &in)
+	req.force = true
+	fs.conn.CallAsync(ctx, req)
 }
 
 // OnClose implements vfs.FileDescriptionImpl.OnClose.
 func (fd *fileDescription) OnClose(ctx context.Context) error {
 	inode := fd.inode()
-	conn := inode.fs.conn
+	fs := inode.fs
 	inode.attrMu.Lock()
 	defer inode.attrMu.Unlock()
 
-	if conn.noOpen {
+	if fs.conn.noOpen {
 		return nil
 	}
-	if fd.OpenFlag&linux.FOPEN_NOFLUSH != 0 {
+	if fd.OpenFlag&linux.FOPEN_NOFLUSH != 0 || fs.conn.noFlush.Load() {
 		return nil
 	}
 
@@ -112,12 +112,30 @@ func (fd *fileDescription) OnClose(ctx context.Context) error {
 		Fh:        fd.Fh,
 		LockOwner: 0, // TODO(gvisor.dev/issue/3245): file lock
 	}
-	req := conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, linux.FUSE_FLUSH, &in)
-	res, err := conn.Call(ctx, req)
+	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, linux.FUSE_FLUSH, &in)
+	// As in Linux, FUSE_FLUSH must reach the server even if the calling task
+	// is killed.
+	req.force = true
+	res, err := fs.conn.Call(ctx, req)
+	if linuxerr.Equals(linuxerr.ERESTARTSYS, err) {
+		// The task had to stop (e.g. for checkpointing) while waiting. Unlike
+		// most syscalls, close(2) can't be restarted. Report success rather
+		// than a spurious EINTR, since the FD is closed regardless.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	return res.Error()
+	if err := res.Error(); err != nil {
+		// As in Linux, a server that does not implement FLUSH is not an
+		// error.
+		if linuxerr.Equals(linuxerr.ENOSYS, err) {
+			fs.conn.noFlush.Store(true)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
@@ -159,30 +177,55 @@ func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions)
 	inode := fd.inode()
 	inode.attrMu.Lock()
 	defer inode.attrMu.Unlock()
-	if err := vfs.CheckSetStat(ctx, creds, &opts, inode.filemode(), auth.KUID(inode.uid.Load()), auth.KGID(inode.gid.Load())); err != nil {
+	if err := vfs.CheckSetStat(ctx, creds, &opts, inode.filemode(), nil, auth.KUID(inode.uid.Load()), auth.KGID(inode.gid.Load())); err != nil {
 		return err
 	}
 	return inode.setAttr(ctx, fs, creds, opts, fhOptions{useFh: true, fh: fd.Fh})
 }
 
 // Sync implements vfs.FileDescriptionImpl.Sync.
-func (fd *fileDescription) Sync(ctx context.Context) error {
+func (fd *fileDescription) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	inode := fd.inode()
 	inode.attrMu.Lock()
 	defer inode.attrMu.Unlock()
-	conn := inode.fs.conn
+	fs := inode.fs
 	// no need to proceed if FUSE server doesn't implement Open.
-	if conn.noOpen {
+	if fs.conn.noOpen {
 		return linuxerr.EINVAL
+	}
+
+	var syncFlags uint32
+	if opts.DataOnly {
+		syncFlags |= linux.FUSE_FSYNC_FDATASYNC
 	}
 
 	in := linux.FUSEFsyncIn{
 		Fh:         fd.Fh,
-		FsyncFlags: fd.statusFlags(),
+		FsyncFlags: syncFlags,
 	}
 	// Ignoring errors and FUSE server replies is analogous to Linux's behavior.
-	req := conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, linux.FUSE_FSYNC, &in)
+	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, linux.FUSE_FSYNC, &in)
 	// The reply will be ignored since no callback is defined in asyncCallBack().
-	conn.CallAsync(ctx, req)
+	fs.conn.CallAsync(ctx, req)
 	return nil
+}
+
+// GetXattr implements vfs.FileDescriptionImpl.GetXattr.
+func (fd *fileDescription) GetXattr(ctx context.Context, opts vfs.GetXattrOptions) (string, error) {
+	return fd.inode().GetXattr(ctx, opts)
+}
+
+// SetXattr implements vfs.FileDescriptionImpl.SetXattr.
+func (fd *fileDescription) SetXattr(ctx context.Context, opts vfs.SetXattrOptions) error {
+	return fd.inode().SetXattr(ctx, opts)
+}
+
+// ListXattr implements vfs.FileDescriptionImpl.ListXattr.
+func (fd *fileDescription) ListXattr(ctx context.Context, size uint64) ([]string, error) {
+	return fd.inode().ListXattr(ctx, size)
+}
+
+// RemoveXattr implements vfs.FileDescriptionImpl.RemoveXattr.
+func (fd *fileDescription) RemoveXattr(ctx context.Context, name string) error {
+	return fd.inode().RemoveXattr(ctx, name)
 }

@@ -13,12 +13,13 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	jsonv2 "github.com/go-json-experiment/json"
 	"github.com/go-json-experiment/json/jsontext"
 	"github.com/peterbourgon/ff/v3/ffcli"
 
+	"tailscale.com/cmd/tailscale/jsonoutput"
+	"tailscale.com/cmd/tailscale/tsroutecheckjsonv0"
 	"tailscale.com/net/routecheck"
 	"tailscale.com/tstime"
 )
@@ -41,13 +42,14 @@ var routecheckCmd = func() *ffcli.Command {
 var routecheckFlagSet = func() *flag.FlagSet {
 	fs := newFlagSet("routecheck")
 	fs.BoolVar(&routecheckArgs.probe, "probe", false, "probe now to generate a new reachability report")
-	fs.StringVar(&routecheckArgs.format, "format", "", `output format: empty (for human-readable), "json" or "json-line"`)
+	fs.Var(&routecheckArgs.format, "format", `output format: empty (for human-readable), "json" or "json-line"`)
+	fs.Var(routecheckArgs.format.JSONBool(), "json", "output in JSON format")
 	return fs
 }()
 
 var routecheckArgs struct {
 	probe  bool
-	format string
+	format jsonoutput.Format
 }
 
 func runRoutecheck(ctx context.Context, args []string) error {
@@ -67,7 +69,7 @@ func runRoutecheck(ctx context.Context, args []string) error {
 
 func printRouteCheckReport(rp *routecheck.Report) error {
 	var enc *jsontext.Encoder
-	switch routecheckArgs.format {
+	switch routecheckArgs.format.String() {
 	case "":
 	case "json":
 		enc = jsontext.NewEncoder(Stdout, jsontext.WithIndent("\t"))
@@ -89,13 +91,20 @@ func printRouteCheckReport(rp *routecheck.Report) error {
 		}
 	}
 
+	apps := rp.RoutableApps()
+
+	// Don’t render apps that only have one connector:
+	for app, nodes := range apps {
+		if len(nodes) <= 1 {
+			delete(apps, app)
+		}
+	}
+
 	if enc != nil {
-		out := struct {
-			Done   time.Time                   `json:"done"`
-			Routes routecheck.RoutablePrefixes `json:"routes"`
-		}{
+		out := tsroutecheckjsonv0.ReportResponse{
 			Done:   rp.Done,
 			Routes: routes,
+			Apps:   apps,
 		}
 		if err := jsonv2.MarshalEncode(enc, out); err != nil {
 			return err
@@ -119,5 +128,19 @@ func printRouteCheckReport(rp *routecheck.Report) error {
 		}
 	}
 	fmt.Fprintln(w)
+
+	if len(apps) > 0 {
+		fmt.Fprintf(w, "\nReachable connectors at %s:\n", rp.Done.Local().Format(tstime.DateSpTimeZ))
+		fmt.Fprintf(w, "\n %s\t%s\t%s", "APP", "IP", "HOSTNAME")
+		for app, nodes := range apps.Sorted() {
+			slices.SortFunc(nodes, func(a, b routecheck.Node) int {
+				return cmp.Compare(a.Name, b.Name) // order by hostname
+			})
+			for _, n := range nodes {
+				fmt.Fprintf(w, "\n %s\t%s\t%s", app, n.Addr, strings.TrimSuffix(n.Name, "."))
+			}
+		}
+		fmt.Fprintln(w)
+	}
 	return nil
 }

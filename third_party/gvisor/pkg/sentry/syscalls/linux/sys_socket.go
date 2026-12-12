@@ -42,7 +42,17 @@ import (
 const maxAddrLen = 200
 
 // maxOptLen is the maximum sockopt parameter length we're willing to accept.
-const maxOptLen = 1024 * 8
+// Linux limits this to INT_MAX (net/socket.c: do_sock_setsockopt), but we use
+// a bounded value here to balance compatibility with resource protection.
+// This must be large enough for iptables-restore's IPT_SO_SET_REPLACE payload:
+// the entire table (all chains + rules, encoded as ipt_entry structs) is passed
+// in a single setsockopt. kube-proxy's nat table alone exceeds 32KB once a
+// handful of multi-port ClusterIP Services exist (each Service adds several
+// KUBE-SVC/KUBE-SEP chains with DNAT/MARK/comment rules), and a rejected
+// SET_REPLACE surfaces only as an opaque "iptables-restore: line N failed" at
+// the table's COMMIT. A 1MB cap comfortably fits realistic kube-proxy/Istio
+// rulesets while staying well under maxControlLen.
+const maxOptLen = 1024 * 1024
 
 // maxControlLen is the maximum length of the msghdr.msg_control buffer we're
 // willing to accept. Note that this limit is smaller than Linux, which allows
@@ -474,8 +484,9 @@ func GetSockOpt(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uint
 		return 0, nil, err
 	}
 
-	if v != nil {
-		if _, err := v.CopyOut(t, optValAddr); err != nil {
+	if optLen != 0 {
+		n := min(int(optLen), v.SizeBytes())
+		if _, err := v.CopyOutN(t, optValAddr, n); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -748,21 +759,27 @@ func RecvMMsg(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	return uintptr(count), nil, nil
 }
 
-func getSCMRights(t *kernel.Task, rights transport.RightsControlMessage) control.SCMRights {
+// getSCMRights converts rights to control.SCMRights. The bool result is true if
+// some of the rights were lost in the conversion.
+func getSCMRights(t *kernel.Task, rights transport.RightsControlMessage) (control.SCMRights, bool) {
 	switch v := rights.(type) {
 	case control.SCMRights:
-		return v
+		return v, false
 	case *transport.SCMRights:
-		rf := control.RightsFiles(fdsToHostFiles(t, v.FDs))
-		return &rf
+		files, trunc := fdsToHostFiles(t, v.FDs)
+		rf := control.RightsFiles(files)
+		return &rf, trunc
 	default:
 		panic(fmt.Sprintf("rights of type %T must be *transport.SCMRights or implement SCMRights", rights))
 	}
 }
 
+// fdsToHostFiles takes ownership of fds and imports them as host files.
+//
 // If an error is encountered, only files created before the error will be
-// returned. This is what Linux does.
-func fdsToHostFiles(ctx context.Context, fds []int) []*vfs.FileDescription {
+// returned. This is what Linux does. The FDs after the one that failed are
+// closed, and the bool result is true.
+func fdsToHostFiles(ctx context.Context, fds []int) ([]*vfs.FileDescription, bool) {
 	files := make([]*vfs.FileDescription, 0, len(fds))
 	for _, fd := range fds {
 		// Get flags. We do it here because they may be modified
@@ -782,12 +799,21 @@ func fdsToHostFiles(ctx context.Context, fds []int) []*vfs.FileDescription {
 
 		if err := file.SetStatusFlags(ctx, auth.CredentialsFromContext(ctx), uint32(fileFlags&linux.O_NONBLOCK)); err != nil {
 			ctx.Warningf("Error setting flags on host FD file: %v", err)
+			file.DecRef(ctx)
 			break
 		}
 
 		files = append(files, file)
 	}
-	return files
+	if len(files) == len(fds) {
+		return files, false
+	}
+	// fds[len(files)] is the FD that failed. Depending on where host.NewFD
+	// failed, it may already be closed, so it isn't closed here.
+	for _, fd := range fds[len(files)+1:] {
+		unix.Close(fd)
+	}
+	return files, true
 }
 
 func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags int32, haveDeadline bool, deadline ktime.Time) (uintptr, error) {
@@ -808,12 +834,12 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 	// Fast path when no control message nor name buffers are provided.
 	if msg.ControlLen == 0 && msg.NameLen == 0 {
 		n, mflags, _, _, cms, err := s.RecvMsg(t, dst, int(flags), haveDeadline, deadline, false, 0)
-		if err != nil {
-			return 0, linuxerr.ConvertIntr(err.ToError(), linuxerr.ERESTARTSYS)
-		}
 		if !cms.Unix.Empty() {
 			mflags |= linux.MSG_CTRUNC
 			cms.Release(t)
+		}
+		if err != nil {
+			return 0, linuxerr.ConvertIntr(err.ToError(), linuxerr.ERESTARTSYS)
 		}
 
 		if int(msg.Flags) != mflags {
@@ -830,10 +856,10 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 		return 0, linuxerr.ENOBUFS
 	}
 	n, mflags, sender, senderLen, cms, e := s.RecvMsg(t, dst, int(flags), haveDeadline, deadline, msg.NameLen != 0, msg.ControlLen)
+	defer cms.Release(t)
 	if e != nil {
 		return 0, linuxerr.ConvertIntr(e.ToError(), linuxerr.ERESTARTSYS)
 	}
-	defer cms.Release(t)
 
 	controlData := make([]byte, 0, msg.ControlLen)
 	controlData = control.PackControlMessages(t, cms, controlData)
@@ -844,7 +870,11 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 	}
 
 	if cms.Unix.Rights != nil {
-		cms.Unix.Rights = getSCMRights(t, cms.Unix.Rights)
+		var trunc bool
+		cms.Unix.Rights, trunc = getSCMRights(t, cms.Unix.Rights)
+		if trunc {
+			mflags |= linux.MSG_CTRUNC
+		}
 		controlData, mflags = control.PackRights(t, cms.Unix.Rights.(control.SCMRights), flags&linux.MSG_CMSG_CLOEXEC != 0, controlData, mflags)
 	}
 

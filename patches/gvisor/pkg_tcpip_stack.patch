@@ -1,0 +1,278 @@
+diff --git a/pkg/tcpip/stack/conntrack.go b/pkg/tcpip/stack/conntrack.go
+index 8d22c3f183bb6d95e0827b607b63442150bc70c6..fc9fd638dd73e3e2abca11d20caaa5915183e416 100644
+--- a/pkg/tcpip/stack/conntrack.go
++++ b/pkg/tcpip/stack/conntrack.go
+@@ -355,11 +355,26 @@ func getTupleIDForRegularPacket(netHdr header.Network, netProto tcpip.NetworkPro
+ 
+ func getTupleIDForPacketInICMPError(pkt *PacketBuffer, getNetAndTransHdr netAndTransHeadersFunc, netProto tcpip.NetworkProtocolNumber, netLen int, transProto tcpip.TransportProtocolNumber) (tupleID, bool) {
+ 	if netHdr, transHdr, ok := pkt.GetEmbeddedNetAndTransHeaders(netLen, getNetAndTransHdr, transProto); ok {
++		src, dst := transHdr.SourcePort(), transHdr.DestinationPort()
++		switch v := transHdr.(type) {
++		case header.ICMPv4:
++			if request, _ := v.IdentifierQuery(); request {
++				src = v.Ident()
++			} else {
++				dst = v.Ident()
++			}
++		case header.ICMPv6:
++			if v.Type() == header.ICMPv6EchoRequest {
++				src = v.Ident()
++			} else {
++				dst = v.Ident()
++			}
++		}
+ 		return tupleID{
+ 			srcAddr:                   netHdr.DestinationAddress(),
+-			srcPortOrEchoRequestIdent: transHdr.DestinationPort(),
++			srcPortOrEchoRequestIdent: dst,
+ 			dstAddr:                   netHdr.SourceAddress(),
+-			dstPortOrEchoReplyIdent:   transHdr.SourcePort(),
++			dstPortOrEchoReplyIdent:   src,
+ 			transProto:                transProto,
+ 			netProto:                  netProto,
+ 		}, true
+@@ -411,9 +426,9 @@ func getTupleID(pkt *PacketBuffer) (tupleID, getTupleIDDisposition) {
+ 		}
+ 
+ 		switch icmp.Type() {
+-		case header.ICMPv4Echo:
++		case header.ICMPv4Echo, header.ICMPv4Timestamp, header.ICMPv4InfoRequest, header.ICMPv4AddressMaskRequest:
+ 			return getTupleIDForEchoPacket(pkt, icmp.Ident(), true /* request */), getTupleIDOKAndAllowNewConn
+-		case header.ICMPv4EchoReply:
++		case header.ICMPv4EchoReply, header.ICMPv4TimestampReply, header.ICMPv4InfoReply, header.ICMPv4AddressMaskReply:
+ 			// Do not create a new connection in response to a reply packet as only
+ 			// the first packet of a connection should create a conntrack entry but
+ 			// a reply is never the first packet sent for a connection.
+diff --git a/pkg/tcpip/stack/packet_buffer.go b/pkg/tcpip/stack/packet_buffer.go
+index 8396968a1395301171fc9531d6c4997c9fc0f01b..1ebaa05d4833914e86df382ece148a402da13a1d 100644
+--- a/pkg/tcpip/stack/packet_buffer.go
++++ b/pkg/tcpip/stack/packet_buffer.go
+@@ -276,6 +276,15 @@ func (pk *PacketBuffer) Size() int {
+ 	return int(pk.buf.Size()) - pk.headerOffset()
+ }
+ 
++// CopyNetworkPacket copies the network header, transport header and payload
++// into dst, without including link headers or reserved headroom.
++// It returns the number of bytes copied.
++func (pk *PacketBuffer) CopyNetworkPacket(dst []byte) int {
++	offset := pk.headerOffset() + pk.headers[virtioNetHeader].length + pk.headers[linkHeader].length
++	n, _ := pk.buf.ReadAt(dst, int64(offset))
++	return n
++}
++
+ // MemSize returns the estimation size of the pk in memory, including backing
+ // buffer data.
+ func (pk *PacketBuffer) MemSize() int {
+@@ -349,8 +358,7 @@ func (pk *PacketBuffer) push(typ headerType, size int) []byte {
+ 	pk.pushed += size
+ 	h.offset = -pk.pushed
+ 	h.length = size
+-	view := pk.headerView(typ)
+-	return view.AsSlice()
++	return pk.headerSlice(typ)
+ }
+ 
+ func (pk *PacketBuffer) consume(typ headerType, size int) (v []byte, consumed bool) {
+@@ -364,8 +372,19 @@ func (pk *PacketBuffer) consume(typ headerType, size int) (v []byte, consumed bo
+ 	h.offset = pk.consumed
+ 	h.length = size
+ 	pk.consumed += size
+-	view := pk.headerView(typ)
+-	return view.AsSlice(), true
++	return pk.headerSlice(typ), true
++}
++
++func (pk *PacketBuffer) headerSlice(typ headerType) []byte {
++	h := &pk.headers[typ]
++	if h.length == 0 {
++		return nil
++	}
++	data, ok := pk.buf.PullUpSlice(pk.headerOffsetOf(typ), h.length)
++	if !ok {
++		panic("PullUp failed")
++	}
++	return data
+ }
+ 
+ func (pk *PacketBuffer) headerView(typ headerType) buffer.View {
+@@ -483,6 +502,7 @@ func (pk *PacketBuffer) DeepCopyForForwarding(reservedHeaderBytes int) *PacketBu
+ 	newPk.tuple = pk.tuple
+ 	newPk.Mark = pk.Mark
+ 	newPk.InputNICID = pk.InputNICID
++	newPk.NetworkPacketInfo.SourceFragmented = pk.NetworkPacketInfo.SourceFragmented
+ 
+ 	return newPk
+ }
+@@ -595,8 +615,7 @@ func (h PacketHeader) View() *buffer.View {
+ // should not be modified if the underlying packet could be shared, cloned, or
+ // borrowed.
+ func (h PacketHeader) Slice() []byte {
+-	view := h.pk.headerView(h.typ)
+-	return view.AsSlice()
++	return h.pk.headerSlice(h.typ)
+ }
+ 
+ // Push pushes size bytes in the front of its residing packet, and returns the
+@@ -627,8 +646,7 @@ type PacketData struct {
+ // returned slice if they have singular ownership over the underlying
+ // Buffer.
+ func (d PacketData) PullUp(size int) (b []byte, ok bool) {
+-	view, ok := d.pk.buf.PullUp(d.pk.dataOffset(), size)
+-	return view.AsSlice(), ok
++	return d.pk.buf.PullUpSlice(d.pk.dataOffset(), size)
+ }
+ 
+ // Consume is the same as PullUp except that is additionally consumes the
+@@ -649,20 +667,26 @@ func (d PacketData) ReadTo(dst io.Writer, peek bool) (int, error) {
+ 		done int
+ 	)
+ 	offset := d.pk.dataOffset()
+-	d.pk.buf.SubApply(offset, int(d.pk.buf.Size())-offset, func(v *buffer.View) {
+-		if err != nil {
+-			return
++	// io.Writer borrows each slice only during Write. The packet owns its
++	// views for this loop, so no temporary view or chunk reference is needed.
++	views := d.pk.buf.AsViewList()
++	for v := views.Front(); v != nil; v = v.Next() {
++		if offset >= v.Size() {
++			offset -= v.Size()
++			continue
+ 		}
++		data := v.AsSlice()[offset:]
++		offset = 0
+ 		var n int
+-		n, err = dst.Write(v.AsSlice())
++		n, err = dst.Write(data)
+ 		done += n
+ 		if err != nil {
+-			return
++			break
+ 		}
+-		if n != v.Size() {
+-			panic(fmt.Sprintf("io.Writer.Write succeeded with incomplete write: %d != %d", n, v.Size()))
++		if n != len(data) {
++			panic(fmt.Sprintf("io.Writer.Write succeeded with incomplete write: %d != %d", n, len(data)))
+ 		}
+-	})
++	}
+ 	if !peek && done != 0 {
+ 		d.TrimFront(done)
+ 	}
+@@ -736,6 +760,8 @@ func (d PacketData) Merge(oth PacketData) {
+ func (d PacketData) TrimFront(count int) {
+ 	offset := d.pk.dataOffset()
+ 	if offset == 0 {
++		// TCP's stored outgoing payload has no headers or headroom. Trimming
++		// its own list of views also preserves the views in any cloned packet.
+ 		d.pk.buf.TrimFront(int64(count))
+ 		return
+ 	}
+@@ -925,8 +951,28 @@ func (pk *PacketBuffer) ExperimentOptionValue() (uint16, bool) {
+ 
+ // GetEmbeddedNetAndTransHeaders returns the network and transport headers of the
+ // packet.
+-func (pk *PacketBuffer) GetEmbeddedNetAndTransHeaders(netHdrLength int, getNetAndTransHdr netAndTransHeadersFunc, transProto tcpip.TransportProtocolNumber) (header.Network, header.ChecksummableTransport, bool) {
++//
++// Besides TCP and UDP, an embedded ICMP query (ICMPv4 echo, timestamp,
++// information or address mask, ICMPv6 echo) is returned as header.ICMPv4 or
++// header.ICMPv6 so its identifier can be translated.
++func (pk *PacketBuffer) GetEmbeddedNetAndTransHeaders(netHdrLength int, getNetAndTransHdr netAndTransHeadersFunc, transProto tcpip.TransportProtocolNumber) (header.Network, header.Transport, bool) {
+ 	switch transProto {
++	case header.ICMPv4ProtocolNumber, header.ICMPv6ProtocolNumber:
++		if h, ok := pk.Data().PullUp(netHdrLength + 8); ok {
++			n, t := getNetAndTransHdr(h, 8)
++			if transProto == header.ICMPv4ProtocolNumber && netHdrLength >= 20 && h[0]>>4 == 4 {
++				v := header.ICMPv4(t)
++				if _, ok := v.IdentifierQuery(); ok {
++					return n, v, true
++				}
++			}
++			if transProto == header.ICMPv6ProtocolNumber && netHdrLength == 40 && h[0]>>4 == 6 {
++				v := header.ICMPv6(t)
++				if v.Type() == header.ICMPv6EchoRequest || v.Type() == header.ICMPv6EchoReply {
++					return n, v, true
++				}
++			}
++		}
+ 	case header.TCPProtocolNumber:
+ 		if netAndTransHeader, ok := pk.Data().PullUp(netHdrLength + header.TCPMinimumSize); ok {
+ 			netHeader, transHeaderBytes := getNetAndTransHdr(netAndTransHeader, header.TCPMinimumSize)
+@@ -961,7 +1007,7 @@ func (pk *PacketBuffer) GetHeaders() (netHdr header.Network, transHdr header.Tra
+ 		}
+ 
+ 		switch icmpType := icmpHeader.Type(); icmpType {
+-		case header.ICMPv4Echo, header.ICMPv4EchoReply:
++		case header.ICMPv4Echo, header.ICMPv4EchoReply, header.ICMPv4Timestamp, header.ICMPv4TimestampReply, header.ICMPv4InfoRequest, header.ICMPv4InfoReply, header.ICMPv4AddressMaskRequest, header.ICMPv4AddressMaskReply:
+ 			return pk.Network(), icmpHeader, false, true
+ 		case header.ICMPv4DstUnreachable, header.ICMPv4TimeExceeded, header.ICMPv4ParamProblem:
+ 		default:
+@@ -1051,11 +1097,11 @@ func UpdateHeaders(n header.Network, t header.Transport, updateSRCFields, fullCh
+ 		}
+ 	case header.ICMPv4:
+ 		switch icmpType := t.Type(); icmpType {
+-		case header.ICMPv4Echo:
++		case header.ICMPv4Echo, header.ICMPv4Timestamp, header.ICMPv4InfoRequest, header.ICMPv4AddressMaskRequest:
+ 			if updateSRCFields {
+ 				t.SetIdentWithChecksumUpdate(newPortOrIdent)
+ 			}
+-		case header.ICMPv4EchoReply:
++		case header.ICMPv4EchoReply, header.ICMPv4TimestampReply, header.ICMPv4InfoReply, header.ICMPv4AddressMaskReply:
+ 			if !updateSRCFields {
+ 				t.SetIdentWithChecksumUpdate(newPortOrIdent)
+ 			}
+diff --git a/pkg/tcpip/stack/packet_buffer_read_test.go b/pkg/tcpip/stack/packet_buffer_read_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0900b8c160961adf8e07ef722cdf810c891a8f7f
+--- /dev/null
++++ b/pkg/tcpip/stack/packet_buffer_read_test.go
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: Apache-2.0
++
++package stack_test
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++func TestPacketDataReadAcrossViews(t *testing.T) {
++	data := buffer.MakeWithData([]byte("hdrabc"))
++	tail := buffer.MakeWithData([]byte("defg"))
++	data.Merge(&tail)
++	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: data})
++	defer pkt.DecRef()
++	pkt.NetworkHeader().Consume(3)
++
++	var peek bytes.Buffer
++	if n, err := pkt.Data().ReadTo(&peek, true); err != nil || n != 7 || peek.String() != "abcdefg" {
++		t.Fatalf("peek = %q, %d, %v", peek.String(), n, err)
++	}
++	buf := make([]byte, 4)
++	dst := tcpip.SliceWriter(buf)
++	if n, err := pkt.Data().ReadTo(&dst, false); n != 4 || !errors.Is(err, io.ErrShortWrite) || string(buf) != "abcd" {
++		t.Fatalf("partial read = %q, %d, %v", buf, n, err)
++	}
++	var remaining bytes.Buffer
++	if n, err := pkt.Data().ReadTo(&remaining, false); n != 3 || err != nil || remaining.String() != "efg" {
++		t.Fatalf("remaining = %q, %d, %v", remaining.String(), n, err)
++	}
++}
+diff --git a/pkg/tcpip/stack/registration.go b/pkg/tcpip/stack/registration.go
+index 18ddbb5b3073adc13875d329be58bcdab0490726..cbe95c4fa3f1a692e826faffbb73d0659f712e41 100644
+--- a/pkg/tcpip/stack/registration.go
++++ b/pkg/tcpip/stack/registration.go
+@@ -54,6 +54,8 @@ type TransportEndpointID struct {
+ //
+ // +stateify savable
+ type NetworkPacketInfo struct {
++	// SourceFragmented permits re-fragmentation after NAT normalization.
++	SourceFragmented bool
+ 	// LocalAddressBroadcast is true if the packet's local address is a broadcast
+ 	// address.
+ 	LocalAddressBroadcast bool

@@ -93,7 +93,7 @@ func (f *FDTable) saveDescriptorTable() map[int32]descriptor {
 	m := make(map[int32]descriptor)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.ForEach(context.Background(), func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
+	f.forEach(context.Background(), func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
 		m[fd] = descriptor{
 			file:  file,
 			flags: flags,
@@ -172,10 +172,19 @@ func (f *FDTable) forEachUpTo(ctx context.Context, maxFd int32, fn func(fd int32
 	})
 }
 
-// ForEach iterates over all non-nil files upto maxFd in sorted order.
+// ForEach acquires f.mu and iterates over all non-nil files upto maxFd in sorted order.
+func (f *FDTable) ForEach(ctx context.Context, fn func(fd int32, file *vfs.FileDescription, flags FDFlags) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forEach(ctx, fn)
+}
+
+// forEach iterates over all non-nil files upto maxFd in sorted order.
 //
 // It is the caller's responsibility to acquire an appropriate lock.
-func (f *FDTable) ForEach(ctx context.Context, fn func(fd int32, file *vfs.FileDescription, flags FDFlags) bool) {
+//
+// +checklocks:f.mu
+func (f *FDTable) forEach(ctx context.Context, fn func(fd int32, file *vfs.FileDescription, flags FDFlags) bool) {
 	f.forEachUpTo(ctx, MaxFdLimit, fn)
 }
 
@@ -187,7 +196,7 @@ func (f *FDTable) String() string {
 	f.mu.Lock()
 	// Can't release f.mu from defer, because vfsObj.PathnameWithDeleted
 	// should not be called under the fdtable mutex.
-	f.ForEach(ctx, func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
+	f.forEach(ctx, func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
 		if file != nil {
 			file.IncRef()
 			files[fd] = file
@@ -367,7 +376,7 @@ func (f *FDTable) SetFlags(ctx context.Context, fd int32, flags FDFlags) error {
 	}
 
 	// Update the flags.
-	if df := f.set(fd, file, flags); df != nil {
+	if df := f.swap(fd, file, flags); df != file {
 		panic("file changed")
 	}
 	return nil
@@ -386,7 +395,7 @@ func (f *FDTable) SetFlagsForRange(ctx context.Context, startFd int32, endFd int
 	for fd, err := f.fdBitmap.FirstOne(uint32(startFd)); err == nil && fd <= uint32(endFd); fd, err = f.fdBitmap.FirstOne(fd + 1) {
 		fdI32 := int32(fd)
 		file, _, _ := f.get(fdI32)
-		if df := f.set(fdI32, file, flags); df != nil {
+		if df := f.swap(fdI32, file, flags); df != file {
 			panic("file changed")
 		}
 	}
@@ -420,14 +429,11 @@ func (f *FDTable) Get(fd int32) (*vfs.FileDescription, FDFlags) {
 }
 
 // GetFDs returns a sorted list of valid fds.
-//
-// Precondition: The caller must be running on the task goroutine, or Task.mu
-// must be locked.
 func (f *FDTable) GetFDs(ctx context.Context) []int32 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	fds := make([]int32, 0, int(f.fdBitmap.GetNumOnes()))
-	f.ForEach(ctx, func(fd int32, _ *vfs.FileDescription, _ FDFlags) bool {
+	f.forEach(ctx, func(fd int32, _ *vfs.FileDescription, _ FDFlags) bool {
 		fds = append(fds, fd)
 		return true
 	})
@@ -489,7 +495,7 @@ func (f *FDTable) RemoveIf(ctx context.Context, cond func(*vfs.FileDescription, 
 	var files []*vfs.FileDescription
 
 	f.mu.Lock()
-	f.ForEach(ctx, func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
+	f.forEach(ctx, func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
 		if cond(file, flags) {
 			// Clear from table.
 			if df := f.set(fd, nil, FDFlags{}); df != nil {

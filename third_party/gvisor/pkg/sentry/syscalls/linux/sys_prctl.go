@@ -95,6 +95,24 @@ func Prctl(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 
 		return 0, nil, nil
 
+	case linux.PR_GET_SECUREBITS:
+		var securebits uintptr
+		creds := t.Credentials()
+		if creds.KeepCaps {
+			securebits |= linux.SECBIT_KEEP_CAPS
+		}
+		if creds.NoSetUIDFixup {
+			securebits |= linux.SECBIT_NO_SETUID_FIXUP
+		}
+		return securebits, nil, nil
+
+	case linux.PR_SET_SECUREBITS:
+		val := args[1].Uint64()
+		if err := t.SetSecurebits(val); err != nil {
+			return 0, nil, err
+		}
+		return 0, nil, nil
+
 	case linux.PR_SET_NAME:
 		addr := args[1].Pointer()
 		name, err := t.CopyInString(addr, linux.TASK_COMM_LEN-1)
@@ -229,6 +247,63 @@ func Prctl(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		}
 		return 0, nil, t.DropBoundingCapability(cp)
 
+	case linux.PR_CAP_AMBIENT:
+		suboption := args[1].Int()
+		switch suboption {
+		case linux.PR_CAP_AMBIENT_IS_SET:
+			if args[3].Int() != 0 || args[4].Int() != 0 {
+				return 0, nil, linuxerr.EINVAL
+			}
+			cp := linux.Capability(args[2].Uint64())
+			if !cp.Ok() {
+				return 0, nil, linuxerr.EINVAL
+			}
+			exist, err := t.AmbientCapability(cp)
+			if err != nil {
+				return 0, nil, err
+			}
+			if exist {
+				return 1, nil, nil
+			}
+			return 0, nil, nil
+
+		case linux.PR_CAP_AMBIENT_RAISE:
+			if args[3].Int() != 0 || args[4].Int() != 0 {
+				return 0, nil, linuxerr.EINVAL
+			}
+			cp := linux.Capability(args[2].Uint64())
+			if !cp.Ok() {
+				return 0, nil, linuxerr.EINVAL
+			}
+			if err := t.RaiseAmbientCapability(cp); err != nil {
+				return 0, nil, err
+			}
+			return 0, nil, nil
+
+		case linux.PR_CAP_AMBIENT_LOWER:
+			if args[3].Int() != 0 || args[4].Int() != 0 {
+				return 0, nil, linuxerr.EINVAL
+			}
+			cp := linux.Capability(args[2].Uint64())
+			if !cp.Ok() {
+				return 0, nil, linuxerr.EINVAL
+			}
+			if err := t.LowerAmbientCapability(cp); err != nil {
+				return 0, nil, err
+			}
+			return 0, nil, nil
+
+		case linux.PR_CAP_AMBIENT_CLEAR_ALL:
+			if args[2].Int() != 0 || args[3].Int() != 0 || args[4].Int() != 0 {
+				return 0, nil, linuxerr.EINVAL
+			}
+			t.ClearAmbientCapabilities()
+			return 0, nil, nil
+
+		default:
+			return 0, nil, linuxerr.EINVAL
+		}
+
 	case linux.PR_SET_CHILD_SUBREAPER:
 		// "If arg2 is nonzero, set the "child subreaper" attribute of
 		// the calling process; if arg2 is zero, unset the attribute."
@@ -262,6 +337,19 @@ func Prctl(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 			}
 		}
 		return 0, nil, t.MemoryManager().SetVMAAnonName(args[2].Pointer(), args[3].Uint64(), name, nameIsNil)
+
+		// gVisor always uses tagged address ABI, so these syscalls are no-ops.
+	case linux.PR_SET_TAGGED_ADDR_CTRL:
+		if t.Arch().Arch() != arch.ARM64 || args[1].Uint64() != linux.PR_TAGGED_ADDR_ENABLE || args[2].Uint64() != 0 || args[3].Uint64() != 0 || args[4].Uint64() != 0 {
+			return 0, nil, linuxerr.EINVAL
+		}
+		return 0, nil, nil
+
+	case linux.PR_GET_TAGGED_ADDR_CTRL:
+		if t.Arch().Arch() != arch.ARM64 || args[1].Uint64() != 0 || args[2].Uint64() != 0 || args[3].Uint64() != 0 || args[4].Uint64() != 0 {
+			return 0, nil, linuxerr.EINVAL
+		}
+		return linux.PR_TAGGED_ADDR_ENABLE, nil, nil
 
 	case linux.PR_GET_TIMING,
 		linux.PR_SET_TIMING,

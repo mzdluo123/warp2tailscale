@@ -36,6 +36,9 @@ type ImportOptions struct {
 	UID           auth.KUID
 	GID           auth.KGID
 	ContainerName string
+
+	// SupportTTYs indicates whether TTYs other than the console TTY should be imported as TTYs.
+	SupportTTYs bool
 }
 
 // Import imports a map of FDs into the given FDTable. If console is true,
@@ -77,7 +80,7 @@ func Import(ctx context.Context, fdTable *kernel.FDTable, fds map[int]*fd.FD, op
 		}
 		var appFile *vfs.FileDescription
 
-		fdOpts.RestoreKey = host.MakeRestoreID(opts.ContainerName, appFD)
+		fdOpts.RestoreKey = host.MakeResourceID(opts.ContainerName, appFD)
 		if opts.Console && appFD < 3 {
 			// Import the file as a host TTY file.
 			if ttyFile == nil {
@@ -94,13 +97,14 @@ func Import(ctx context.Context, fdTable *kernel.FDTable, fds map[int]*fd.FD, op
 				// FDs.
 				ttyFile = appFile
 			} else {
-				// Re-use the existing TTY file, as all three stdio FDs must point to
+				// Reuse the existing TTY file, as all three stdio FDs must point to
 				// the same fs.File in order to share TTY state, specifically the
 				// foreground process group id.
 				appFile = ttyFile
 			}
 		} else {
 			var err error
+			fdOpts.IsTTY = opts.SupportTTYs && host.IsTTY(hostFD.FD())
 			appFile, err = host.NewFD(ctx, mnt, hostFD.FD(), &fdOpts)
 			if err != nil {
 				return nil, err

@@ -130,30 +130,46 @@ type Watchdog struct {
 	// k is where the tasks come from.
 	k *kernel.Kernel
 
-	// stop is used to notify to watchdog should stop.
+	// stop carries stop requests to the monitoring loop. The channel is
+	// initialized by New and reused across runs; it is never closed or replaced.
 	stop chan struct{}
 
-	// done is used to notify when the watchdog has stopped.
+	// done acknowledges the loop's last access to monitoring state, before its
+	// deferred timer cleanup. Like stop, the channel is immutable and reused.
 	done chan struct{}
 
-	// offenders map contains all tasks that are currently stuck.
+	// offenders contains all tasks that are currently stuck. After initialization
+	// it is used only by the monitoring goroutine. checklocks does not model
+	// goroutine ownership.
 	offenders map[*kernel.Task]*offender
 
 	// lastStackDump tracks the last time a stack dump was generated to prevent
 	// spamming the log.
+	//
+	// The monitoring goroutine owns it after Start. Before the first Start,
+	// waitForStart may access it with mu held and startCalled false. checklocks
+	// cannot express this conditional goroutine/mutex ownership.
 	lastStackDump time.Time
 
-	// lastRun is set to the last time the watchdog executed a monitoring loop.
+	// lastRun is the CPU-clock time of the last monitoring pass.
+	//
+	// Start initializes it before launching the loop, which then owns it.
+	// Stop holds mu until the loop acknowledges its last access, preventing a
+	// later Start from resetting it concurrently. checklocks cannot express
+	// this ownership handoff.
 	lastRun ktime.Time
 
-	// mu protects the fields below.
 	mu sync.Mutex
 
 	// running is true if the watchdog is running.
+	//
+	// +checklocks:mu
 	running bool
 
 	// startCalled is true if Start has ever been called. It remains true
 	// even if Stop is called.
+	//
+	// +checklocks:mu
 	startCalled bool
 }
 
@@ -184,6 +200,8 @@ func New(k *kernel.Kernel, opts Opts) *Watchdog {
 }
 
 // Start starts the watchdog.
+//
+// +checklocksexclude:w.mu
 func (w *Watchdog) Start() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -197,14 +215,18 @@ func (w *Watchdog) Start() {
 		log.Infof("Watchdog task timeout disabled")
 		return
 	}
-	w.lastRun = w.k.MonotonicClock().Now()
+	w.lastRun = w.k.CPUClockNow()
 
 	log.Infof("Starting watchdog, period: %v, timeout: %v, action: %v", w.period, w.TaskTimeout, w.TaskTimeoutAction)
 	go w.loop() // S/R-SAFE: watchdog is stopped during save and restarted after restore.
 	w.running = true
 }
 
-// Stop requests the watchdog to stop and wait for it.
+// Stop requests the watchdog to stop and waits until the monitoring loop no
+// longer accesses monitoring state. It does not wait for deferred timer
+// cleanup.
+//
+// +checklocksexclude:w.mu
 func (w *Watchdog) Stop() {
 	if w.TaskTimeout == 0 {
 		return
@@ -236,7 +258,7 @@ func (w *Watchdog) waitForStart() {
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeWatchdogStuckStartup)
 
 	var buf bytes.Buffer
-	buf.WriteString(fmt.Sprintf("Watchdog.Start() not called within %s", w.StartupTimeout))
+	fmt.Fprintf(&buf, "Watchdog.Start() not called within %s", w.StartupTimeout)
 	var stuckTasks map[int64]struct{}
 	forceStackDump := false
 	w.doAction(w.StartupTimeoutAction, forceStackDump, stuckTasks, &buf)
@@ -244,14 +266,36 @@ func (w *Watchdog) waitForStart() {
 
 // loop is the main watchdog routine. It only returns when 'Stop()' is called.
 func (w *Watchdog) loop() {
+	// timer fires w.period after each Reset. It is left stopped and drained
+	// while the watchdog is parked, so an idle sentry arms no host timer and is
+	// not woken every w.period for nothing.
+	timer := time.NewTimer(w.period)
+	defer timer.Stop()
+	timer.Stop()
+
 	// Loop until someone stops it.
 	for {
+		// Park while the sentry is idle. The watchdog only reports tasks stuck
+		// in TaskGoroutineRunningSys, and such a task counts as running, so
+		// while no task is running there is nothing to detect; moreover the CPU
+		// clock that measures how long a task has been stuck is frozen then.
+		// WaitForTaskActivity returns as soon as a task becomes runnable (or
+		// immediately if one already is), at which point we resume monitoring.
+		if !w.k.WaitForTaskActivity(w.stop) {
+			w.done <- struct{}{}
+			return
+		}
+
+		timer.Reset(w.period)
 		select {
 		case <-w.stop:
 			w.done <- struct{}{}
 			return
-		case <-time.After(w.period):
+		case <-timer.C:
 			w.runTurn()
+			// Re-check for idle at the top of the loop. The timer has fired and
+			// been drained, so if the sentry is now idle we park with no host
+			// timer armed.
 		}
 	}
 }
@@ -324,11 +368,11 @@ func (w *Watchdog) runTurn() {
 // report takes appropriate action when a stuck task is detected.
 func (w *Watchdog) report(offenders map[*kernel.Task]*offender, newTaskFound bool, now ktime.Time) {
 	var buf bytes.Buffer
-	buf.WriteString(fmt.Sprintf("Sentry detected %d stuck task(s):\n", len(offenders)))
+	fmt.Fprintf(&buf, "Sentry detected %d stuck task(s):\n", len(offenders))
 	stuckTasks := make(map[int64]struct{})
 	for t, o := range offenders {
 		tid := w.k.TaskSet().Root.IDOfTask(t)
-		buf.WriteString(fmt.Sprintf("\tTask tid: %v (goroutine %d), entered RunSys state %v ago.\n", tid, t.GoroutineID(), now.Sub(o.lastUpdateTime)))
+		fmt.Fprintf(&buf, "\tTask tid: %v (goroutine %d), entered RunSys state %v ago.\n", tid, t.GoroutineID(), now.Sub(o.lastUpdateTime))
 		stuckTasks[t.GoroutineID()] = struct{}{}
 	}
 	buf.WriteString("Search for 'goroutine <id>' in the stack dump to find the offending goroutine(s)")
@@ -342,12 +386,16 @@ func (w *Watchdog) reportStuckWatchdog() {
 	buf.WriteString("Watchdog goroutine is stuck")
 	var stuckTasks map[int64]struct{}
 	forceStackDump := false
-	w.doAction(w.StartupTimeoutAction, forceStackDump, stuckTasks, &buf)
+	w.doAction(w.TaskTimeoutAction, forceStackDump, stuckTasks, &buf)
 }
 
 // doAction will take the given action. If the action is LogWarning, the stack
 // is not always dumped to the log to prevent log flooding. "forceStack"
 // guarantees that the stack will be dumped regardless.
+//
+// Preconditions: The caller must be the monitoring goroutine, or waitForStart
+// with mu held and startCalled false. checklocks cannot express this
+// conditional goroutine/mutex ownership.
 func (w *Watchdog) doAction(action Action, forceStack bool, stuckTasks map[int64]struct{}, msg *bytes.Buffer) {
 	switch action {
 	case LogWarning:
@@ -355,7 +403,7 @@ func (w *Watchdog) doAction(action Action, forceStack bool, stuckTasks map[int64
 		// stack dump was generated.
 		if !forceStack && time.Since(w.lastStackDump) < stackDumpSameTaskPeriod {
 			msg.WriteString("\n...[stack dump skipped]...")
-			log.Warningf(msg.String())
+			log.Warningf("%s", msg.String())
 			return
 		}
 		log.TracebackAll(msg.String())

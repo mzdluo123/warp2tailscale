@@ -18,11 +18,13 @@ import (
 	"fmt"
 	"os"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -31,8 +33,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
-// The syscall message consists of sentry and stub messages.
-const syscallThreadMessageSize = hostarch.PageSize * 2
+// syscallThreadMessageSize is the size of the syscall message, which consists
+// of sentry and stub messages (one page each).
+var syscallThreadMessageSize = uintptr(hostarch.PageSize * 2)
 
 // syscallThread implements the process of calling syscalls in a stub process.
 //
@@ -85,8 +88,9 @@ func (t *syscallThread) init(seccompNotify bool) error {
 		Kind: usage.System,
 		Dir:  pgalloc.TopDown,
 	}
-	fr, err := t.subproc.memoryFile.Allocate(syscallThreadMessageSize, opts)
+	fr, err := t.subproc.memoryFile.Allocate(uint64(syscallThreadMessageSize), opts)
 	if err != nil {
+		t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
 		return err
 	}
 
@@ -137,9 +141,9 @@ func (t *syscallThread) destroy() {
 	if t.stubAddr != 0 {
 		_, err := t.thread.syscallIgnoreInterrupt(&t.thread.initRegs, unix.SYS_MUNMAP,
 			arch.SyscallArgument{Value: t.stubAddr},
-			arch.SyscallArgument{Value: uintptr(syscallThreadMessageSize)})
+			arch.SyscallArgument{Value: syscallThreadMessageSize})
 		if err != nil {
-			panic(fmt.Sprintf("munmap failed: %v", err))
+			t.thread.Warningf("munmap failed: %v", err)
 		}
 	}
 	t.subproc.memoryFile.DecRef(t.stackRange)
@@ -181,7 +185,7 @@ func (t *syscallThread) mapMessageIntoStub() error {
 		arch.SyscallArgument{Value: uintptr(unix.PROT_READ | unix.PROT_WRITE)},
 		arch.SyscallArgument{Value: unix.MAP_SHARED | unix.MAP_FILE | unix.MAP_FIXED},
 		arch.SyscallArgument{Value: uintptr(t.subproc.memoryFile.FD())},
-		arch.SyscallArgument{Value: uintptr(t.stackRange.Start + hostarch.PageSize)})
+		arch.SyscallArgument{Value: uintptr(t.stackRange.Start + uint64(hostarch.PageSize))})
 	return err
 }
 
@@ -192,11 +196,12 @@ func (t *syscallThread) attach() error {
 	}
 	// We need to unblock signals, because the TRAP signal is used to run
 	// syscalls via ptrace.
-	t.unmaskAllSignalsAttached()
-	return nil
+	return t.unmaskAllSignalsAttached()
 }
 
 const maxErrno = 4095
+
+var stubSyscallErrorLogger = log.BasicRateLimitedLogger(time.Minute)
 
 func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (uintptr, error) {
 	if t.subproc.dead.Load() {
@@ -214,9 +219,8 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 	}
 
 	if t.seccompNotify != nil {
-		if errno := t.kickSeccompNotify(); errno != 0 {
-			t.thread.kill()
-			t.thread.Warningf("failed sending request to syscall thread: %s", errno)
+		if err := t.notifySeccompThread(); err != nil {
+			t.thread.Warningf("%s", err)
 			return 0, errDeadSubprocess
 		}
 		if err := t.waitForSeccompNotify(); err != nil {
@@ -237,8 +241,40 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 
 	errno := -uintptr(stubMsg.ret)
 	if errno > 0 && errno < maxErrno {
-		return 0, fmt.Errorf("stub syscall (%x, %#v) failed with %w", sysno, args, unix.Errno(errno))
+		err := unix.Errno(errno)
+		stubSyscallErrorLogger.Infof("stub syscall (%x, %#v) failed with %v", sysno, args, err)
+		return 0, err
 	}
 
 	return uintptr(stubMsg.ret), nil
+}
+
+// kill marks subproc dead, wakes sleeping contexts, and kills the syscall
+// thread without acquiring aliveMu (avoiding self-deadlock when called from
+// s.syscall, which already holds s.aliveMu.RLock()).
+func (t *syscallThread) kill() {
+	if t.subproc != nil && t.subproc.dead.CompareAndSwap(false, true) {
+		t.subproc.wakeAllContexts()
+	}
+	t.thread.kill()
+}
+
+func (t *syscallThread) notifySeccompThread() error {
+	for {
+		errno := t.kickSeccompNotify()
+		switch errno {
+		case 0:
+			return nil
+		case unix.ENOENT:
+			// The notification we are responding to was interrupted before this
+			// response was delivered. The kernel will reissue a notification for the
+			// same blocked syscall, so wait for it and retry with the refreshed ID.
+			if err := t.waitForSeccompNotify(); err != nil {
+				return fmt.Errorf("failed resynchronizing seccomp notify: %w", err)
+			}
+		default:
+			t.kill()
+			return fmt.Errorf("failed sending request to syscall thread: %w", errno)
+		}
+	}
 }

@@ -38,19 +38,32 @@ type Stack interface {
 	// interface indexes to a slice of associated interface address properties.
 	InterfaceAddrs() map[int32][]InterfaceAddr
 
+	// InterfaceIDs returns all network interface indexes in a
+	// deterministic order matching the interface registration order.
+	// This matches Linux kernel behavior where interfaces are ordered
+	// by their ifindex in the dev_index_head hash table.
+	InterfaceIDs() []int32
+
 	// AddInterfaceAddr adds an address to the network interface identified by
 	// idx.
-	AddInterfaceAddr(idx int32, addr InterfaceAddr) error
+	AddInterfaceAddr(ctx context.Context, idx int32, addr InterfaceAddr) error
 
 	// SetInterface modifies or adds a new interface.
 	SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Error
 
 	// RemoveInterfaceAddr removes an address from the network interface
 	// identified by idx.
-	RemoveInterfaceAddr(idx int32, addr InterfaceAddr) error
+	RemoveInterfaceAddr(ctx context.Context, idx int32, addr InterfaceAddr) error
 
 	// SupportsIPv6 returns true if the stack supports IPv6 connectivity.
 	SupportsIPv6() bool
+
+	// IPv6KeepAddrOnDown returns true if IPv6 should keep permanent, non-local
+	// addresses when an interface goes down.
+	IPv6KeepAddrOnDown() bool
+
+	// SetIPv6KeepAddrOnDown changes IPv6 keep_addr_on_down behavior.
+	SetIPv6KeepAddrOnDown(bool) error
 
 	// TCPReceiveBufferSize returns TCP receive buffer size settings.
 	TCPReceiveBufferSize() (TCPBufferSize, error)
@@ -100,13 +113,8 @@ type Stack interface {
 	// Restore restarts the network stack after restore.
 	Restore()
 
-	// ReplaceConfig replaces the new network stack configuration to the
-	// loaded or saved network stack after restore.
-	// TODO(b/379115439): This method is a workaround to update netstack config
-	// during restore. It should be removed after a new method is added to
-	// extract the complete config from the spec and update it in the loaded
-	// stack during restore.
-	ReplaceConfig(st Stack)
+	// ResetConfig resets the stack's NICs and configuration.
+	ResetConfig()
 
 	// Destroy the network stack.
 	Destroy()
@@ -124,6 +132,15 @@ type Stack interface {
 	// SetForwarding enables or disables packet forwarding between NICs.
 	SetForwarding(protocol tcpip.NetworkProtocolNumber, enable bool) error
 
+	// GetAllowExternalLoopbackTraffic returns whether acceptance of martian
+	// loopback packets (Linux net.ipv4.conf.*.route_localnet) is enabled for the
+	// protocol.
+	GetAllowExternalLoopbackTraffic(protocol tcpip.NetworkProtocolNumber) (bool, error)
+
+	// SetAllowExternalLoopbackTraffic enables or disables acceptance of martian
+	// loopback packets (Linux net.ipv4.conf.*.route_localnet) for the protocol.
+	SetAllowExternalLoopbackTraffic(protocol tcpip.NetworkProtocolNumber, enable bool) error
+
 	// PortRange returns the UDP and TCP inclusive range of ephemeral ports
 	// used in both IPv4 and IPv6.
 	PortRange() (uint16, uint16)
@@ -131,12 +148,6 @@ type Stack interface {
 	// SetPortRange sets the UDP and TCP IPv4 and IPv6 ephemeral port range
 	// (inclusive).
 	SetPortRange(start uint16, end uint16) error
-
-	// EnableSaveRestore enables netstack s/r.
-	EnableSaveRestore() error
-
-	// IsSaveRestoreEnabled returns true when netstack s/r is enabled.
-	IsSaveRestoreEnabled() bool
 
 	// Stats returns the network stats.
 	Stats() tcpip.Stats
@@ -172,6 +183,9 @@ type Interface struct {
 
 	// Master is the index of the main controlling interface in a bonded setup.
 	Master uint32
+
+	// Kind is the link kind (e.g. "veth", "bridge").
+	Kind string
 }
 
 // InterfaceAddr contains information about a network interface address.
@@ -300,4 +314,9 @@ type VethPeerReq struct {
 	Req InterfaceRequest
 	// Stack is the stack where the second end has to be added.
 	Stack Stack
+}
+
+// NetworkArgs configures a network stack directly.
+type NetworkArgs interface {
+	ConfigureNetwork(s Stack) error
 }

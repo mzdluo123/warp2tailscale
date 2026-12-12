@@ -1,0 +1,31 @@
+diff --git a/feature/conn25/datapath_test.go b/feature/conn25/datapath_test.go
+index aee3cc2d76eeb3af2df2a78bbfda7d70a4a5d133..35419c2a74fc54ddfd03833e94cc30b6d6af3721 100644
+--- a/feature/conn25/datapath_test.go
++++ b/feature/conn25/datapath_test.go
+@@ -695,14 +695,20 @@ func TestUnmappedTransitIPRejectWithFullInjectionQueue(t *testing.T) {
+ 					netip.AddrPortFrom(tn.transitIP, serverPort),
+ 				)
+ 
+-				// Fill the injection queue (depth 1) and leave it unread,
++				// Fill the injection queue and leave it unread,
+ 				// as its reader may be blocked behind wireguard-go's
+ 				// device.peers lock held by RemovePeer.
+-				if err := tun.TryInjectOutbound(tn.udpPacket(
+-					netip.AddrPortFrom(tn.clientSrcIP, clientPort),
+-					netip.AddrPortFrom(tn.magicIP, serverPort),
+-				).Buffer()); err != nil {
+-					t.Fatal(err)
++				for {
++					err := tun.TryInjectOutbound(tn.udpPacket(
++						netip.AddrPortFrom(tn.clientSrcIP, clientPort),
++						netip.AddrPortFrom(tn.magicIP, serverPort),
++					).Buffer())
++					if errors.Is(err, tstun.ErrInjectionQueueFull) {
++						break
++					}
++					if err != nil {
++						t.Fatal(err)
++					}
+ 				}
+ 
+ 				done := make(chan filter.Response, 1)

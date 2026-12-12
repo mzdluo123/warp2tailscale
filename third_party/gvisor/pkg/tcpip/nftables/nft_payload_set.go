@@ -24,7 +24,6 @@ import (
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // payloadSet is an operation that sets data in the packet payload to the value
@@ -33,8 +32,8 @@ import (
 type payloadSet struct {
 	base       payloadBase // Payload base to access data from.
 	offset     uint8       // Number of bytes to skip after the base for data.
-	blen       uint8       // Number of bytes to load.
-	sreg       uint8       // Number of the source register.
+	blen       int         // Number of bytes to load.
+	sregIdx    int         // Index of the source register in registerSet.data.
 	csumType   uint8       // Type of checksum to use.
 	csumOffset uint8       // Number of bytes to skip after the base for checksum.
 	csumFlags  uint8       // Flags for checksum.
@@ -86,32 +85,56 @@ func newPayloadSet(base payloadBase, offset, blen, sreg, csumType, csumOffset, c
 	if csumFlags&^linux.NFT_PAYLOAD_L4CSUM_PSEUDOHDR != 0 {
 		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("invalid checksum flags: %d", csumFlags))
 	}
-	return &payloadSet{base: base, offset: offset, blen: blen, sreg: sreg,
+	sregIdx, err := regNumToIdx(sreg, int(blen))
+	if err != nil {
+		return nil, err
+	}
+	return &payloadSet{base: base, offset: offset, blen: int(blen), sregIdx: sregIdx,
 		csumType: csumType, csumOffset: csumOffset, csumFlags: csumFlags}, nil
 }
 
+func (op *payloadSet) deepCopy() operation {
+	opCopy := *op
+	return &opCopy
+}
+
+// updateReferences implements operation.updateReferences.
+func (op *payloadSet) updateReferences(table *Table, sourceTable *Table, sourceOp operation) {}
+
+// destroy implements operation.destroy.
+func (op *payloadSet) destroy() {}
+
 // evaluate for PayloadSet sets data in the packet payload to the value in the
 // source register.
-func (op payloadSet) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *Rule) {
+func (op payloadSet) evaluate(regs *registerSet, evalCtx opEvalCtx) {
+	pkt := evalCtx.pkt
+
 	// Gets the packet payload.
 	payload := getPayloadBuffer(pkt, op.base)
+	offset := int(op.offset)
 
 	// Breaks if could not retrieve packet data.
-	if payload == nil || len(payload) < int(op.offset+op.blen) {
-		regs.verdict = stack.NFVerdict{Code: VC(linux.NFT_BREAK)}
+	if payload == nil || len(payload) < offset+op.blen {
+		regs.verdict = Verdict{Code: VC(linux.NFT_BREAK)}
 		return
 	}
 
 	// Gets the register data assumed to be in Big Endian.
-	regData := getRegisterBuffer(regs, op.sreg)[:op.blen]
+	regData := regs.data[op.sregIdx : op.sregIdx+op.blen]
 
 	// Returns early if the source data is the same as the existing payload data.
-	if slices.Equal(regData, payload[op.offset:op.offset+op.blen]) {
+	if slices.Equal(regData, payload[offset:offset+op.blen]) {
+		return
+	}
+	// A failed checksum lookup must not modify the packet. Check before the
+	// deferred payload write, which also runs when evaluation returns early.
+	if op.csumType == linux.NFT_PAYLOAD_CSUM_INET && int(op.csumOffset)+2 > len(payload) {
+		regs.verdict = Verdict{Code: VC(linux.NFT_BREAK)}
 		return
 	}
 
 	// Sets payload data to source register data after checksum updates.
-	defer copy(payload[op.offset:op.offset+op.blen], regData)
+	defer copy(payload[offset:offset+op.blen], regData)
 
 	// Specifies no checksum updates.
 	if op.csumType != linux.NFT_PAYLOAD_CSUM_INET && op.csumFlags == 0 {
@@ -122,22 +145,22 @@ func (op payloadSet) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *
 	// Note: Checksums are done on 2-byte boundaries, so we must append the
 	// surrounding bytes in our checksum calculations if the beginning or end
 	// of the checksum is not aligned to a 2-byte boundary.
-	begin := op.offset
-	end := op.offset + op.blen
+	begin := offset
+	end := offset + op.blen
 	if begin%2 != 0 {
 		begin--
 	}
-	if end%2 != 0 && end != uint8(len(payload)) {
+	if end%2 != 0 && end != len(payload) {
 		end++
 	}
 	tempOld := make([]byte, end-begin)
 	copy(tempOld, payload[begin:end])
 	tempNew := make([]byte, end-begin)
-	if begin != op.offset {
+	if begin != offset {
 		tempNew[0] = payload[begin]
 	}
-	copy(tempNew[op.offset-begin:], regData)
-	if end != op.offset+op.blen {
+	copy(tempNew[offset-begin:], regData)
+	if end != offset+op.blen {
 		tempNew[len(tempNew)-1] = payload[end-1]
 	}
 	oldDataCsum := checksum.Checksum(tempOld, 0)
@@ -148,11 +171,23 @@ func (op payloadSet) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *
 		// Reads the old checksum from the packet payload.
 		oldTotalCsum := binary.BigEndian.Uint16(payload[op.csumOffset:])
 
+		updateUDPCsum := op.base == linux.NFT_PAYLOAD_TRANSPORT_HEADER && pkt.TransportProtocolNumber == header.UDPProtocolNumber
+
+		// If the UDP checksum is 0, it means the checksum is not set.
+		if updateUDPCsum && oldTotalCsum == 0 {
+			return
+		}
+
 		// New Total = Old Total - Old Data + New Data
 		// Logic is very similar to checksum.checksumUpdate2ByteAlignedUint16
 		// in gvisor/pkg/tcpip/header/checksum.go
 		newTotalCsum := checksum.Combine(^oldTotalCsum, checksum.Combine(newDataCsum, ^oldDataCsum))
-		checksum.Put(payload[op.csumOffset:], ^newTotalCsum)
+		csum := ^newTotalCsum
+		// If the UDP checksum is 0, set it to all ones.
+		if updateUDPCsum && csum == 0 {
+			csum = 0xFFFF
+		}
+		checksum.Put(payload[op.csumOffset:], csum)
 	}
 
 	// Separately updates the L4 checksum if the pseudo-header flag is set.
@@ -177,20 +212,28 @@ func (op payloadSet) evaluate(regs *registerSet, pkt *stack.PacketBuffer, rule *
 				transport = header.IGMP(tBytes)
 			}
 			if transport != nil { // only updates if the transport header is present.
+				isUDP := pkt.TransportProtocolNumber == header.UDPProtocolNumber
+				if isUDP && transport.Checksum() == 0 {
+					return
+				}
 				// New Total = Old Total - Old Data + New Data (same as above)
-				transport.SetChecksum(^checksum.Combine(^transport.Checksum(), checksum.Combine(newDataCsum, ^oldDataCsum)))
+				csum := ^checksum.Combine(^transport.Checksum(), checksum.Combine(newDataCsum, ^oldDataCsum))
+				if isUDP && csum == 0 {
+					csum = 0xFFFF
+				}
+				transport.SetChecksum(csum)
 			}
 		}
 	}
 }
 
 func (op payloadSet) GetExprName() string {
-	return "payload"
+	return OpTypePayload.String()
 }
 
 func (op payloadSet) Dump() ([]byte, *syserr.AnnotatedError) {
 	m := &nlmsg.Message{}
-	m.PutAttr(linux.NFTA_PAYLOAD_SREG, nlmsg.PutU32(uint32(op.sreg)))
+	m.PutAttr(linux.NFTA_PAYLOAD_SREG, formatRegIdxForDump(op.sregIdx))
 	m.PutAttr(linux.NFTA_PAYLOAD_BASE, nlmsg.PutU32(uint32(op.base)))
 	m.PutAttr(linux.NFTA_PAYLOAD_OFFSET, nlmsg.PutU32(uint32(op.offset)))
 	m.PutAttr(linux.NFTA_PAYLOAD_LEN, nlmsg.PutU32(uint32(op.blen)))
@@ -198,6 +241,11 @@ func (op payloadSet) Dump() ([]byte, *syserr.AnnotatedError) {
 	m.PutAttr(linux.NFTA_PAYLOAD_CSUM_OFFSET, nlmsg.PutU32(uint32(op.csumOffset)))
 	m.PutAttr(linux.NFTA_PAYLOAD_CSUM_FLAGS, nlmsg.PutU32(uint32(op.csumFlags)))
 	return m.Buffer(), nil
+}
+
+// checkCompatibility implements operation.checkCompatibility.
+func (op payloadSet) checkCompatibility(cCtx *opCompatCtx) *syserr.AnnotatedError {
+	return nil
 }
 
 func initPayloadSet(tab *Table, attrs map[uint16]nlmsg.BytesView) (*payloadSet, *syserr.AnnotatedError) {

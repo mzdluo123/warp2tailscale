@@ -31,6 +31,7 @@
 //	            dentry.handleMu
 //	              dentry.dataMu
 //	          filesystem.ancestryMu
+//	          filesystem.devMu
 //	          filesystem.inoMu
 //	          filesystem.inodeMu
 //	specialFileFD.mu
@@ -58,6 +59,7 @@ import (
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	fslock "gvisor.dev/gvisor/pkg/sentry/fsimpl/lock"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -89,9 +91,18 @@ const (
 	moptOverlayfsStaleRead       = "overlayfs_stale_read"
 	moptDisableFileHandleSharing = "disable_file_handle_sharing"
 	moptDisableFifoOpen          = "disable_fifo_open"
+	moptCharDevicePolicy         = "char_device_policy"
+	moptVirtualInodeNumbers      = "virtual_inode_numbers"
 
 	// Directfs options.
 	moptDirectfs = "directfs"
+)
+
+// Valid values for the "char_device_policy" mount option.
+const (
+	charDevPolicyEmulatedOnly   = "emulated-only"
+	charDevPolicyPreferEmulated = "prefer-emulated"
+	charDevPolicyPassthrough    = "passthrough"
 )
 
 // Valid values for the "cache" mount option.
@@ -146,6 +157,9 @@ func (cache *stringFixedCache) add(name string) string {
 
 // +stateify savable
 type dentryCache struct {
+	// isGlobal indicates that this cache is shared across filesystems.
+	// isGlobal is immutable and preserved across checkpoint/restore.
+	isGlobal bool
 	// maxCachedDentries is the maximum number of cacheable dentries.
 	// maxCachedDentries is immutable.
 	maxCachedDentries uint64
@@ -167,7 +181,7 @@ func SetDentryCacheSize(size int) {
 		log.Warningf("Global dentry cache has already been initialized. Ignoring subsequent attempt.")
 		return
 	}
-	globalDentryCache = &dentryCache{maxCachedDentries: uint64(size)}
+	globalDentryCache = &dentryCache{isGlobal: true, maxCachedDentries: uint64(size)}
 }
 
 // globalDentryCache is a global cache of dentries across all gofer clients.
@@ -202,7 +216,9 @@ type filesystem struct {
 	// clock is a realtime clock used to set timestamps in file operations.
 	clock ktime.Clock
 
-	// devMinor is the filesystem's minor device number. devMinor is immutable.
+	// devMinor is the filesystem's minor device number. It is used for
+	// synthetic files, and for all files if opts.virtualInodeNumbers.
+	// devMinor is immutable.
 	devMinor uint32
 
 	// root is the root dentry. root is immutable.
@@ -232,18 +248,29 @@ type filesystem struct {
 	syncableDentries dentryList
 	specialFileFDs   specialFDList
 
+	// devMinorByHostDev maps host device numbers, as encoded by unix.Mkdev,
+	// to minor device numbers assigned to files on those devices. It is only
+	// used if !opts.virtualInodeNumbers. Host device numbers may change
+	// across checkpoint/restore, so devMinorByHostDev is rebuilt on restore.
+	// devMinorByHostDev is protected by devMu.
+	devMu             sync.RWMutex `state:"nosave"`
+	devMinorByHostDev map[uint64]uint32
+
 	// inoByKey maps previously-observed device ID and host inode numbers to
-	// internal inode numbers assigned to those files. inoByKey is not preserved
-	// across checkpoint/restore because inode numbers may be reused between
+	// internal inode numbers assigned to those files. It is only used if
+	// opts.virtualInodeNumbers. inoByKey is not preserved across
+	// checkpoint/restore because inode numbers may be reused between
 	// different gofer processes, so inode numbers may be repeated for different
 	// files across checkpoint/restore. inoByKey is protected by inoMu.
 	inoMu    sync.Mutex        `state:"nosave"`
 	inoByKey map[inoKey]uint64 `state:"nosave"`
 	// inodeByKey maps inoKey to non-directory inodes. inodeByKey is protected by
-	// inodeMu. inodeByKey is similar to inoByKey, except that is not an
+	// inodeMu. inodeByKey is similar to inoByKey, except that it is not an
 	// ever-growing map. This is to allow for the sharing of inodes across
-	// dentries. As non-directory dentries are destroyed, their associated inode
-	// entry in this map is cleared.
+	// dentries. An entry may be replaced by a newer inode if the host reuses
+	// inoKey for a different file type; as non-directory inodes are destroyed,
+	// their entry in this map is cleared if it still points to the destroyed
+	// inode.
 	inodeMu    sync.Mutex        `state:"nosave"`
 	inodeByKey map[inoKey]*inode `state:"nosave"`
 
@@ -262,15 +289,22 @@ type filesystem struct {
 	released atomicbitops.Int32
 }
 
-// getOrCreateInode returns an inode for the given inoKey, to avoid creating
-// multiple inodes objects for the same inoKey. This is useful for sharing
-// inodes across dentries.
+// getOrCreateInode returns an inode for the given inoKey and fileType, to
+// avoid creating multiple inode objects for the same file. This is useful for
+// sharing inodes across dentries.
+//
+// A cached inode with a different fileType is treated as a miss (for example,
+// when the host filesystem unlinks a file and recycles its inode number for a
+// new file of a different type while the old gofer.inode is still referenced
+// in the sentry). Sharing here is best-effort under concurrent walks across an
+// inode-number reuse race (last writer takes the slot, degrading a later walk
+// to another miss rather than panicking).
 //
 // If a miss, `createInode` is called and the result is cached. If a hit,
 // `onCacheHit` is called. This path locks fs.inodeMu.
 //
 // The caller is responsible for decrementing the inode's reference count when done.
-func (fs *filesystem) getOrCreateInode(inoKey inoKey, dontCache bool, onCacheHit func(), createInode func() *inode) *inode {
+func (fs *filesystem) getOrCreateInode(inoKey inoKey, fileType uint32, dontCache bool, onCacheHit func(), createInode func() *inode) *inode {
 	if dontCache {
 		// Create a new inode and return it bypassing the cache. This is used for
 		// creating inodes that are not meant to be shared across dentries.
@@ -278,7 +312,7 @@ func (fs *filesystem) getOrCreateInode(inoKey inoKey, dontCache bool, onCacheHit
 	}
 	fs.inodeMu.Lock()
 	defer fs.inodeMu.Unlock()
-	if cachedInode, ok := fs.inodeByKey[inoKey]; ok {
+	if cachedInode, ok := fs.inodeByKey[inoKey]; ok && cachedInode.fileType() == fileType {
 		onCacheHit()
 		cachedInode.incRef()
 		return cachedInode
@@ -334,9 +368,42 @@ type filesystemOptions struct {
 	// are disallowed.
 	disableFifoOpen bool
 
+	// charDevicePolicy controls whether opens of character device files are
+	// dispatched to the sentry's device registry, passed through to the host
+	// via the gofer, or a combination of both.
+	charDevicePolicy charDevicePolicy
+
+	// If virtualInodeNumbers is true, files are assigned sequential inode
+	// numbers, recorded in filesystem.inoByKey, and the filesystem's device
+	// number. Otherwise files report their host inode numbers, and their host
+	// device numbers are mapped to sandbox-private device numbers.
+	virtualInodeNumbers bool
+
 	// directfs holds options for directfs mode.
 	directfs directfsOpts
 }
+
+// charDevicePolicy tells how opens of character device files are handled.
+// It is set by the "char_device_policy" mount option.
+//
+// +stateify savable
+type charDevicePolicy int
+
+const (
+	// charDevEmulatedOnly dispatches all character device opens to the
+	// sentry's device registry. Opens of devices the sentry does not
+	// implement fail with ENXIO. This is the default.
+	charDevEmulatedOnly charDevicePolicy = iota
+
+	// charDevPreferEmulated dispatches opens of sentry-implemented devices
+	// to the sentry's device registry, and opens the rest through the gofer,
+	// exposing the corresponding host devices.
+	charDevPreferEmulated
+
+	// charDevPassthrough opens all character devices through the gofer,
+	// exposing the corresponding host devices.
+	charDevPassthrough
+)
 
 // +stateify savable
 type directfsOpts struct {
@@ -410,9 +477,9 @@ const (
 //
 // +stateify savable
 type InternalFilesystemOptions struct {
-	// If UniqueID is non-empty, it is an opaque string used to reassociate the
-	// filesystem with a new server FD during restoration from checkpoint.
-	UniqueID vfs.RestoreID
+	// If UniqueID is non-empty, it is used to reassociate the filesystem with
+	// a new server FD during restoration from checkpoint.
+	UniqueID checkpoint.ResourceID
 
 	// If LeakConnection is true, do not close the connection to the server
 	// when the Filesystem is released. This is necessary for deployments in
@@ -539,6 +606,20 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		delete(mopts, moptDisableFifoOpen)
 		fsopts.disableFifoOpen = true
 	}
+	if policy, ok := mopts[moptCharDevicePolicy]; ok {
+		delete(mopts, moptCharDevicePolicy)
+		switch policy {
+		case charDevPolicyEmulatedOnly:
+			fsopts.charDevicePolicy = charDevEmulatedOnly
+		case charDevPolicyPreferEmulated:
+			fsopts.charDevicePolicy = charDevPreferEmulated
+		case charDevPolicyPassthrough:
+			fsopts.charDevicePolicy = charDevPassthrough
+		default:
+			ctx.Warningf("gofer.FilesystemType.GetFilesystem: invalid character device policy: %s=%s", moptCharDevicePolicy, policy)
+			return nil, nil, linuxerr.EINVAL
+		}
+	}
 	if _, ok := mopts[moptForcePageCache]; ok {
 		delete(mopts, moptForcePageCache)
 		fsopts.forcePageCache = true
@@ -553,7 +634,15 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	if _, ok := mopts[moptDirectfs]; ok {
 		delete(mopts, moptDirectfs)
+		if procSelfFD < 0 {
+			ctx.Warningf("gofer.FilesystemType.GetFilesystem: directfs requires SetProcSelfFD()")
+			return nil, nil, linuxerr.EINVAL
+		}
 		fsopts.directfs.enabled = true
+	}
+	if _, ok := mopts[moptVirtualInodeNumbers]; ok {
+		delete(mopts, moptVirtualInodeNumbers)
+		fsopts.virtualInodeNumbers = true
 	}
 	// fsopts.regularFilesUseSpecialFileFD can only be enabled by specifying
 	// "cache=none".
@@ -588,13 +677,14 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		return nil, nil, err
 	}
 	fs := &filesystem{
-		mf:         mf,
-		opts:       fsopts,
-		iopts:      iopts,
-		clock:      ktime.RealtimeClockFromContext(ctx),
-		devMinor:   devMinor,
-		inoByKey:   make(map[inoKey]uint64),
-		inodeByKey: make(map[inoKey]*inode),
+		mf:                mf,
+		opts:              fsopts,
+		iopts:             iopts,
+		clock:             ktime.RealtimeClockFromContext(ctx),
+		devMinor:          devMinor,
+		inoByKey:          make(map[inoKey]uint64),
+		inodeByKey:        make(map[inoKey]*inode),
+		devMinorByHostDev: make(map[uint64]uint32),
 	}
 
 	// Did the user configure a global dentry cache?
@@ -744,7 +834,7 @@ func (fs *filesystem) Release(ctx context.Context) {
 		}
 		// Discard cached pages.
 		d.inode.cache.DropAll(mf)
-		d.inode.dirty.RemoveAll()
+		d.inode.dirty.RemoveAllAndAccount()
 		d.inode.dataMu.Unlock()
 		// Close host FDs if they exist.
 		d.inode.closeHostFDs()
@@ -763,7 +853,7 @@ func (fs *filesystem) Release(ctx context.Context) {
 	if refs.GetLeakMode() != refs.NoLeakChecking && fs.root != nil {
 		fs.renameMu.Lock()
 		fs.root.releaseExtraRefsRecursiveLocked(ctx)
-		fs.evictAllCachedDentriesLocked(ctx)
+		fs.evictAllCachedDentriesLocked(ctx, false /* keepRenameMu */)
 		fs.renameMu.Unlock()
 
 		// An extra reference was held by the filesystem on the root to prevent it from
@@ -778,7 +868,11 @@ func (fs *filesystem) Release(ctx context.Context) {
 		}
 	}
 
-	fs.vfsfs.VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
+	vfsObj := fs.vfsfs.VirtualFilesystem()
+	vfsObj.PutAnonBlockDevMinor(fs.devMinor)
+	for _, devMinor := range fs.devMinorByHostDev {
+		vfsObj.PutAnonBlockDevMinor(devMinor)
+	}
 }
 
 // releaseExtraRefsRecursiveLocked traverses the tree with root d and
@@ -790,7 +884,7 @@ func (fs *filesystem) Release(ctx context.Context) {
 func (d *dentry) releaseExtraRefsRecursiveLocked(ctx context.Context) {
 	if d.inode.isSynthetic() || d.inode.endpoint != nil {
 		d.decRefNoCaching()
-		d.checkCachingLocked(ctx, true /* renameMuWriteLocked */)
+		d.checkCachingLocked(ctx, true /* renameMuWriteLocked */, false /* keepRenameMu */)
 	}
 	if d.isDir() {
 		var children []*dentry
@@ -815,11 +909,19 @@ type inoKey struct {
 	devMajor uint32
 }
 
-func inoKeyFromStatx(stat *linux.Statx) inoKey {
+func inoKeyFromStatx(stat *lisafs.Statx) inoKey {
 	return inoKey{
 		ino:      stat.Ino,
 		devMinor: stat.DevMinor,
 		devMajor: stat.DevMajor,
+	}
+}
+
+func inoKeyFromUnixStatx(stat *unix.Statx_t) inoKey {
+	return inoKey{
+		ino:      stat.Ino,
+		devMinor: stat.Dev_minor,
+		devMajor: stat.Dev_major,
 	}
 }
 
@@ -841,6 +943,12 @@ type inode struct {
 	// inoKey is used to identify this inode.
 	inoKey inoKey
 
+	// rdevMajor and rdevMinor are the device numbers reported by the
+	// filesystem for device special files. They are only used to dispatch
+	// opens of device special files to the sentry's device registry. Immutable.
+	rdevMajor uint32
+	rdevMinor uint32
+
 	// Cached metadata; protected by metadataMu.
 	// To access:
 	//   - In situations where consistency is not required (like stat), these
@@ -850,7 +958,8 @@ type inode struct {
 	//   - Lock metadataMu and use atomic operations to update because we might
 	//     have atomic readers that don't hold the lock.
 	metadataMu sync.Mutex          `state:"nosave"`
-	ino        uint64              // immutable
+	ino        uint64              // immutable, except during restore
+	devMinor   uint32              // immutable, except during restore
 	mode       atomicbitops.Uint32 // type is immutable, perms are mutable
 	uid        atomicbitops.Uint32 // auth.KUID, but stored as raw uint32 for sync/atomic
 	gid        atomicbitops.Uint32 // auth.KGID, but ...
@@ -860,6 +969,13 @@ type inode struct {
 	mtime atomicbitops.Int64
 	ctime atomicbitops.Int64
 	btime atomicbitops.Int64
+
+	// btimeValid is true if btime contains a valid value reported by the
+	// underlying filesystem. statx(STATX_BTIME) on filesystems that don't
+	// track creation time (e.g. NFSv4) won't set STATX_BTIME in the result
+	// mask, so we cache that information here to avoid exposing a zero btime.
+	btimeValid atomicbitops.Bool
+
 	// File size, which differs from other metadata in two ways:
 	//
 	//	- We make a best-effort attempt to keep it up to date even if
@@ -874,6 +990,10 @@ type inode struct {
 	// evicted.
 	atimeDirty atomicbitops.Uint32
 	mtimeDirty atomicbitops.Uint32
+
+	// xattrCache caches xattrs when cachedMetadataAuthoritative() is true. It is
+	// protected by metadataMu.
+	xattrCache xattrCache `state:"nosave"`
 
 	// nlink counts the number of hard links to this inode. It's updated and
 	// accessed using atomic operations. It's not protected by metadataMu like the
@@ -929,8 +1049,16 @@ type inode struct {
 	// to store file data for save/restore.
 	savedDeletedData []byte
 
-	// pf implements memmap.File for mappings of hostFD.
-	pf inodePlatformFile
+	// mmapFile implements memmap.File for mmapFD.
+	//
+	// Note that mmapFile.FD() does not necessarily match mmapFD. The latter
+	// can transition from a non-negative FD to -1 when a write-only FD is
+	// obtained for an inode previously opened read-only, but the former
+	// cannot. Thus, mmapFD == -1 indicates that *new* mappings of the inode
+	// must use the sentry page cache rather than mapping a host FD, while
+	// mmapFile.FD() == (read-only FD) is needed to ensure that *old*
+	// translations to mmapFile continue to work correctly until invalidated.
+	mmapFile fsutil.MmapCachedFile
 
 	// If this inode represents a symbolic link, InteropModeShared is not in
 	// effect, and haveTarget is true, target is the symlink target. haveTarget
@@ -952,6 +1080,11 @@ type inode struct {
 	pipe *pipe.VFSPipe
 
 	locks vfs.FileLocks
+
+	// writeCount tracks write access to this inode's contents, and is used to
+	// prevent a file from being written while it is being executed. See
+	// vfs.WriteCount.
+	writeCount vfs.WriteCount
 
 	// Inotify watches for this inode.
 	//
@@ -978,7 +1111,7 @@ type inode struct {
 
 func (i *inode) init(impl any) {
 	i.refs.InitRefs()
-	i.pf.inode = i
+	i.mmapFile.SetFD(-1)
 	// Nested impl-inheritance pattern. In memory it looks like:
 	// [[ inode ] inodeImpl ]
 	i.impl = impl
@@ -1015,7 +1148,7 @@ func (i *inode) destroy(ctx context.Context, d *dentry) {
 	if !i.cache.IsEmpty() {
 		mf.MarkAllUnevictable(i)
 		i.cache.DropAll(mf)
-		i.dirty.RemoveAll()
+		i.dirty.RemoveAllAndAccount()
 	}
 
 	i.dataMu.Unlock()
@@ -1023,22 +1156,29 @@ func (i *inode) destroy(ctx context.Context, d *dentry) {
 	// Close any resources held by the implementation.
 	i.destroyImpl(ctx, d)
 
+	// Close FDs, other than what is owned by i.mmapFile.
 	// Can use RacyLoad() because handleMu is locked.
-	if i.readFD.RacyLoad() >= 0 {
-		_ = unix.Close(int(i.readFD.RacyLoad()))
+	realMmapFD := i.mmapFile.FD()
+	readFD := int(i.readFD.RacyLoad())
+	if readFD >= 0 && readFD != realMmapFD {
+		_ = unix.Close(int(readFD))
 	}
-	if i.writeFD.RacyLoad() >= 0 && i.readFD.RacyLoad() != i.writeFD.RacyLoad() {
-		_ = unix.Close(int(i.writeFD.RacyLoad()))
+	if writeFD := int(i.writeFD.RacyLoad()); writeFD >= 0 && readFD != writeFD && writeFD != realMmapFD {
+		_ = unix.Close(writeFD)
 	}
 	i.readFD.Store(-1)
 	i.writeFD.Store(-1)
 	i.mmapFD.Store(-1)
+
+	i.mmapFile.MappableRelease() // eventually closes realMmapFD
 }
 
 // dentry implements vfs.DentryImpl.
 //
 // +stateify savable
 type dentry struct {
+	memmap.MappableNoHugepages
+
 	vfsd vfs.Dentry
 
 	// refs is the reference count. Each dentry holds a reference on its
@@ -1156,7 +1296,12 @@ type dentryListElem struct {
 	dentryEntry
 }
 
+// inoFromKey returns the inode number of the file identified by key. With
+// virtual inode numbers, key must include the host device numbers.
 func (fs *filesystem) inoFromKey(key inoKey) uint64 {
+	if !fs.opts.virtualInodeNumbers {
+		return key.ino
+	}
 	fs.inoMu.Lock()
 	defer fs.inoMu.Unlock()
 
@@ -1166,6 +1311,111 @@ func (fs *filesystem) inoFromKey(key inoKey) uint64 {
 	ino := fs.nextIno()
 	fs.inoByKey[key] = ino
 	return ino
+}
+
+// devMinorFromKey returns the minor device number of the file identified by
+// key.
+func (fs *filesystem) devMinorFromKey(key inoKey) (uint32, error) {
+	if fs.opts.virtualInodeNumbers {
+		return fs.devMinor, nil
+	}
+	dev := unix.Mkdev(key.devMajor, key.devMinor)
+	fs.devMu.RLock()
+	devMinor, ok := fs.devMinorByHostDev[dev]
+	fs.devMu.RUnlock()
+	if ok {
+		return devMinor, nil
+	}
+	fs.devMu.Lock()
+	defer fs.devMu.Unlock()
+	if devMinor, ok := fs.devMinorByHostDev[dev]; ok {
+		return devMinor, nil
+	}
+	return fs.newDevMinorLocked(dev)
+}
+
+// Preconditions: fs.devMu is locked.
+func (fs *filesystem) newDevMinorLocked(dev uint64) (uint32, error) {
+	devMinor, err := fs.vfsfs.VirtualFilesystem().GetAnonBlockDevMinor()
+	if err != nil {
+		return 0, err
+	}
+	fs.devMinorByHostDev[dev] = devMinor
+	return devMinor, nil
+}
+
+func hasDevMinor(devMinorByHostDev map[uint64]uint32, devMinor uint32) bool {
+	for _, m := range devMinorByHostDev {
+		if m == devMinor {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreDevMinor returns the minor device number for the host device of key,
+// which identifies a restored inode that had minor device number saved at
+// checkpoint. saved is reused unless another host device has already been
+// mapped to it, so that device numbers are stable across checkpoint/restore
+// when the host filesystem is unchanged.
+func (fs *filesystem) restoreDevMinor(key inoKey, saved uint32) (uint32, error) {
+	dev := unix.Mkdev(key.devMajor, key.devMinor)
+	fs.devMu.Lock()
+	defer fs.devMu.Unlock()
+	if devMinor, ok := fs.devMinorByHostDev[dev]; ok {
+		return devMinor, nil
+	}
+	if hasDevMinor(fs.devMinorByHostDev, saved) {
+		return fs.newDevMinorLocked(dev)
+	}
+	fs.devMinorByHostDev[dev] = saved
+	return saved, nil
+}
+
+// releaseDevMinors releases the minor device numbers in prevDevMinors, the
+// devMinorByHostDev saved at checkpoint, that restore did not reuse.
+func (fs *filesystem) releaseDevMinors(prevDevMinors map[uint64]uint32) {
+	vfsObj := fs.vfsfs.VirtualFilesystem()
+	fs.devMu.Lock()
+	defer fs.devMu.Unlock()
+	for _, devMinor := range prevDevMinors {
+		if !hasDevMinor(fs.devMinorByHostDev, devMinor) {
+			vfsObj.PutAnonBlockDevMinor(devMinor)
+		}
+	}
+}
+
+// restoreInoKey records the host identity of a restored inode, and updates
+// the inode and device numbers derived from it. Host inode and device
+// numbers are not preserved across checkpoint/restore, so:
+//
+//   - We must assume that the host filesystem did not change in a way that
+//     would invalidate dentries, since we can't revalidate dentries by
+//     checking inoKey.
+//
+//   - With virtual inode numbers, the new inoKey is associated with the
+//     existing i.ino. Otherwise, i.ino follows the host inode number.
+func (i *inode) restoreInoKey(key inoKey) error {
+	i.inoKey = key
+	if i.fs.opts.virtualInodeNumbers {
+		i.fs.inoMu.Lock()
+		i.fs.inoByKey[key] = i.ino
+		i.fs.inoMu.Unlock()
+	} else {
+		i.ino = key.ino
+		devMinor, err := i.fs.restoreDevMinor(key, i.devMinor)
+		if err != nil {
+			return err
+		}
+		i.devMinor = devMinor
+	}
+	// inodeByKey contains non-directory inodes only.
+	if i.fileType() != linux.S_IFDIR {
+		i.fs.inodeMu.Lock()
+		i.fs.inodeByKey[key] = i
+		i.fs.inodeMu.Unlock()
+	}
+	return nil
 }
 
 func (fs *filesystem) nextIno() uint64 {
@@ -1178,6 +1428,11 @@ func (d *dentry) init() {
 	d.syncableListEntry.d = d
 	d.vfsd.Init(d)
 	refs.Register(d)
+}
+
+// WriteCount implements vfs.WriteCounter.WriteCount.
+func (d *dentry) WriteCount() *vfs.WriteCount {
+	return &d.inode.writeCount
 }
 
 // Preconditions: !d.inode.isSynthetic().
@@ -1208,7 +1463,7 @@ func (d *dentry) refreshSizeLocked(ctx context.Context) error {
 // Preconditions: !i.isSynthetic().
 func (i *inode) updateMetadata(ctx context.Context) error {
 	// d.inode.metadataMu must be locked *before* we stat so that we do not end up
-	// updating stale attributes in d.updateMetadataFromStatLocked().
+	// updating stale attributes in d.updateMetadataFromStatxLocked().
 	i.metadataMu.Lock()
 	defer i.metadataMu.Unlock()
 	return i.updateMetadataLocked(ctx, noHandle)
@@ -1219,7 +1474,7 @@ func (i *inode) fileType() uint32 {
 }
 
 func (d *dentry) statTo(stat *linux.Statx) {
-	stat.Mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_UID | linux.STATX_GID | linux.STATX_ATIME | linux.STATX_MTIME | linux.STATX_CTIME | linux.STATX_INO | linux.STATX_SIZE | linux.STATX_BLOCKS | linux.STATX_BTIME
+	stat.Mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_UID | linux.STATX_GID | linux.STATX_ATIME | linux.STATX_MTIME | linux.STATX_CTIME | linux.STATX_INO | linux.STATX_SIZE | linux.STATX_BLOCKS
 	stat.Blksize = d.inode.blockSize.Load()
 	stat.Nlink = d.inode.nlink.Load()
 	if stat.Nlink == 0 {
@@ -1239,11 +1494,16 @@ func (d *dentry) statTo(stat *linux.Statx) {
 	// as having no holes.
 	stat.Blocks = (stat.Size + 511) / 512
 	stat.Atime = linux.NsecToStatxTimestamp(d.inode.atime.Load())
-	stat.Btime = linux.NsecToStatxTimestamp(d.inode.btime.Load())
+	if d.inode.btimeValid.Load() {
+		stat.Mask |= linux.STATX_BTIME
+		stat.Btime = linux.NsecToStatxTimestamp(d.inode.btime.Load())
+	}
 	stat.Ctime = linux.NsecToStatxTimestamp(d.inode.ctime.Load())
 	stat.Mtime = linux.NsecToStatxTimestamp(d.inode.mtime.Load())
 	stat.DevMajor = linux.UNNAMED_MAJOR
-	stat.DevMinor = d.inode.fs.devMinor
+	stat.DevMinor = d.inode.devMinor
+	stat.RdevMajor = d.inode.rdevMajor
+	stat.RdevMinor = d.inode.rdevMinor
 }
 
 // Precondition: fs.renameMu is locked.
@@ -1256,8 +1516,16 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs
 		return linuxerr.EPERM
 	}
 	mode := linux.FileMode(d.inode.mode.Load())
-	if err := vfs.CheckSetStat(ctx, creds, opts, mode, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load())); err != nil {
+	if err := vfs.CheckSetStat(ctx, creds, opts, mode, nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load())); err != nil {
 		return err
+	}
+	if opts.NeedWritePerm {
+		// truncate(2), unlike ftruncate(2), acquires write access to the file
+		// and so fails with ETXTBSY if it is being executed. See
+		// fs/open.c:do_sys_truncate().
+		if err := d.inode.writeCount.CheckWrite(); err != nil {
+			return err
+		}
 	}
 	if err := mnt.CheckBeginWrite(); err != nil {
 		return err
@@ -1469,30 +1737,36 @@ func (i *inode) updateSizeAndUnlockDataMuLocked(newSize uint64) {
 }
 
 func (d *dentry) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
-	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.inode.mode.Load()), auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()))
+	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.inode.mode.Load()), nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()))
 }
 
+// Preconditions: d.inode.metadataMu must be locked.
 func (d *dentry) checkXattrPermissions(creds *auth.Credentials, name string, ats vfs.AccessTypes) error {
-	// Deny access to the "system" namespaces since applications
-	// may expect these to affect kernel behavior in unimplemented ways
-	// (b/148380782). Allow all other extended attributes to be passed through
-	// to the remote filesystem. This is inconsistent with Linux's 9p client,
-	// but consistent with other filesystems (e.g. FUSE).
-	//
-	// NOTE(b/202533394): Also disallow "trusted" namespace for now. This is
-	// consistent with the VFS1 gofer client.
-	if strings.HasPrefix(name, linux.XATTR_SYSTEM_PREFIX) || strings.HasPrefix(name, linux.XATTR_TRUSTED_PREFIX) {
+	// Deny access to the "system" namespaces since applications may expect these
+	// to affect kernel behavior in unimplemented ways (b/148380782).
+	if strings.HasPrefix(name, linux.XATTR_SYSTEM_PREFIX) {
+		return linuxerr.EOPNOTSUPP
+	}
+	// Disallow the "trusted" namespace because neither the gofer nor the sentry
+	// processes have the capability to set these. It requires CAP_SYS_ADMIN in
+	// the host's root user namespace.
+	if strings.HasPrefix(name, linux.XATTR_TRUSTED_PREFIX) {
 		return linuxerr.EOPNOTSUPP
 	}
 	// Do not allow writes to the "security" namespace on the host filesystem.
 	if ats.MayWrite() && strings.HasPrefix(name, linux.XATTR_SECURITY_PREFIX) {
 		return linuxerr.EOPNOTSUPP
 	}
-	mode := linux.FileMode(d.inode.mode.Load())
-	kuid := auth.KUID(d.inode.uid.Load())
-	kgid := auth.KGID(d.inode.gid.Load())
-	if err := vfs.GenericCheckPermissions(creds, ats, mode, kuid, kgid); err != nil {
-		return err
+	// Allow all other extended attributes to be passed through to remote.
+	mode := linux.FileMode(d.inode.mode.RacyLoad())
+	kuid := auth.KUID(d.inode.uid.RacyLoad())
+	kgid := auth.KGID(d.inode.gid.RacyLoad())
+	// Linux only skips the read permission check for reads of security.*,
+	// system.*, and trusted.* xattrs, see fs/xattr.c:xattr_permission().
+	if ats.MayWrite() || vfs.XattrReadNeedsFilePermission(name) {
+		if err := vfs.GenericCheckPermissions(creds, ats, mode, nil, kuid, kgid); err != nil {
+			return err
+		}
 	}
 	return vfs.CheckXattrPermissions(creds, ats, mode, kuid, name)
 }
@@ -1550,7 +1824,7 @@ func (d *dentry) TryIncRef() bool {
 // DecRef implements vfs.DentryImpl.DecRef.
 func (d *dentry) DecRef(ctx context.Context) {
 	if d.decRefNoCaching() == 0 {
-		d.checkCachingLocked(ctx, false /* renameMuWriteLocked */)
+		d.checkCachingLocked(ctx, false /* renameMuWriteLocked */, false /* keepRenameMu */)
 	}
 }
 
@@ -1606,11 +1880,33 @@ func (d *dentry) Watches() *vfs.Watches {
 	return &d.inode.watches
 }
 
+// contextID is this package's type for context.Context.Value keys.
+type contextID int
+
+const (
+	// CtxCheckCachingList is a Context.Value key for a **[]*dentry. While
+	// fs.renameMu is held, inotify notifications are sent with this key set so
+	// that OnZeroWatches appends dentries to the list instead of checking them
+	// under the caller's lock; the caller checks the list once it unlocks.
+	CtxCheckCachingList contextID = iota
+)
+
+// withCheckCachingList returns ctx with CtxCheckCachingList set to ds.
+//
+// Preconditions: fs.renameMu must be locked.
+func withCheckCachingList(ctx context.Context, ds **[]*dentry) context.Context {
+	return context.WithValue(ctx, CtxCheckCachingList, ds)
+}
+
 // OnZeroWatches implements vfs.DentryImpl.OnZeroWatches.
 //
 // If no watches are left on this dentry and it has no references, cache it.
 func (d *dentry) OnZeroWatches(ctx context.Context) {
-	d.checkCachingLocked(ctx, false /* renameMuWriteLocked */)
+	if ds, ok := ctx.Value(CtxCheckCachingList).(**[]*dentry); ok {
+		*ds = appendDentry(*ds, d)
+		return
+	}
+	d.checkCachingLocked(ctx, false /* renameMuWriteLocked */, false /* keepRenameMu */)
 }
 
 // checkCachingLocked should be called after d's reference count becomes 0 or
@@ -1628,8 +1924,9 @@ func (d *dentry) OnZeroWatches(ctx context.Context) {
 // do nothing.
 //
 // Preconditions: d.inode.fs.renameMu must be locked for writing if
-// renameMuWriteLocked is true; it may be temporarily unlocked.
-func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked bool) {
+// renameMuWriteLocked is true; it may be temporarily unlocked unless keepRenameMu
+// is true. keepRenameMu requires renameMuWriteLocked and a per-filesystem cache.
+func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked, keepRenameMu bool) {
 	d.cachingMu.Lock()
 	refs := d.refs.Load()
 	if refs == -1 {
@@ -1665,17 +1962,30 @@ func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked boo
 				return
 			}
 		}
+		var ds *[]*dentry
 		if d.isDeleted() {
-			d.inode.watches.HandleDeletion(ctx)
+			// HandleDeletion sends IN_DELETE_SELF, which removes one-shot
+			// watches and calls OnZeroWatches on their targets while fs.renameMu
+			// is locked for writing. Hand it a list so OnZeroWatches does not
+			// re-enter checkCachingLocked. d.inode.watches is shared by all hard
+			// links to the inode, so the list may contain dentries other than d.
+			d.inode.watches.HandleDeletion(withCheckCachingList(ctx, &ds))
 		}
-		d.destroyLocked(ctx) // +checklocksforce: renameMu must be acquired at this point.
+		d.destroyLocked(ctx, keepRenameMu) // +checklocksforce: renameMu must be acquired at this point.
+		if ds != nil {
+			// d is destroyed now, so checkCachingLocked is a no-op for it.
+			for _, td := range *ds {
+				td.checkCachingLocked(ctx, true /* renameMuWriteLocked */, keepRenameMu) // +checklocksforce: renameMu must be acquired at this point.
+			}
+			putDentrySlice(ds)
+		}
 		return
 	}
 	if d.vfsd.IsEvictable() {
 		d.cachingMu.Unlock()
 		// Attempt to evict.
 		if renameMuWriteLocked {
-			d.evictLocked(ctx) // +checklocksforce: renameMu is locked in this case.
+			d.evictLocked(ctx, keepRenameMu) // +checklocksforce: renameMu is locked in this case.
 			return
 		}
 		d.evict(ctx)
@@ -1706,7 +2016,7 @@ func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked boo
 			delete(parent.children, d.name)
 			parent.childrenMu.Unlock()
 		}
-		d.destroyLocked(ctx) // +checklocksforce: see above.
+		d.destroyLocked(ctx, keepRenameMu) // +checklocksforce: see above.
 		return
 	}
 
@@ -1735,7 +2045,7 @@ func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked boo
 			d.inode.fs.renameMu.Lock()
 			defer d.inode.fs.renameMu.Unlock()
 		}
-		d.inode.fs.evictCachedDentryLocked(ctx) // +checklocksforce: see above.
+		d.inode.fs.evictCachedDentryLocked(ctx, keepRenameMu) // +checklocksforce: see above.
 	}
 }
 
@@ -1750,32 +2060,39 @@ func (d *dentry) removeFromCacheLocked() {
 	}
 }
 
-// Precondition: fs.renameMu must be locked for writing; it may be temporarily
-// unlocked.
+// Preconditions:
+//   - fs.renameMu must be locked for writing; it may be temporarily unlocked
+//     unless keepRenameMu is true.
+//   - keepRenameMu requires a per-filesystem cache.
+//
 // +checklocks:fs.renameMu
-func (fs *filesystem) evictAllCachedDentriesLocked(ctx context.Context) {
-	for fs.dentryCache.dentriesLen != 0 {
-		fs.evictCachedDentryLocked(ctx)
+func (fs *filesystem) evictAllCachedDentriesLocked(ctx context.Context, keepRenameMu bool) {
+	// Evicting a child can release its parent's last reference and add the
+	// parent to the cache. Drain these newly eligible ancestors as well.
+	for fs.evictCachedDentryLocked(ctx, keepRenameMu) {
 	}
 }
 
+// evictCachedDentryLocked attempts to evict one cached dentry. It returns whether
+// it found a victim, even if references or watches prevent destruction.
+//
 // Preconditions:
-//   - fs.renameMu must be locked for writing; it may be temporarily unlocked.
+//   - fs.renameMu must be locked for writing; it may be temporarily unlocked
+//     unless keepRenameMu is true.
+//   - keepRenameMu requires a per-filesystem cache.
 //
 // +checklocks:fs.renameMu
-func (fs *filesystem) evictCachedDentryLocked(ctx context.Context) {
+func (fs *filesystem) evictCachedDentryLocked(ctx context.Context, keepRenameMu bool) bool {
 	fs.dentryCache.mu.Lock()
 	victim := fs.dentryCache.dentries.Back()
 	fs.dentryCache.mu.Unlock()
 	if victim == nil {
-		// fs.dentryCache.dentries may have become empty between when it was
-		// checked and when we locked fs.dentryCache.mu.
-		return
+		return false
 	}
 
 	if victim.d.inode.fs == fs {
-		victim.d.evictLocked(ctx) // +checklocksforce: owned as precondition, victim.fs == fs
-		return
+		victim.d.evictLocked(ctx, keepRenameMu) // +checklocksforce: owned as precondition, victim.fs == fs
+		return true
 	}
 
 	// The dentry cache is shared between all gofer filesystems and the victim is
@@ -1785,6 +2102,7 @@ func (fs *filesystem) evictCachedDentryLocked(ctx context.Context) {
 	fs.renameMu.Unlock()
 	defer fs.renameMu.Lock()
 	victim.d.evict(ctx)
+	return true
 }
 
 // Preconditions:
@@ -1792,14 +2110,16 @@ func (fs *filesystem) evictCachedDentryLocked(ctx context.Context) {
 func (d *dentry) evict(ctx context.Context) {
 	d.inode.fs.renameMu.Lock()
 	defer d.inode.fs.renameMu.Unlock()
-	d.evictLocked(ctx)
+	d.evictLocked(ctx, false /* keepRenameMu */)
 }
 
 // Preconditions:
-//   - d.inode.fs.renameMu must be locked for writing; it may be temporarily unlocked.
+//   - d.inode.fs.renameMu must be locked for writing; it may be temporarily
+//     unlocked unless keepRenameMu is true.
+//   - keepRenameMu requires a per-filesystem cache.
 //
 // +checklocks:d.inode.fs.renameMu
-func (d *dentry) evictLocked(ctx context.Context) {
+func (d *dentry) evictLocked(ctx context.Context, keepRenameMu bool) {
 	d.cachingMu.Lock()
 	d.removeFromCacheLocked()
 	// d.refs or d.inode.watches.Size() may have become non-zero from an earlier path
@@ -1833,7 +2153,7 @@ func (d *dentry) evictLocked(ctx context.Context) {
 	// try to acquire fs.renameMu (which we have already acquiredd). Hence,
 	// fs.renameMu will synchronize the destroy attempts.
 	d.cachingMu.Unlock()
-	d.destroyLocked(ctx) // +checklocksforce: owned as precondition.
+	d.destroyLocked(ctx, keepRenameMu) // +checklocksforce: owned as precondition.
 }
 
 // destroyDisconnected destroys an uncached, unparented dentry. There are no
@@ -1866,13 +2186,15 @@ func (d *dentry) destroyDisconnected(ctx context.Context, destroyInode bool) {
 // destroyLocked destroys the dentry.
 //
 // Preconditions:
-//   - d.inode.fs.renameMu must be locked for writing; it may be temporarily unlocked.
+//   - d.inode.fs.renameMu must be locked for writing; it may be temporarily
+//     unlocked unless keepRenameMu is true.
+//   - keepRenameMu requires a per-filesystem cache.
 //   - d.refs == 0.
 //   - d.parent.children[d.name] != d, i.e. d is not reachable by path traversal
 //     from its former parent dentry.
 //
 // +checklocks:d.inode.fs.renameMu
-func (d *dentry) destroyLocked(ctx context.Context) {
+func (d *dentry) destroyLocked(ctx context.Context, keepRenameMu bool) {
 	switch d.refs.Load() {
 	case 0:
 		// Mark the dentry destroyed.
@@ -1888,27 +2210,29 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 	d.inode.fs.inodeMu.Lock()
 	d.inode.refs.DecRef(func() {
 		destroyInode = true
-		if !d.isDir() {
+		if !d.isDir() && d.inode.fs.inodeByKey[d.inode.inoKey] == d.inode {
 			// Only non-directory inodes are cached in inodeByKey.
+			// Check pointer identity so a stale inode whose inoKey
+			// was superseded doesn't evict the newer inode.
 			delete(d.inode.fs.inodeByKey, d.inode.inoKey)
 		}
 	})
 	d.inode.fs.inodeMu.Unlock()
 
-	// Allow the following to proceed without renameMu locked to improve
-	// scalability.
-	d.inode.fs.renameMu.Unlock()
-
-	// No locks need to be held during destoryDisconnected.
-	d.destroyDisconnected(ctx, destroyInode)
-
-	d.inode.fs.renameMu.Lock()
+	if keepRenameMu {
+		d.destroyDisconnected(ctx, destroyInode)
+	} else {
+		// Release renameMu during resource cleanup to improve scalability.
+		d.inode.fs.renameMu.Unlock()
+		d.destroyDisconnected(ctx, destroyInode)
+		d.inode.fs.renameMu.Lock()
+	}
 
 	// Drop the reference held by d on its parent without recursively locking
 	// d.inode.fs.renameMu.
 
 	if parent := d.parent.Load(); parent != nil && parent.decRefNoCaching() == 0 {
-		parent.checkCachingLocked(ctx, true /* renameMuWriteLocked */)
+		parent.checkCachingLocked(ctx, true /* renameMuWriteLocked */, keepRenameMu)
 	}
 }
 
@@ -1924,46 +2248,108 @@ func (d *dentry) listXattr(ctx context.Context, size uint64) ([]string, error) {
 	if d.inode.isSynthetic() {
 		return nil, nil
 	}
-	return d.listXattrImpl(ctx, size)
+	d.inode.metadataMu.Lock()
+	defer d.inode.metadataMu.Unlock()
+	if d.inode.cachedMetadataAuthoritative() {
+		if names, cached := d.inode.xattrCache.getList(); cached {
+			return names, nil
+		}
+	}
+	names, err := d.listXattrImpl(ctx, size)
+	if err != nil {
+		return nil, err
+	}
+	if d.inode.cachedMetadataAuthoritative() {
+		d.inode.xattrCache.setList(names)
+	}
+	return names, nil
 }
 
 func (d *dentry) getXattr(ctx context.Context, creds *auth.Credentials, opts *vfs.GetXattrOptions) (string, error) {
 	if d.inode.isSynthetic() {
 		return "", linuxerr.ENODATA
 	}
+	d.inode.metadataMu.Lock()
+	defer d.inode.metadataMu.Unlock()
 	if err := d.checkXattrPermissions(creds, opts.Name, vfs.MayRead); err != nil {
 		return "", err
 	}
-	return d.getXattrImpl(ctx, opts)
+	if d.inode.cachedMetadataAuthoritative() {
+		if val, negative, ok := d.inode.xattrCache.get(opts.Name); ok {
+			if negative {
+				return "", linuxerr.ENODATA
+			}
+			return val, nil
+		}
+	}
+	val, err := d.getXattrImpl(ctx, opts)
+	if err != nil {
+		if d.inode.cachedMetadataAuthoritative() && linuxerr.Equals(linuxerr.ENODATA, err) {
+			d.inode.xattrCache.addNegative(opts.Name)
+		}
+		return "", err
+	}
+	if d.inode.cachedMetadataAuthoritative() {
+		d.inode.xattrCache.add(opts.Name, val)
+	}
+	return val, nil
 }
 
 func (d *dentry) setXattr(ctx context.Context, creds *auth.Credentials, opts *vfs.SetXattrOptions) error {
 	if d.inode.isSynthetic() {
 		return linuxerr.EPERM
 	}
+	d.inode.metadataMu.Lock()
+	defer d.inode.metadataMu.Unlock()
 	if err := d.checkXattrPermissions(creds, opts.Name, vfs.MayWrite); err != nil {
 		return err
 	}
-	return d.setXattrImpl(ctx, opts)
+	if err := d.setXattrImpl(ctx, opts); err != nil {
+		return err
+	}
+	if d.inode.cachedMetadataAuthoritative() {
+		d.inode.xattrCache.add(opts.Name, opts.Value)
+	}
+	return nil
 }
 
 func (d *dentry) removeXattr(ctx context.Context, creds *auth.Credentials, name string) error {
 	if d.inode.isSynthetic() {
 		return linuxerr.EPERM
 	}
+	d.inode.metadataMu.Lock()
+	defer d.inode.metadataMu.Unlock()
 	if err := d.checkXattrPermissions(creds, name, vfs.MayWrite); err != nil {
 		return err
 	}
-	return d.inode.removeXattrImpl(ctx, name)
+	if err := d.removeXattrImpl(ctx, name); err != nil {
+		return err
+	}
+	if d.inode.cachedMetadataAuthoritative() {
+		d.inode.xattrCache.addNegative(name)
+	}
+	return nil
 }
 
 // Preconditions:
 //   - !d.inode.isSynthetic().
 //   - d.isRegularFile() || d.isDir().
-//   - fs.renameMu is locked.
 func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool) error {
 	// O_TRUNC unconditionally requires us to obtain a new handle (opened with
 	// O_TRUNC).
+	if !trunc {
+		// Handles are only ever upgraded while the inode is alive, so a check
+		// under the read lock suffices in the common case where the current
+		// handles are sufficient. Avoid taking handleMu for writing, which
+		// would serialize concurrent opens and block I/O on the file.
+		d.inode.handleMu.RLock()
+		canReuseCurHandle := (!read || d.inode.isReadHandleOk()) && (!write || d.inode.isWriteHandleOk())
+		d.inode.handleMu.RUnlock()
+		if canReuseCurHandle {
+			return nil
+		}
+	}
+
 	d.inode.handleMu.Lock()
 	needNewHandle := (read && !d.inode.isReadHandleOk()) || (write && !d.inode.isWriteHandleOk()) || trunc
 	if !needNewHandle {
@@ -2007,48 +2393,56 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 			// Replace existing FDs with this one.
 			if d.inode.readFD.RacyLoad() >= 0 {
 				// We already have a readable FD that may be in use by
-				// concurrent callers of d.inode.pf.FD().
+				// concurrent callers of d.inode.mmapFile.FD(). Use dup3 to
+				// make the old file descriptor refer to the new file
+				// description, then close the new file descriptor (which is no
+				// longer needed).
+				if err := unix.Dup3(int(h.fd), int(d.inode.readFD.RacyLoad()), unix.O_CLOEXEC); err != nil {
+					oldFD := d.inode.readFD.RacyLoad()
+					d.inode.handleMu.Unlock()
+					ctx.Warningf("gofer.dentry.ensureSharedHandle: failed to dup fd %d to fd %d: %v", h.fd, oldFD, err)
+					h.close(ctx)
+					return err
+				}
+				// If overlayfsStaleRead is in effect, then the new FD may not
+				// be coherent with the existing one, so we have no choice but
+				// to switch to mappings of the new FD in both the application
+				// and sentry. Otherwise, racing callers of
+				// d.inode.mmapFile.FD() may use the old or new file
+				// description, but this doesn't matter since they refer to the
+				// same file, and any racing mappings must be read-only. Thus
+				// we can avoid invalidating existing translations, which is
+				// expensive.
 				if d.inode.fs.opts.overlayfsStaleRead {
-					// If overlayfsStaleRead is in effect, then the new FD
-					// may not be coherent with the existing one, so we
-					// have no choice but to switch to mappings of the new
-					// FD in both the application and sentry.
-					if err := d.inode.pf.hostFileMapper.RegenerateMappings(int(h.fd)); err != nil {
+					if err := d.inode.mmapFile.RegenerateMappings(); err != nil {
 						d.inode.handleMu.Unlock()
 						ctx.Warningf("gofer.dentry.ensureSharedHandle: failed to replace sentry mappings of old FD with mappings of new FD: %v", err)
 						h.close(ctx)
 						return err
 					}
-					fdsToClose = append(fdsToClose, d.inode.readFD.RacyLoad())
 					invalidateTranslations = true
-					d.inode.readFD.Store(h.fd)
-				} else {
-					// Otherwise, we want to avoid invalidating existing
-					// memmap.Translations (which is expensive); instead, use
-					// dup3 to make the old file descriptor refer to the new
-					// file description, then close the new file descriptor
-					// (which is no longer needed). Racing callers of d.inode.pf.FD()
-					// may use the old or new file description, but this
-					// doesn't matter since they refer to the same file, and
-					// any racing mappings must be read-only.
-					if err := unix.Dup3(int(h.fd), int(d.inode.readFD.RacyLoad()), unix.O_CLOEXEC); err != nil {
-						oldFD := d.inode.readFD.RacyLoad()
-						d.inode.handleMu.Unlock()
-						ctx.Warningf("gofer.dentry.ensureSharedHandle: failed to dup fd %d to fd %d: %v", h.fd, oldFD, err)
-						h.close(ctx)
-						return err
-					}
-					fdsToClose = append(fdsToClose, h.fd)
-					h.fd = d.inode.readFD.RacyLoad()
 				}
+				fdsToClose = append(fdsToClose, h.fd)
+				h.fd = d.inode.readFD.RacyLoad()
 			} else {
 				d.inode.readFD.Store(h.fd)
 			}
-			if d.inode.writeFD.RacyLoad() != h.fd && d.inode.writeFD.RacyLoad() >= 0 {
-				fdsToClose = append(fdsToClose, d.inode.writeFD.RacyLoad())
+			if oldWriteFD := d.inode.writeFD.RacyLoad(); oldWriteFD != h.fd {
+				if oldWriteFD >= 0 {
+					fdsToClose = append(fdsToClose, oldWriteFD)
+				}
+				d.inode.writeFD.Store(h.fd)
 			}
-			d.inode.writeFD.Store(h.fd)
-			d.inode.mmapFD.Store(h.fd)
+			// d.inode.mmapFD may be negative, or equal to the old value of
+			// d.inode.readFD. (It cannot be equal to the old value of
+			// d.inode.writeFD unless that old value is negative, since
+			// d.inode.mmapFD can't be set to a write-only FD.) In the latter
+			// case, we already dup3'd h.fd over d.inode.readFD. So we only
+			// need to handle the former case here.
+			if d.inode.mmapFD.RacyLoad() < 0 {
+				d.inode.mmapFD.Store(h.fd)
+				d.inode.mmapFile.SetFD(int(h.fd))
+			}
 		} else if openReadable && d.inode.readFD.RacyLoad() < 0 {
 			readHandleWasOk := d.inode.isReadHandleOk()
 			d.inode.readFD.Store(h.fd)
@@ -2060,6 +2454,7 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 			if !d.inode.isWriteHandleOk() {
 				invalidateTranslations = readHandleWasOk
 				d.inode.mmapFD.Store(h.fd)
+				d.inode.mmapFile.SetFD(int(h.fd))
 			}
 		} else if openWritable && d.inode.writeFD.RacyLoad() < 0 {
 			d.inode.writeFD.Store(h.fd)
@@ -2105,25 +2500,34 @@ func (d *dentry) ensureSharedHandle(ctx context.Context, read, write, trunc bool
 	return nil
 }
 
-func (d *dentry) syncRemoteFile(ctx context.Context) error {
+func (d *dentry) syncRemoteFile(ctx context.Context, dataOnly bool) error {
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()
-	return d.syncRemoteFileLocked(ctx)
+	return d.syncRemoteFileLocked(ctx, dataOnly)
 }
 
 // Preconditions: d.inode.handleMu must be locked.
-func (d *dentry) syncRemoteFileLocked(ctx context.Context) error {
+func (d *dentry) syncRemoteFileLocked(ctx context.Context, dataOnly bool) error {
 	// Prefer syncing write handles over read handles, since some remote
 	// filesystem implementations may not sync changes made through write
-	// handles otherwise.
-	wh := d.inode.writeHandle()
-	wh.sync(ctx)
+	// handles otherwise. Only one handle needs to be synced, but its sync
+	// error must be reported to the caller (e.g. fsync(2) and O_SYNC/
+	// O_DSYNC writes).
+	if d.inode.isWriteHandleOk() {
+		wh := d.inode.writeHandle()
+		if dataOnly {
+			return wh.syncData(ctx)
+		}
+		return wh.sync(ctx)
+	}
 	rh := d.inode.readHandle()
-	rh.sync(ctx)
-	return nil
+	if dataOnly {
+		return rh.syncData(ctx)
+	}
+	return rh.sync(ctx)
 }
 
-func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool) error {
+func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool, dataOnly bool) error {
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()
 	if d.inode.isWriteHandleOk() {
@@ -2136,7 +2540,7 @@ func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool) err
 			return err
 		}
 	}
-	if err := d.syncRemoteFileLocked(ctx); err != nil {
+	if err := d.syncRemoteFileLocked(ctx, dataOnly); err != nil {
 		if !forFilesystemSync {
 			return err
 		}

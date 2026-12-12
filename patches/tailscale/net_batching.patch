@@ -1,0 +1,68 @@
+diff --git a/net/batching/conn_linux_test.go b/net/batching/conn_linux_test.go
+index 91d29d39736e8e8a9cc0fff27add2f66b3bc817b..52589f5ae2d44fad62977e7d946cb09cdb88b27d 100644
+--- a/net/batching/conn_linux_test.go
++++ b/net/batching/conn_linux_test.go
+@@ -855,3 +855,63 @@ func Test_linuxBatchingConn_handleRXQOverflowCounter(t *testing.T) {
+ 	}}, nil)
+ 	c.Assert(conn.rxqOverflowsMetric.Value(), qt.Equals, int64(1+math.MaxUint32))
+ }
++
++// TestPutMsgsBatchReleasesBuffers verifies that recycling a batch drops packet
++// references held by the messages submitted to sendmmsg, including the extra
++// scatter/gather buffers a GSO batch appends to a single message.
++func TestPutMsgsBatchReleasesBuffers(t *testing.T) {
++	buffers := [][]byte{{1}, {2}, {3}}
++	batch := &msgsBatch{msgs: []ipv6.Message{
++		{Buffers: buffers, OOB: make([]byte, 4), Addr: &net.UDPAddr{}, N: 3},
++		{Buffers: make([][]byte, 1), OOB: make([]byte, 8)},
++	}}
++	c := &linuxBatchingConn{msgsPool: sync.Pool{New: func() any { return batch }}}
++	c.putMsgsBatch(batch, 1)
++	m := batch.msgs[0]
++	if len(m.Buffers) != 1 || cap(m.Buffers) != len(buffers) || len(m.OOB) != 0 || cap(m.OOB) != 4 || m.Addr != nil || m.N != 0 {
++		t.Fatalf("used message not reset for reuse: %+v", m)
++	}
++	for _, buf := range buffers {
++		if buf != nil {
++			t.Fatal("retained a packet from the coalesced write")
++		}
++	}
++	if len(batch.msgs[1].OOB) != 8 {
++		t.Fatal("reset touched a message outside the submitted batch")
++	}
++}
++
++// oneDatagramReader fills only the first message slot, leaving the unused
++// slots untouched as recvmmsg does.
++type oneDatagramReader struct{ fakeBatchWriter }
++
++func (*oneDatagramReader) ReadBatch(msgs []ipv6.Message, _ int) (int, error) {
++	msgs[0].N = 1
++	msgs[0].NN = 0
++	msgs[0].Addr = &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1}
++	msgs[0].Buffers[0][0] = 42
++	return 1, nil
++}
++
++func TestGROReadIgnoresUnusedTail(t *testing.T) {
++	msgs := make([]ipv6.Message, 4)
++	for i := range msgs {
++		msgs[i].Buffers = make([][]byte, 1)
++		msgs[i].OOB = make([]byte, controlMessageSize)
++		// Stale state from a previous read must not be reported.
++		msgs[i].N = 1
++		msgs[i].Addr = &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 2}
++	}
++	batch := &msgsBatch{msgs: msgs, writeBatchToUDPAddr: &net.UDPAddr{IP: make([]byte, 16)}}
++	c := &linuxBatchingConn{
++		xpc:       &oneDatagramReader{},
++		rxOffload: true,
++		msgsPool:  sync.Pool{New: func() any { return batch }},
++	}
++	slab := make([]byte, 4*ReadSlabMultiple)
++	packets := make([]ReceivedPacket, 4*MinimumReadBatchSize)
++	n, err := c.ReadBatch(slab, packets)
++	if err != nil || n != 1 || slab[packets[0].Offset] != 42 || packets[0].Size != 1 {
++		t.Fatalf("ReadBatch = %d, %v, first packet %+v", n, err, packets[0])
++	}
++}

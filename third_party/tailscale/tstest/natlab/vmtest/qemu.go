@@ -6,15 +6,12 @@ package vmtest
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,39 +25,51 @@ import (
 // platforms (macOS, etc.) TCG is used, which allows the tests to run
 // without a same-architecture hypervisor at the cost of speed.
 func qemuAccelArgs() []string {
+	if hardwareAccelAvailable() {
+		return []string{"-enable-kvm", "-cpu", "host"}
+	}
+	return nil
+}
+
+// hardwareAccelAvailable reports whether hardware-accelerated virtualisation
+// (KVM) is usable. When false, VMs run under TCG software emulation, which is
+// dramatically slower and, when several VMs boot concurrently, prone to CPU
+// starvation — a heavy guest (e.g. Fedora) can monopolize host cores and stall
+// its lighter siblings' emulation threads. Callers use this to relax timeouts
+// tuned for KVM's near-native boot speed. VMTEST_NO_KVM=1 forces TCG, for
+// reproducing slow-host behavior.
+func hardwareAccelAvailable() bool {
+	if os.Getenv("VMTEST_NO_KVM") == "1" {
+		return false
+	}
 	if runtime.GOOS == "linux" {
 		if f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
 			f.Close()
-			return []string{"-enable-kvm", "-cpu", "host"}
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
 // gokrazyPlatform boots gokrazy (Linux) VMs via QEMU.
 type gokrazyPlatform struct{}
 
 func (gokrazyPlatform) planSteps(e *Env, n *Node) {
-	e.Step("Build gokrazy image")
+	e.Step(fmt.Sprintf("Build %s image", n.os.Name))
 	e.Step("Launch QEMU: " + n.name)
 }
 
 func (gokrazyPlatform) boot(ctx context.Context, e *Env, n *Node) error {
-	e.gokrazyOnce.Do(func() {
-		step := e.Step("Build gokrazy image")
-		step.Begin()
-		if err := e.ensureGokrazy(ctx); err != nil {
-			step.End(err)
-			e.t.Fatalf("ensureGokrazy: %v", err)
-		}
-		step.End(nil)
-	})
+	base, err := e.ensureGokrazy(ctx, n.os)
+	if err != nil {
+		return fmt.Errorf("ensureGokrazy(%s): %w", n.os.Name, err)
+	}
 
 	e.ensureQEMUSocket()
 
 	vmStep := e.Step("Launch QEMU: " + n.name)
 	vmStep.Begin()
-	if err := e.startGokrazyQEMU(n); err != nil {
+	if err := e.startGokrazyQEMU(n, base); err != nil {
 		vmStep.End(err)
 		return err
 	}
@@ -98,11 +107,12 @@ func (qemuCloudPlatform) boot(ctx context.Context, e *Env, n *Node) error {
 	return nil
 }
 
-// startGokrazyQEMU launches a QEMU process for a gokrazy node.
+// startGokrazyQEMU launches a QEMU process for a gokrazy node whose disk is
+// an overlay on the base qcow2 image at basePath.
 // This follows the same pattern as tstest/integration/nat/nat_test.go.
-func (e *Env) startGokrazyQEMU(n *Node) error {
+func (e *Env) startGokrazyQEMU(n *Node, basePath string) error {
 	disk := filepath.Join(e.tempDir, fmt.Sprintf("%s.qcow2", n.name))
-	if err := createOverlay(e.gokrazyBase, disk); err != nil {
+	if err := createOverlay(basePath, disk); err != nil {
 		return err
 	}
 
@@ -133,16 +143,21 @@ func (e *Env) startGokrazyQEMU(n *Node) error {
 	}
 
 	// Add network devices — one per NIC.
+	// rx_queue_size=1024: see the comment in startCloudQEMU.
 	for i := range n.vnetNode.NumNICs() {
 		mac := n.vnetNode.NICMac(i)
 		netdevID := fmt.Sprintf("net%d", i)
 		args = append(args,
 			"-netdev", fmt.Sprintf("stream,id=%s,addr.type=unix,addr.path=%s", netdevID, e.sockAddr),
-			"-device", fmt.Sprintf("virtio-net-device,netdev=%s,mac=%s", netdevID, mac),
+			"-device", fmt.Sprintf("virtio-net-device,netdev=%s,mac=%s,rx_queue_size=1024", netdevID, mac),
 		)
 	}
 
 	args = append(args, qemuAccelArgs()...)
+	if !hardwareAccelAvailable() {
+		// Make boot timer calibration deterministic to avoid boot hangs.
+		args = append(args, "-icount", "shift=auto")
+	}
 	return e.launchQEMU(n.name, logPath, args)
 }
 
@@ -163,7 +178,7 @@ func (e *Env) startCloudQEMU(n *Node) error {
 	}
 
 	logPath := filepath.Join(e.tempDir, n.name+".log")
-	qmpSock := filepath.Join(e.sockDir, n.name+"-qmp.sock")
+	n.qmpPath = filepath.Join(e.sockDir, n.name+"-qmp.sock")
 
 	args := []string{
 		"-machine", "q35",
@@ -174,18 +189,25 @@ func (e *Env) startCloudQEMU(n *Node) error {
 		"-drive", fmt.Sprintf("file=%s,if=virtio,media=cdrom,readonly=on", seedISO),
 		"-smbios", "type=1,serial=ds=nocloud",
 		"-serial", "file:" + logPath,
-		"-qmp", "unix:" + qmpSock + ",server,nowait",
+		"-qmp", "unix:" + n.qmpPath + ",server,nowait",
+		// Feed host entropy to the guest so early boot doesn't block in
+		// getrandom() waiting for the CRNG to seed. Cheap and worth it on any
+		// backend; the stall is especially likely under TCG.
+		"-device", "virtio-rng-pci",
 	}
 
 	// Add network devices — one per NIC.
 	// romfile="" disables the iPXE option ROM entirely, saving ~5s per NIC at boot
 	// and avoiding "duplicate fw_cfg file name" errors with multiple NICs.
+	// rx_queue_size=1024 (up from the 256 default) gives the guest 4x the
+	// virtio RX ring capacity, absorbing vnet bursts that would otherwise be
+	// dropped while the guest is descheduled on a contended host.
 	for i := range n.vnetNode.NumNICs() {
 		mac := n.vnetNode.NICMac(i)
 		netdevID := fmt.Sprintf("net%d", i)
 		args = append(args,
 			"-netdev", fmt.Sprintf("stream,id=%s,addr.type=unix,addr.path=%s", netdevID, e.sockAddr),
-			"-device", fmt.Sprintf("virtio-net-pci,netdev=%s,mac=%s,romfile=", netdevID, mac),
+			"-device", fmt.Sprintf("virtio-net-pci,netdev=%s,mac=%s,romfile=,rx_queue_size=1024", netdevID, mac),
 		)
 	}
 
@@ -203,7 +225,7 @@ func (e *Env) startCloudQEMU(n *Node) error {
 	}
 
 	// Query QMP to find the actual SSH port that QEMU allocated.
-	port, err := qmpQueryHostFwd(qmpSock)
+	port, err := qmpQueryHostFwd(n)
 	if err != nil {
 		return fmt.Errorf("querying SSH port via QMP: %w", err)
 	}
@@ -243,12 +265,28 @@ func (r *qemuRun) kill() {
 // VM console output goes to logPath (via QEMU's -serial or -chardev).
 // QEMU's own stdout/stderr go to logPath.qemu for diagnostics.
 func (e *Env) launchQEMU(name, logPath string, args []string) error {
-	// stuckTimeout is generous: a healthy VM prints SeaBIOS/kernel
-	// output within ~1-2s on KVM, but slow shared CI hardware can lag.
-	// Setting it too low risks killing a healthy-but-slow VM; setting it
-	// too high masks the wedge case we want to recover from.
-	const stuckTimeout = 45 * time.Second
+	// stuckTimeout is generous: a healthy VM prints SeaBIOS/kernel output
+	// within ~1-2s on KVM, but slow CI hardware can lag. Under TCG a heavy
+	// concurrent guest can starve its siblings, so give them much longer to
+	// emit a first console byte before we kill and retry.
+	stuckTimeout := 45 * time.Second
+	if !hardwareAccelAvailable() {
+		stuckTimeout = 4 * time.Minute
+	}
 	const maxAttempts = 3
+
+	// Dump the VM's console tail and QEMU's own stderr on test failure.
+	// Registered before the boot loop so it fires even when the node never
+	// boots (all attempts fail below), not just after a successful launch.
+	// The console log is empty when the guest never produced output (e.g. QEMU
+	// exited before the kernel ran); in that case the .qemu file holds the only
+	// diagnostic — KVM errors, "kvm not available", CPU model mismatch, etc.
+	e.t.Cleanup(func() {
+		if e.t.Failed() {
+			dumpLogTail(e.t, name, "console", logPath)
+			dumpLogTail(e.t, name, "qemu stderr", logPath+".qemu")
+		}
+	})
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -269,18 +307,7 @@ func (e *Env) launchQEMU(name, logPath string, args []string) error {
 			if e.ctx != nil {
 				go e.tailLogFile(e.ctx, name, logPath)
 			}
-			e.t.Cleanup(func() {
-				run.kill()
-				// Dump tail of VM log and QEMU's own stderr on failure.
-				// The console log (logPath) is empty when the guest never
-				// produced output (e.g. QEMU exited before the kernel ran);
-				// in that case the .qemu file holds the only diagnostic —
-				// KVM errors, "kvm not available", CPU model mismatch, etc.
-				if e.t.Failed() {
-					dumpLogTail(e.t, name, "console", logPath)
-					dumpLogTail(e.t, name, "qemu stderr", logPath+".qemu")
-				}
-			})
+			e.t.Cleanup(run.kill)
 			return nil
 		}
 		lastErr = fmt.Errorf("QEMU for %s produced no console output in %v", name, stuckTimeout)
@@ -313,7 +340,13 @@ func (e *Env) startQEMUOnce(name, logPath string, args []string) (*qemuRun, erro
 		qemuLog.Close()
 		return nil, fmt.Errorf("killWithParent: %w", err)
 	}
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	// Child now has a copy of the pipe's read end. Parent can close its own.
+	// These were populated by killWithParent prior to Start.
+	for _, f := range cmd.ExtraFiles {
+		f.Close()
+	}
+	if err != nil {
 		parentPipe.Close()
 		devNull.Close()
 		qemuLog.Close()
@@ -353,84 +386,26 @@ func dumpLogTail(t testing.TB, name, kind, path string) {
 		t.Logf("=== %s %s log unavailable: %v ===", name, kind, err)
 		return
 	}
+	dumpTail(t, name, kind, data, 50)
+}
+
+// dumpTail prints the last maxLines lines of data to the test log, prefixed
+// with the VM name and kind. It prints only a short note if data is empty.
+func dumpTail(t testing.TB, name, kind string, data []byte, maxLines int) {
+	t.Helper()
 	if len(data) == 0 {
 		t.Logf("=== %s %s log is empty ===", name, kind)
 		return
 	}
-	lines := bytes.Split(data, []byte("\n"))
+	lines := bytes.Split(bytes.TrimRight(data, "\n"), []byte("\n"))
 	start := 0
-	if len(lines) > 50 {
-		start = len(lines) - 50
+	if len(lines) > maxLines {
+		start = len(lines) - maxLines
 	}
-	t.Logf("=== last 50 lines of %s %s log ===", name, kind)
+	t.Logf("=== last %d lines of %s %s log ===", len(lines)-start, name, kind)
 	for _, line := range lines[start:] {
 		t.Logf("[%s] %s", name, line)
 	}
-}
-
-// hostFwdRe matches a single TCP[HOST_FORWARD] line from QEMU's
-// "info usernet" human-monitor command output, e.g.:
-//
-//	TCP[HOST_FORWARD]  12       127.0.0.1 35323       10.0.2.15    22
-var hostFwdRe = regexp.MustCompile(`TCP\[HOST_FORWARD\]\s+\d+\s+127\.0\.0\.1\s+(\d+)\s+`)
-
-// qmpQueryHostFwd connects to a QEMU QMP socket and queries the host port
-// assigned to the first TCP host forward rule (the SSH debug port).
-func qmpQueryHostFwd(sockPath string) (int, error) {
-	// Wait for the QMP socket to appear.
-	var conn net.Conn
-	for range 50 {
-		var err error
-		conn, err = net.Dial("unix", sockPath)
-		if err == nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if conn == nil {
-		return 0, fmt.Errorf("QMP socket %s not available", sockPath)
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(20 * time.Second))
-
-	// Read the QMP greeting.
-	var greeting json.RawMessage
-	dec := json.NewDecoder(conn)
-	if err := dec.Decode(&greeting); err != nil {
-		return 0, fmt.Errorf("reading QMP greeting: %w", err)
-	}
-
-	// Send qmp_capabilities to initialize.
-	fmt.Fprintf(conn, `{"execute":"qmp_capabilities"}`+"\n")
-	var capsResp json.RawMessage
-	if err := dec.Decode(&capsResp); err != nil {
-		return 0, fmt.Errorf("reading qmp_capabilities response: %w", err)
-	}
-
-	// Poll "info usernet" until the SLIRP host-forward rule appears.
-	// On slow runners (e.g. GitHub Actions) QEMU sometimes returns an
-	// empty "info usernet" if we query it before user-mode networking
-	// has finished wiring up the forward, so single-shot lookups fail.
-	deadline := time.Now().Add(10 * time.Second)
-	var lastReturn string
-	for {
-		fmt.Fprintf(conn, `{"execute":"human-monitor-command","arguments":{"command-line":"info usernet"}}`+"\n")
-		var hmpResp struct {
-			Return string `json:"return"`
-		}
-		if err := dec.Decode(&hmpResp); err != nil {
-			return 0, fmt.Errorf("reading info usernet response: %w", err)
-		}
-		lastReturn = hmpResp.Return
-		if m := hostFwdRe.FindStringSubmatch(hmpResp.Return); m != nil {
-			return strconv.Atoi(m[1])
-		}
-		if time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return 0, fmt.Errorf("no hostfwd port found after waiting: %q", lastReturn)
 }
 
 // tailLogFile tails a VM's serial console log file and publishes each line

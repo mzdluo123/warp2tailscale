@@ -1,0 +1,307 @@
+diff --git a/wgengine/netstack/netstack.go b/wgengine/netstack/netstack.go
+index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451ba04d6110 100644
+--- a/wgengine/netstack/netstack.go
++++ b/wgengine/netstack/netstack.go
+@@ -174,6 +174,9 @@ func init() {
+ // and implements wgengine.FakeImpl to act as a userspace network
+ // stack when Tailscale is running in fake mode.
+ type Impl struct {
++	restrictedExit  bool
++	exitTCPStopping atomic.Bool
++	ExitPacket      func(*packet.Parsed) bool
+ 	// GetTCPHandlerForFlow conditionally handles an incoming TCP flow for the
+ 	// provided (src/port, dst/port) 4-tuple.
+ 	//
+@@ -222,6 +225,9 @@ type Impl struct {
+ 	// It can only be set before calling Start.
+ 	ProcessSubnets bool
+ 
++	// Resolve authenticated node identities once when accepting a paced connection.
++	brutalPeers bool
++
+ 	ipstack   *stack.Stack
+ 	linkEP    *linkEndpoint
+ 	tundev    *tstun.Wrapper
+@@ -489,6 +495,25 @@ func (ns *Impl) Close() error {
+ 	return nil
+ }
+ 
++// BeginTCPShutdown rejects new forwarded handshakes and aborts live TCP
++// endpoints while the outbound pump and WireGuard are still running.
++func (ns *Impl) BeginTCPShutdown() int {
++	ns.exitTCPStopping.Store(true)
++	count := 0
++	for _, registered := range ns.ipstack.RegisteredEndpoints() {
++		ep, ok := registered.(*tcp.Endpoint)
++		if !ok {
++			continue
++		}
++		switch ep.EndpointState() {
++		case tcp.StateSynRecv, tcp.StateEstablished, tcp.StateCloseWait, tcp.StateFinWait1, tcp.StateFinWait2, tcp.StateClosing, tcp.StateLastAck:
++			ep.Abort()
++			count++
++		}
++	}
++	return count
++}
++
+ // SetTransportProtocolOption forwards to the underlying
+ // [stack.Stack.SetTransportProtocolOption]. Callers are responsible for
+ // ensuring that the options are valid, compatible and appropriate for their use
+@@ -545,7 +570,7 @@ func (ns *Impl) wrapUDPProtocolHandler(h protocolHandlerFunc) protocolHandlerFun
+ 		// Dynamically reconfigure ns's subnet addresses as needed for
+ 		// outbound traffic.
+ 		ip = ip.Unmap()
+-		if !ns.isLocalIP(ip) {
++		if !ns.isLocalIP(ip) && (!ns.restrictedExit || ip == serviceIP || ip == serviceIPv6) {
+ 			ns.addSubnetAddress(ip)
+ 		}
+ 		return h(tei, pb)
+@@ -687,7 +712,11 @@ func (ns *Impl) Start(b LocalBackend) error {
+ 	default:
+ 		panic(fmt.Sprintf("unexpected type for LocalBackend: %T", b))
+ 	}
+-	tcpFwd := tcp.NewForwarder(ns.ipstack, tcpRXBufDefSize, maxInFlightConnectionAttempts(), ns.acceptTCP)
++	var receive tcpip.TCPReceiveBufferSizeRangeOption
++	if err := ns.ipstack.TransportProtocolOption(tcp.ProtocolNumber, &receive); err != nil {
++		return fmt.Errorf("read TCP receive buffer for forwarder: %v", err)
++	}
++	tcpFwd := tcp.NewForwarder(ns.ipstack, receive.Default, maxInFlightConnectionAttempts(), ns.acceptTCP)
+ 	udpFwd := udp.NewForwarder(ns.ipstack, ns.acceptUDPNoICMP)
+ 	ns.ipstack.SetTransportProtocolHandler(tcp.ProtocolNumber, ns.wrapTCPProtocolHandler(tcpFwd.HandlePacket))
+ 	ns.ipstack.SetTransportProtocolHandler(udp.ProtocolNumber, ns.wrapUDPProtocolHandler(udpFwd.HandlePacket))
+@@ -1293,6 +1322,58 @@ func (ns *Impl) peerAPIPortAtomic(ip netip.Addr) *atomic.Uint32 {
+ 
+ var viaRange = tsaddr.TailscaleViaRange()
+ 
++// EnableExitTCPRACK enables RACK for future connections on this exit's TCP stack.
++func (ns *Impl) EnableExitTCPRACK() error {
++	recovery := tcpip.TCPRecovery(tcpip.TCPRACKLossDetection)
++	if err := ns.ipstack.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); err != nil {
++		return fmt.Errorf("enable exit TCP RACK: %v", err)
++	}
++	return nil
++}
++
++// ConfigureExit selects the client-facing stack's TCP algorithm before Start.
++func (ns *Impl) ConfigureExit(cc string, send, receive, iw, burst int, window time.Duration, rateLimit int64, quiet bool) error {
++	return ns.ConfigureExitWithBBR(cc, send, receive, tcp.BBRSettings{InitialCwnd: iw, PacingBurst: burst, BurstWindow: window, RateLimit: rateLimit, Quiet: quiet})
++}
++
++// ConfigureExitWithBBR configures the stack used by exit and proxy TCP senders.
++func (ns *Impl) ConfigureExitWithBBR(cc string, send, receive int, settings tcp.BBRSettings) error {
++	if err := tcp.ConfigureBBR(ns.ipstack, settings); err != nil {
++		return err
++	}
++	if err := tcp.SetBufferSizes(ns.ipstack, send, receive); err != nil {
++		return err
++	}
++	if err := ns.SetExitCC(cc); err != nil {
++		return err
++	}
++	ns.restrictedExit = true
++	return nil
++}
++
++// ConfigureBrutal enables per-peer sender groups before Start.
++func (ns *Impl) ConfigureBrutal(rate int64, gain int) error {
++	if err := tcp.ConfigureBrutal(ns.ipstack, rate, gain); err != nil {
++		return err
++	}
++	ns.brutalPeers = true
++	return nil
++}
++
++func (ns *Impl) SetExitCC(cc string) error {
++	if cc == "brutal" && !ns.brutalPeers {
++		return errors.New("Brutal exit congestion control requires a configured peer rate")
++	}
++	if cc != "bbr" && cc != "cubic" && cc != "reno" && cc != "brutal" {
++		return fmt.Errorf("unsupported exit congestion control %q", cc)
++	}
++	opt := tcpip.CongestionControlOption(cc)
++	if err := ns.ipstack.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
++		return fmt.Errorf("set exit congestion control: %v", err)
++	}
++	return nil
++}
++
+ // shouldProcessInbound reports whether an inbound packet (a packet from a
+ // WireGuard peer) should be handled by netstack.
+ func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
+@@ -1491,7 +1572,18 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO)
+ 		return filter.DropSilently, gro
+ 	}
+ 
++	if ns.restrictedExit && !ns.isLocalIP(p.Dst.Addr()) {
++		if ns.ExitPacket != nil && !viaRange.Contains(p.Dst.Addr()) && tsaddr.IsTailscaleIP(p.Src.Addr()) && ns.ExitPacket(p) {
++			return filter.DropSilently, gro
++		}
++		if p.IPProto != ipproto.TCP && p.IPProto != ipproto.UDP || viaRange.Contains(p.Dst.Addr()) {
++			return filter.DropSilently, gro
++		}
++	}
+ 	if !ns.shouldProcessInbound(p, t) {
++		if ns.restrictedExit {
++			return filter.DropSilently, gro
++		}
+ 		// Let the host network stack (if any) deal with it.
+ 		return filter.Accept, gro
+ 	}
+@@ -1657,6 +1749,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+ 		dialIP = tsaddr.UnmapVia(dialIP)
+ 	}
+ 
++	var endpoint tcpip.Endpoint
+ 	defer func() {
+ 		if !isTailscaleIP {
+ 			// if this is a subnet IP, we added this in before the TCP handshake
+@@ -1665,6 +1758,11 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+ 		}
+ 	}()
+ 
++	if ns.exitTCPStopping.Load() {
++		r.Complete(true)
++		return
++	}
++
+ 	if isVia && !ns.shouldForwardToVia(viaIP) {
+ 		// Refuse host-scoped 4via6 targets with a RST
+ 		metricViaHostScopedDrop.Add(1)
+@@ -1688,6 +1786,21 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+ 			return nil
+ 		}
+ 		r.Complete(false)
++		// Shutdown may have taken its endpoint snapshot during this handshake.
++		if ns.exitTCPStopping.Load() {
++			ep.Abort()
++			ep.Close()
++			return nil
++		}
++		if ns.brutalPeers {
++			var peer string
++			if ns.lb != nil {
++				if node, _, ok := ns.lb.WhoIs("tcp", clientRemoteAddrPort); ok {
++					peer = string(node.StableID())
++				}
++			}
++			ep.(*tcp.Endpoint).BindBrutalPeer(peer)
++		}
+ 		for _, opt := range opts {
+ 			ep.SetSockOpt(opt)
+ 		}
+@@ -1734,6 +1847,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+ 		// gonet.TCPConn.RemoteAddr. The byte copies in both
+ 		// directions to/from the gonet.TCPConn in forwardTCP will
+ 		// block until the TCP handshake is complete.
++		endpoint = ep
+ 		return gonet.NewTCPConn(&wq, ep)
+ 	}
+ 
+@@ -1750,7 +1864,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+ 		return
+ 	}
+ 
+-	if ns.lb != nil {
++	if ns.lb != nil && (!ns.restrictedExit || isLocal) {
+ 		handler, opts := ns.lb.TCPHandlerForDst(clientRemoteAddrPort, dstAddrPort)
+ 		if handler != nil {
+ 			c := getConnOrReset(opts...) // will send a RST if it fails
+@@ -1774,9 +1888,18 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+ 				return
+ 			}
+ 			handler(c)
++			if ns.restrictedExit && !isTailscaleIP {
++				// The handler can return with paced data or a FIN still
++				// queued. Keep the source address usable until TCP closes.
++				endpoint.(*tcp.Endpoint).Wait()
++			}
+ 			return
+ 		}
+ 	}
++	if ns.restrictedExit {
++		r.Complete(true)
++		return
++	}
+ 	switch {
+ 	case hittingServiceIP && ns.isLoopbackPort(reqDetails.LocalPort):
+ 		if dialIP == serviceIPv6 {
+@@ -2032,6 +2155,37 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
+ 	if debugNetstack() {
+ 		ns.logf("[v2] UDP ForwarderRequest: %v", stringifyTEI(sess))
+ 	}
++	// For routed exit traffic, reject before allocating an endpoint or
++	// retaining an address. Keep the dynamic address only for the DNS flow.
++	if ns.restrictedExit {
++		dst, validDst := ipPortOfNetstackAddr(sess.LocalAddress, sess.LocalPort)
++		src, validSrc := ipPortOfNetstackAddr(sess.RemoteAddress, sess.RemotePort)
++		if !validDst || !validSrc {
++			return
++		}
++		if !ns.isLocalIP(dst.Addr()) && dst.Addr() != serviceIP && dst.Addr() != serviceIPv6 {
++			if ns.GetUDPHandlerForFlow == nil {
++				return
++			}
++			handler, intercept := ns.GetUDPHandlerForFlow(src, dst)
++			if !intercept || handler == nil {
++				return
++			}
++			ns.addSubnetAddress(dst.Addr())
++			var wq waiter.Queue
++			ep, err := r.CreateEndpoint(&wq)
++			if err != nil {
++				ns.removeSubnetAddress(dst.Addr())
++				ns.logf("exit UDP CreateEndpoint: %v", err)
++				return
++			}
++			go func() {
++				defer ns.removeSubnetAddress(dst.Addr())
++				handler(gonet.NewUDPConn(&wq, ep))
++			}()
++			return
++		}
++	}
+ 	var wq waiter.Queue
+ 	ep, err := r.CreateEndpoint(&wq)
+ 	if err != nil {
+@@ -2080,6 +2234,10 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
+ 		}
+ 	}
+ 
++	if ns.restrictedExit {
++		ep.Close()
++		return
++	}
+ 	c := gonet.NewUDPConn(&wq, ep)
+ 	go ns.forwardUDP(c, srcAddr, dstAddr)
+ }
+diff --git a/wgengine/netstack/queue_liveness_test.go b/wgengine/netstack/queue_liveness_test.go
+index cef6ae93dcb9416358ac690cedfbd7a324f0598d..e4251577fef3ffe954a48cad42760768d8368a1f 100644
+--- a/wgengine/netstack/queue_liveness_test.go
++++ b/wgengine/netstack/queue_liveness_test.go
+@@ -5,6 +5,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/netip"
+@@ -212,8 +213,15 @@ func testCloseWithBlockedOutboundInjection(t *testing.T, queues int) {
+ 	t.Cleanup(sys.Bus.Get().Close)
+ 	tw := tstun.Wrap(t.Logf, newQueueTestTUN(queues), sys.UserMetricsRegistry(), sys.Bus.Get())
+ 	t.Cleanup(func() { tw.Close() })
+-	if err := tw.InjectOutbound([]byte{1}); err != nil {
+-		t.Fatal(err)
++	// Fill InjectionQueue, whatever its depth.
++	for {
++		err := tw.TryInjectOutbound([]byte{1})
++		if errors.Is(err, tstun.ErrInjectionQueueFull) {
++			break
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
+ 	}
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	ns := &Impl{ctx: ctx, ctxCancel: cancel, tundev: tw, logf: t.Logf}

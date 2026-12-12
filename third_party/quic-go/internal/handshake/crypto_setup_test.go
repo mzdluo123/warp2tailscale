@@ -7,10 +7,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"errors"
 	"math/big"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go/internal/protocol"
@@ -18,6 +18,7 @@ import (
 	"github.com/quic-go/quic-go/internal/testdata"
 	"github.com/quic-go/quic-go/internal/utils"
 	"github.com/quic-go/quic-go/internal/wire"
+	"github.com/quic-go/quic-go/quicvarint"
 
 	"github.com/stretchr/testify/require"
 )
@@ -76,11 +77,11 @@ func TestErrorBeforeClientHelloGeneration(t *testing.T) {
 		protocol.Version1,
 	)
 
-	var terr *qerr.TransportError
 	err := cl.StartHandshake(context.Background())
-	require.True(t, errors.As(err, &terr))
+	var terr *qerr.TransportError
+	require.ErrorAs(t, err, &terr)
 	require.Equal(t, uint64(0x100+0x50), uint64(terr.ErrorCode))
-	require.Contains(t, err.Error(), "tls: invalid NextProtos value")
+	require.ErrorContains(t, err, "tls: invalid NextProtos value")
 }
 
 func TestMessageReceivedAtWrongEncryptionLevel(t *testing.T) {
@@ -103,8 +104,7 @@ func TestMessageReceivedAtWrongEncryptionLevel(t *testing.T) {
 	fakeCH := append([]byte{typeClientHello, 0, 0, 6}, []byte("foobar")...)
 	// wrong encryption level
 	err := server.HandleMessage(fakeCH, protocol.EncryptionHandshake)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "tls: handshake data received at wrong level")
+	require.ErrorContains(t, err, "tls: handshake data received at wrong level")
 }
 
 // The clientEvents and serverEvents contain all events that were not processed by the function,
@@ -232,6 +232,11 @@ func TestHandshake(t *testing.T) {
 func TestHelloRetryRequest(t *testing.T) {
 	clientConf, serverConf := getTLSConfigs()
 	serverConf.CurvePreferences = []tls.CurveID{tls.CurveP384}
+	var helloRetryRequest bool
+	serverConf.GetCertificate = func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		helloRetryRequest = info.HelloRetryRequest
+		return nil, nil
+	}
 	_, _, clientErr, _, _, serverErr := handshakeWithTLSConf(
 		t,
 		clientConf, serverConf,
@@ -241,6 +246,7 @@ func TestHelloRetryRequest(t *testing.T) {
 	)
 	require.NoError(t, clientErr)
 	require.NoError(t, serverErr)
+	require.True(t, helloRetryRequest)
 }
 
 func TestWithClientAuth(t *testing.T) {
@@ -330,6 +336,20 @@ func TestTransportParameters(t *testing.T) {
 	require.Equal(t, 42*time.Second, serverReceivedTransportParameters.MaxIdleTimeout)
 }
 
+func TestInvalidTransportParameters(t *testing.T) {
+	clientConf, serverConf := getTLSConfigs()
+	_, _, clientErr, _, _, serverErr := handshakeWithTLSConf(
+		t,
+		clientConf, serverConf,
+		utils.NewRTTStats(), utils.NewRTTStats(),
+		&wire.TransportParameters{ActiveConnectionIDLimit: 2, AckDelayExponent: protocol.MaxAckDelayExponent + 1},
+		&wire.TransportParameters{ActiveConnectionIDLimit: 2},
+		false,
+	)
+	require.NoError(t, clientErr)
+	require.ErrorIs(t, serverErr, &qerr.TransportError{ErrorCode: qerr.TransportParameterError})
+}
+
 func TestNewSessionTicketAtWrongEncryptionLevel(t *testing.T) {
 	clientConf, serverConf := getTLSConfigs()
 	client, _, clientErr, _, _, serverErr := handshakeWithTLSConf(
@@ -345,8 +365,7 @@ func TestNewSessionTicketAtWrongEncryptionLevel(t *testing.T) {
 	// inject an invalid session ticket
 	b := append([]byte{uint8(typeNewSessionTicket), 0, 0, 6}, []byte("foobar")...)
 	err := client.HandleMessage(b, protocol.EncryptionHandshake)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "tls: handshake data received at wrong level")
+	require.ErrorContains(t, err, "tls: handshake data received at wrong level")
 }
 
 func TestHandlingNewSessionTicketFails(t *testing.T) {
@@ -472,10 +491,11 @@ func Test0RTT(t *testing.T) {
 	require.False(t, server.ConnectionState().DidResume)
 	require.False(t, client.ConnectionState().DidResume)
 
+	serverRTTStats := utils.NewRTTStats()
 	client, clientEvents, clientErr, server, serverEvents, serverErr := handshakeWithTLSConf(
 		t,
 		clientConf, serverConf,
-		utils.NewRTTStats(), utils.NewRTTStats(),
+		utils.NewRTTStats(), serverRTTStats,
 		&wire.TransportParameters{ActiveConnectionIDLimit: 2},
 		&wire.TransportParameters{ActiveConnectionIDLimit: 2, InitialMaxData: initialMaxData},
 		true,
@@ -484,23 +504,19 @@ func Test0RTT(t *testing.T) {
 	require.NoError(t, serverErr)
 
 	var tp *wire.TransportParameters
-	var clientReceived0RTTKeys bool
 	for _, ev := range clientEvents {
 		switch ev.Kind {
 		case EventRestoredTransportParameters:
 			tp = ev.TransportParameters
-		case EventReceivedReadKeys:
-			clientReceived0RTTKeys = true
 		}
 	}
-	require.True(t, clientReceived0RTTKeys)
 	require.NotNil(t, tp)
 	require.Equal(t, initialMaxData, tp.InitialMaxData)
 
 	var serverReceived0RTTKeys bool
 	for _, ev := range serverEvents {
 		switch ev.Kind {
-		case EventReceivedReadKeys:
+		case EventReceived0RTTReadKeys:
 			serverReceived0RTTKeys = true
 		}
 	}
@@ -510,6 +526,49 @@ func Test0RTT(t *testing.T) {
 	require.True(t, client.ConnectionState().DidResume)
 	require.True(t, server.ConnectionState().Used0RTT)
 	require.True(t, client.ConnectionState().Used0RTT)
+
+	// the server drops 0-RTT keys 3 PTOs after receiving the first 1-RTT packet
+	server.DiscardInitialKeys()
+	synctest.Test(t, func(t *testing.T) {
+		_, err := server.Get1RTTOpener()
+		require.NoError(t, err)
+		time.Sleep(3 * serverRTTStats.PTO(true))
+		_, err = server.Get0RTTOpener()
+		require.NoError(t, err)
+		time.Sleep(time.Nanosecond)
+		_, err = server.Get0RTTOpener()
+		require.ErrorIs(t, err, ErrKeysDropped)
+	})
+}
+
+func Test0RTTReducedLimits(t *testing.T) {
+	clientConf, serverConf := getTLSConfigs()
+	csc := newMockClientSessionCache()
+	clientConf.ClientSessionCache = csc
+	clientParams := &wire.TransportParameters{ActiveConnectionIDLimit: 2}
+	serverParams := &wire.TransportParameters{ActiveConnectionIDLimit: 2, InitialMaxData: 1337}
+	_, _, clientErr, _, _, serverErr := handshakeWithTLSConf(
+		t, clientConf, serverConf, utils.NewRTTStats(), utils.NewRTTStats(), clientParams, serverParams, true,
+	)
+	require.NoError(t, clientErr)
+	require.NoError(t, serverErr)
+
+	// make the client remember a higher limit than the server sends on resumption
+	ticket, state, err := (<-csc.puts).ResumptionState()
+	require.NoError(t, err)
+	tp, err := decodeDataFromSessionState(findSessionStateExtraData(state.Extra), true)
+	require.NoError(t, err)
+	tp.InitialMaxData++
+	b := quicvarint.Append(nil, clientSessionStateRevision)
+	state.Extra = [][]byte{addSessionStateExtraPrefix(tp.MarshalForSessionTicket(b))}
+	session, err := tls.NewResumptionState(ticket, state)
+	require.NoError(t, err)
+	csc.cache.Put(clientConf.ServerName, session)
+
+	_, _, clientErr, _, _, _ = handshakeWithTLSConf(
+		t, clientConf, serverConf, utils.NewRTTStats(), utils.NewRTTStats(), clientParams, serverParams, true,
+	)
+	require.ErrorIs(t, clientErr, &qerr.TransportError{ErrorCode: qerr.ProtocolViolation})
 }
 
 func Test0RTTRejectionOnTransportParametersChanged(t *testing.T) {
@@ -548,16 +607,12 @@ func Test0RTTRejectionOnTransportParametersChanged(t *testing.T) {
 	require.NoError(t, serverErr)
 
 	var tp *wire.TransportParameters
-	var clientReceived0RTTKeys bool
 	for _, ev := range clientEvents {
 		switch ev.Kind {
 		case EventRestoredTransportParameters:
 			tp = ev.TransportParameters
-		case EventReceivedReadKeys:
-			clientReceived0RTTKeys = true
 		}
 	}
-	require.True(t, clientReceived0RTTKeys)
 	require.NotNil(t, tp)
 	require.Equal(t, initialMaxData, tp.InitialMaxData)
 
@@ -565,4 +620,22 @@ func Test0RTTRejectionOnTransportParametersChanged(t *testing.T) {
 	require.True(t, client.ConnectionState().DidResume)
 	require.False(t, server.ConnectionState().Used0RTT)
 	require.False(t, client.ConnectionState().Used0RTT)
+}
+
+func Test0RTTRejectionOnVersionMismatch(t *testing.T) {
+	tp := &wire.TransportParameters{ActiveConnectionIDLimit: 2}
+	server := NewCryptoSetupServer(
+		protocol.ConnectionID{},
+		&net.UDPAddr{IP: net.IPv6loopback, Port: 1234},
+		&net.UDPAddr{IP: net.IPv6loopback, Port: 4321},
+		tp,
+		testdata.GetTLSConfig(),
+		true,
+		utils.NewRTTStats(),
+		nil,
+		utils.DefaultLogger.WithPrefix("server"),
+		protocol.Version1,
+	).(*cryptoSetup)
+	require.True(t, server.handleSessionTicket((&sessionTicket{Version: protocol.Version1, Parameters: tp}).Marshal(), true))
+	require.False(t, server.handleSessionTicket((&sessionTicket{Version: protocol.Version2, Parameters: tp}).Marshal(), true))
 }

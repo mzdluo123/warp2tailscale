@@ -61,7 +61,11 @@ type EpollInstance struct {
 	// process fails to notice that additional file descriptors are ready
 	// because it focuses on a set of file descriptors that are already known
 	// to be ready." - epoll_wait(2)
-	ready epollInterestList
+	//
+	// ready is not saved: readyMu does not participate in the save, so a
+	// notification that is not quiesced for it can tear the list mid-encode.
+	// It is rebuilt on restore by epollInterest.afterLoad.
+	ready epollInterestList `state:"nosave"`
 
 	// readySeq is used to detect calls to epollInterest.NotifyEvent() while
 	// Readiness() or ReadEvents() are running with readyMu unlocked. readySeq
@@ -97,15 +101,17 @@ type epollInterest struct {
 	waiter waiter.Entry
 
 	// mask is the event mask associated with this registration, including
-	// flags EPOLLET and EPOLLONESHOT. mask is protected by epoll.interestMu.
+	// flags EPOLLET and EPOLLONESHOT. If mask is 0, the epollInterest has been
+	// deleted. mask is protected by epoll.interestMu.
 	mask uint32
 
 	// ready is true if epollInterestEntry is linked into epoll.ready. readySeq
 	// is the value of epoll.readySeq when NotifyEvent() was last called.
 	// ready, epollInterestEntry, and readySeq are protected by epoll.readyMu.
-	ready bool
-	epollInterestEntry
-	readySeq uint32
+	// None of them are saved, for the reason on EpollInstance.ready.
+	ready              bool `state:"nosave"`
+	epollInterestEntry `state:"nosave"`
+	readySeq           uint32 `state:"nosave"`
 
 	// userData is the struct epoll_event::data associated with this
 	// epollInterest. userData is protected by epoll.interestMu.
@@ -137,10 +143,11 @@ func (ep *EpollInstance) Release(ctx context.Context) {
 	defer ep.interestMu.Unlock()
 	for key, epi := range ep.interest {
 		file := key.file
+		file.EventUnregister(&epi.waiter)
+		epi.mask = 0
 		file.epollMu.Lock()
 		delete(file.epolls, epi)
 		file.epollMu.Unlock()
-		file.EventUnregister(&epi.waiter)
 	}
 	ep.interest = nil
 }
@@ -177,9 +184,9 @@ func (ep *EpollInstance) Readiness(mask waiter.EventMask) waiter.EventMask {
 		var next *epollInterest
 		for epi := notReady.Front(); epi != nil; epi = next {
 			next = epi.Next()
+			notReady.Remove(epi)
 			if epi.readySeq == ep.readySeq {
 				// epi.NotifyEvent() was called while we were running.
-				notReady.Remove(epi)
 				ep.ready.PushBack(epi)
 				notify = true
 			} else {
@@ -230,12 +237,10 @@ func (ep *EpollInstance) Seek(ctx context.Context, offset int64, whence int32) (
 
 // AddInterest implements the semantics of EPOLL_CTL_ADD.
 //
-// Preconditions: A reference must be held on file.
+// Preconditions:
+//   - A reference must be held on file.
+//   - file.Epollable() is true.
 func (ep *EpollInstance) AddInterest(file *FileDescription, num int32, event linux.EpollEvent) error {
-	if !file.Epollable() {
-		return linuxerr.EPERM
-	}
-
 	// Check for cyclic polling if necessary.
 	subep, _ := file.impl.(*EpollInstance)
 	if subep != nil {
@@ -272,6 +277,8 @@ func (ep *EpollInstance) AddInterest(file *FileDescription, num int32, event lin
 	wmask := waiter.EventMaskFromLinux(mask)
 	epi.waiter.Init(epi, wmask)
 	if err := file.EventRegister(&epi.waiter); err != nil {
+		// EventRegister can notify the waiter before returning an error.
+		ep.removeLocked(epi)
 		return err
 	}
 
@@ -319,7 +326,9 @@ func (ep *EpollInstance) mightPollRecursive(ep2 *EpollInstance, remainingRecursi
 
 // ModifyInterest implements the semantics of EPOLL_CTL_MOD.
 //
-// Preconditions: A reference must be held on file.
+// Preconditions:
+//   - A reference must be held on file.
+//   - file.Epollable() is true.
 func (ep *EpollInstance) ModifyInterest(file *FileDescription, num int32, event linux.EpollEvent) error {
 	ep.interestMu.Lock()
 	defer ep.interestMu.Unlock()
@@ -356,7 +365,9 @@ func (ep *EpollInstance) ModifyInterest(file *FileDescription, num int32, event 
 
 // DeleteInterest implements the semantics of EPOLL_CTL_DEL.
 //
-// Preconditions: A reference must be held on file.
+// Preconditions:
+//   - A reference must be held on file.
+//   - file.Epollable() is true.
 func (ep *EpollInstance) DeleteInterest(file *FileDescription, num int32) error {
 	ep.interestMu.Lock()
 	defer ep.interestMu.Unlock()
@@ -402,6 +413,7 @@ func (epi *epollInterest) NotifyEvent(waiter.EventMask) {
 // Preconditions: ep.interestMu must be locked.
 func (ep *EpollInstance) removeLocked(epi *epollInterest) {
 	delete(ep.interest, epi.key)
+	epi.mask = 0
 	ep.readyMu.Lock()
 	if epi.ready {
 		epi.ready = false
@@ -443,9 +455,9 @@ func (ep *EpollInstance) ReadEvents(events []linux.EpollEvent, maxEvents int) []
 		var next *epollInterest
 		for epi := notReady.Front(); epi != nil; epi = next {
 			next = epi.Next()
+			notReady.Remove(epi)
 			if epi.readySeq == ep.readySeq {
 				// epi.NotifyEvent() was called while we were running.
-				notReady.Remove(epi)
 				ep.ready.PushBack(epi)
 				notify = true
 			} else {

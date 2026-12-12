@@ -16,11 +16,10 @@
 // checkpointed to multiple files in a directory rather than to an opaque FD.
 package checkpointfiles
 
-const (
-	// StateFileName is the file in an image-path directory which contains the
-	// sentry object graph.
-	StateFileName = "checkpoint.img"
+import "strings"
 
+// Files common to both full and filesystem checkpoints:
+const (
 	// PagesMetadataFileName is the file in an image-path directory containing
 	// MemoryFile metadata.
 	PagesMetadataFileName = "pages_meta.img"
@@ -29,3 +28,31 @@ const (
 	// MemoryFile page contents.
 	PagesFileName = "pages.img"
 )
+
+// Files specific to full checkpoints:
+const (
+	// StateFileName is the file in an image-path directory which contains the
+	// sentry object graph.
+	StateFileName = "checkpoint.img"
+)
+
+// Files specific to filesystem checkpoints (see fscheckpoint package for
+// details):
+const (
+	FSCheckpointDir              = "fs"
+	FSCheckpointManifestFileName = "fscheckpoint.pb"
+	FSCheckpointMultiTarFileName = "multitar.img"
+)
+
+// PrefixFileName returns name prefixed with prefix if prefix ends with "/",
+// prefix + "_" + name if prefix is non-empty, or name unchanged if prefix is
+// empty.
+func PrefixFileName(prefix, name string) string {
+	if prefix == "" {
+		return name
+	}
+	if strings.HasSuffix(prefix, "/") {
+		return prefix + name
+	}
+	return prefix + "_" + name
+}

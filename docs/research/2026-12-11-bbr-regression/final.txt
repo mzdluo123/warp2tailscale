@@ -1,0 +1,12 @@
+parent in=591447 lost=5930 tail=454 timeouts=39 sack_recovery=808 seed=49 goodput_mbps=183.15 worst10s_mbps=181.25 cpu_ms_per_mib=53.01 retransmits=21555 
+head in=596797 lost=5975 tail=1927 timeouts=48 sack_recovery=756 seed=49 goodput_mbps=180.50 worst10s_mbps=179.32 cpu_ms_per_mib=57.28 retransmits=33355 
+final in=580091 lost=5823 tail=0 timeouts=36 sack_recovery=1031 seed=49 goodput_mbps=183.05 worst10s_mbps=181.82 cpu_ms_per_mib=52.11 retransmits=20951 
+parent in=586341 lost=5756 tail=518 timeouts=35 sack_recovery=812 seed=53 goodput_mbps=183.17 worst10s_mbps=182.57 cpu_ms_per_mib=51.29 retransmits=20906 
+head in=592662 lost=5813 tail=659 timeouts=37 sack_recovery=762 seed=53 goodput_mbps=181.56 worst10s_mbps=180.89 cpu_ms_per_mib=60.10 retransmits=26151 
+final in=582798 lost=5714 tail=0 timeouts=47 sack_recovery=1015 seed=53 goodput_mbps=180.35 worst10s_mbps=179.26 cpu_ms_per_mib=51.09 retransmits=25397 
+parent in=587135 lost=5834 tail=0 timeouts=34 sack_recovery=811 seed=57 goodput_mbps=183.14 worst10s_mbps=183.13 cpu_ms_per_mib=53.08 retransmits=20271 
+head in=620356 lost=6158 tail=918 timeouts=43 sack_recovery=785 seed=57 goodput_mbps=179.10 worst10s_mbps=178.68 cpu_ms_per_mib=60.69 retransmits=33732 
+final in=601465 lost=5971 tail=0 timeouts=36 sack_recovery=1066 seed=57 goodput_mbps=182.43 worst10s_mbps=180.20 cpu_ms_per_mib=52.89 retransmits=21447 
+--- rack single flow
+final in=116291 lost=5829 tail=0 timeouts=1 sack_recovery=67 seed=49 goodput_mbps=27.00 worst10s_mbps=26.70 cpu_ms_per_mib=148.03 retransmits=6690 
+final in=125482 lost=6335 tail=0 timeouts=7 sack_recovery=65 seed=53 goodput_mbps=27.35 worst10s_mbps=25.32 cpu_ms_per_mib=145.10 retransmits=18406 

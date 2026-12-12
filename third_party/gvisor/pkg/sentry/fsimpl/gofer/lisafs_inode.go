@@ -109,18 +109,24 @@ func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*
 		fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */)
 		return nil, linuxerr.EIO
 	}
-	if ino.Stat.Mode&linux.FileTypeMask == linux.ModeRegular && ino.Stat.Mask&linux.STATX_SIZE == 0 {
+	fileType := uint32(ino.Stat.Mode) & linux.FileTypeMask
+	if fileType == linux.ModeRegular && ino.Stat.Mask&linux.STATX_SIZE == 0 {
 		ctx.Warningf("can't create regular file gofer.dentry without file size")
 		fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */)
 		return nil, linuxerr.EIO
 	}
-	isDir := ino.Stat.Mode&linux.FileTypeMask == linux.ModeDirectory
+	isDir := fileType == linux.ModeDirectory
 	inoKey := inoKeyFromStatx(&ino.Stat)
+	devMinor, err := fs.devMinorFromKey(inoKey)
+	if err != nil {
+		fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */)
+		return nil, err
+	}
 	// Common case. Performance hack which is used to allocate the dentry
 	// and its inode together in the heap. This will help reduce allocations and memory
 	// fragmentation. This is more cache friendly too.
 	// Obviously in case of hard link and if the inode already exists,
-	// we just re-use the inode and heap allocate just the dentry struct.
+	// we just reuse the inode and heap allocate just the dentry struct.
 	temp := struct {
 		d dentry
 		i lisafsInode
@@ -129,18 +135,25 @@ func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*
 	// This also avoids a correctness issue when a directory is bind-mounted on the host:
 	// different paths (e.g., /mnt/ and /mnt/a/b/c if /mnt/a/b/c is a bind mount of /mnt/)
 	// can return the same device ID and inode number from a stat call.
-	temp.d.inode = fs.getOrCreateInode(inoKey /* dontCache = */, isDir,
-		func() { fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */) },
+	var cacheHit bool
+	temp.d.inode = fs.getOrCreateInode(inoKey, fileType, isDir, /* dontCache */
+		func() {
+			cacheHit = true
+			fs.client.CloseFD(ctx, ino.ControlFD, false /* flush */)
+		},
 		func() *inode {
 			temp.i = lisafsInode{
 				inode: inode{
 					fs:        fs,
 					inoKey:    inoKey,
 					ino:       fs.inoFromKey(inoKey),
+					devMinor:  devMinor,
+					rdevMajor: ino.Stat.RdevMajor,
+					rdevMinor: ino.Stat.RdevMinor,
 					mode:      atomicbitops.FromUint32(uint32(ino.Stat.Mode)),
 					uid:       atomicbitops.FromUint32(uint32(fs.opts.dfltuid)),
 					gid:       atomicbitops.FromUint32(uint32(fs.opts.dfltgid)),
-					blockSize: atomicbitops.FromUint32(hostarch.PageSize),
+					blockSize: atomicbitops.FromUint32(uint32(hostarch.PageSize)),
 					readFD:    atomicbitops.FromInt32(-1),
 					writeFD:   atomicbitops.FromInt32(-1),
 					mmapFD:    atomicbitops.FromInt32(-1),
@@ -179,8 +192,8 @@ func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*
 			}
 			if ino.Stat.Mask&linux.STATX_BTIME != 0 {
 				inode.btime = atomicbitops.FromInt64(dentryTimestamp(ino.Stat.Btime))
+				inode.btimeValid = atomicbitops.FromBool(true)
 			}
-
 			if ino.Stat.Mask&linux.STATX_NLINK != 0 {
 				inode.nlink = atomicbitops.FromUint32(ino.Stat.Nlink)
 			} else {
@@ -192,8 +205,21 @@ func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*
 			}
 			return inode
 		})
+	if cacheHit && !temp.d.inode.cachedMetadataAuthoritative() {
+		i := temp.d.inode.impl.(*lisafsInode)
+		i.metadataMu.Lock()
+		i.updateMetadataFromStatxLocked(&ino.Stat)
+		i.metadataMu.Unlock()
+	}
 
 	temp.d.init()
+	// If this dentry adopted a cached inode that already carries a bound-socket
+	// endpoint (a hard link to, or re-walk of, an existing bound socket), hold
+	// the extra reference that dentry.refs keeps for endpoint-bearing dentries.
+	// The bind path takes this reference itself, over a fresh inode.
+	if temp.d.inode.endpoint != nil {
+		temp.d.IncRef()
+	}
 	fs.syncMu.Lock()
 	fs.syncableDentries.PushBack(&temp.d.syncableListEntry)
 	fs.syncMu.Unlock()
@@ -257,10 +283,10 @@ func (i *lisafsInode) updateMetadataLocked(ctx context.Context, h handle) error 
 		}
 	}
 
-	var stat linux.Statx
+	var stat lisafs.Statx
 	err := h.fdLisa.StatTo(ctx, &stat)
 	if handleMuRLocked {
-		// handleMu must be released before updateMetadataFromStatLocked().
+		// handleMu must be released before updateMetadataFromStatxLocked().
 		i.handleMu.RUnlock() // +checklocksforce: complex case.
 	}
 	if err != nil {
@@ -273,7 +299,7 @@ func (i *lisafsInode) updateMetadataLocked(ctx context.Context, h handle) error 
 // updateMetadataFromStatxLocked is called to update d's metadata after an update
 // from the remote filesystem.
 // +checklocks:i.inode.metadataMu
-func (i *lisafsInode) updateMetadataFromStatxLocked(stat *linux.Statx) {
+func (i *lisafsInode) updateMetadataFromStatxLocked(stat *lisafs.Statx) {
 	if stat.Mask&linux.STATX_TYPE != 0 {
 		if got, want := stat.Mode&linux.FileTypeMask, i.inode.fileType(); uint32(got) != want {
 			panic(fmt.Sprintf("lisafsInode file type changed from %#o to %#o", want, got))
@@ -304,6 +330,9 @@ func (i *lisafsInode) updateMetadataFromStatxLocked(stat *linux.Statx) {
 	}
 	if stat.Mask&linux.STATX_BTIME != 0 {
 		i.inode.btime.Store(dentryTimestamp(stat.Btime))
+		i.inode.btimeValid.Store(true)
+	} else {
+		i.inode.btimeValid.Store(false)
 	}
 	if stat.Mask&linux.STATX_NLINK != 0 {
 		i.inode.nlink.Store(stat.Nlink)
@@ -461,7 +490,7 @@ func (i *lisafsInode) newChildDentry(ctx context.Context, childIno *lisafs.Inode
 
 func (i *lisafsInode) mknod(ctx context.Context, name string, creds *auth.Credentials, opts *vfs.MknodOptions) (*dentry, error) {
 	if _, ok := opts.Endpoint.(transport.HostBoundEndpoint); !ok {
-		childInode, err := i.controlFD.MknodAt(ctx, name, opts.Mode, lisafs.UID(creds.EffectiveKUID), lisafs.GID(creds.EffectiveKGID), opts.DevMinor, opts.DevMajor)
+		childInode, err := i.controlFD.MknodAt(ctx, name, opts.Mode, lisafs.UID(creds.FilesystemKUID), lisafs.GID(creds.FilesystemKGID), opts.DevMinor, opts.DevMajor)
 		if err != nil {
 			return nil, err
 		}
@@ -470,7 +499,7 @@ func (i *lisafsInode) mknod(ctx context.Context, name string, creds *auth.Creden
 
 	// This mknod(2) is coming from unix bind(2), as opts.Endpoint is set.
 	sockType := opts.Endpoint.(transport.Endpoint).Type()
-	childInode, boundSocketFD, err := i.controlFD.BindAt(ctx, sockType, name, opts.Mode, lisafs.UID(creds.EffectiveKUID), lisafs.GID(creds.EffectiveKGID))
+	childInode, boundSocketFD, err := i.controlFD.BindAt(ctx, sockType, name, opts.Mode, lisafs.UID(creds.FilesystemKUID), lisafs.GID(creds.FilesystemKGID))
 	if err != nil {
 		return nil, err
 	}
@@ -514,7 +543,7 @@ func (i *lisafsInode) mkdir(ctx context.Context, name string, mode linux.FileMod
 }
 
 func (i *lisafsInode) symlink(ctx context.Context, name, target string, creds *auth.Credentials) (*dentry, error) {
-	symlinkInode, err := i.controlFD.SymlinkAt(ctx, name, target, lisafs.UID(creds.EffectiveKUID), lisafs.GID(creds.EffectiveKGID))
+	symlinkInode, err := i.controlFD.SymlinkAt(ctx, name, target, lisafs.UID(creds.FilesystemKUID), lisafs.GID(creds.FilesystemKGID))
 	if err != nil {
 		return nil, err
 	}
@@ -606,21 +635,9 @@ func (i *lisafsInode) statfs(ctx context.Context) (linux.Statfs, error) {
 
 func (i *lisafsInode) restoreInode(ctx context.Context, inode *lisafs.Inode, opts *vfs.CompleteRestoreOptions, d *dentry) error {
 	i.controlFD = i.fs.client.NewFD(inode.ControlFD)
-
-	// Gofers do not preserve inoKey across checkpoint/restore, so:
-	//
-	//	- We must assume that the remote filesystem did not change in a way that
-	//		would invalidate dentries, since we can't revalidate dentries by
-	//		checking inoKey.
-	//
-	//	- We need to associate the new inoKey with the existing i.ino.
-	i.inoKey = inoKeyFromStatx(&inode.Stat)
-	i.fs.inoMu.Lock()
-	i.fs.inoByKey[i.inoKey] = i.ino
-	i.fs.inoMu.Unlock()
-	i.fs.inodeMu.Lock()
-	i.fs.inodeByKey[i.inoKey] = &i.inode
-	i.fs.inodeMu.Unlock()
+	if err := i.restoreInoKey(inoKeyFromStatx(&inode.Stat)); err != nil {
+		return err
+	}
 
 	// Check metadata stability before updating metadata.
 	i.metadataMu.Lock()

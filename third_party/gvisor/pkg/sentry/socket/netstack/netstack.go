@@ -355,6 +355,26 @@ const DefaultTTL = 64
 
 const sizeOfInt32 int = 4
 
+// truncateInt32Result truncates an int32 value to outLen bytes, mimicking
+// the Linux kernel's getsockopt behavior for small buffers. Linux's
+// do_tcp_getsockopt() clamps the user-supplied buflen via
+// len = min_t(unsigned int, len, sizeof(int)), then copies len bytes of
+// the little-endian integer value to user space. In particular, outLen=0
+// is a valid (though unusual) request that succeeds with a zero-length
+// write, so we must not reject it with EINVAL.
+func truncateInt32Result(v primitive.Int32, outLen int) (marshal.Marshallable, *syserr.Error) {
+	if outLen >= sizeOfInt32 {
+		return &v, nil
+	}
+	if outLen < 0 {
+		return nil, syserr.ErrInvalidArgument
+	}
+	buf := make([]byte, sizeOfInt32)
+	hostarch.ByteOrder.PutUint32(buf, uint32(v))
+	bufP := primitive.ByteSlice(buf[:outLen])
+	return &bufP, nil
+}
+
 var errStackType = syserr.New("expected but did not receive a netstack.Stack", errno.EINVAL)
 
 // commonEndpoint represents the intersection of a tcpip.Endpoint and a
@@ -417,23 +437,32 @@ type sock struct {
 	// +checklocks:mu
 	readWriter usermem.IOSequenceReadWriter `state:"nosave"`
 
-	// readMu protects access to the below fields.
+	// readMu serializes receive metadata and control-message generation.
 	readMu sync.Mutex `state:"nosave"`
 
 	// sockOptTimestamp corresponds to SO_TIMESTAMP. When true, timestamps
 	// of returned messages can be returned via control messages. When
 	// false, the same timestamp is instead stored and can be read via the
-	// SIOCGSTAMP ioctl. It is protected by readMu. See socket(7).
+	// SIOCGSTAMP ioctl. See socket(7).
+	//
+	// +checklocks:readMu
 	sockOptTimestamp bool
-	// timestampValid indicates whether timestamp for SIOCGSTAMP has been
-	// set. It is protected by readMu.
+
+	// timestampValid indicates whether timestamp for SIOCGSTAMP has been set.
+	//
+	// +checklocks:readMu
 	timestampValid bool
-	// timestamp holds the timestamp to use with SIOCTSTAMP. It is only
-	// valid when timestampValid is true. It is protected by readMu.
-	timestamp time.Time `state:".(int64)"`
+
+	// timestamp holds the timestamp to use with SIOCGSTAMP. It is only
+	// valid when timestampValid is true.
+	//
+	// +checklocks:readMu
+	timestamp time.Time
 
 	// TODO(b/153685824): Move this to SocketOptions.
 	// sockOptInq corresponds to TCP_INQ.
+	//
+	// +checklocks:readMu
 	sockOptInq bool
 }
 
@@ -441,10 +470,6 @@ var _ = socket.Socket(&sock{})
 
 // New creates a new endpoint socket.
 func New(t *kernel.Task, family int, skType linux.SockType, protocol int, queue *waiter.Queue, endpoint tcpip.Endpoint) (*vfs.FileDescription, *syserr.Error) {
-	if skType == linux.SOCK_STREAM {
-		endpoint.SocketOptions().SetDelayOption(true)
-	}
-
 	mnt := t.Kernel().SocketMount()
 	d := sockfs.NewDentry(t, mnt)
 	defer d.DecRef(t)
@@ -464,6 +489,7 @@ func New(t *kernel.Task, family int, skType linux.SockType, protocol int, queue 
 		DenyPRead:         true,
 		DenyPWrite:        true,
 		UseDentryMetadata: true,
+		SpecialFile:       true,
 	}); err != nil {
 		return nil, syserr.FromError(err)
 	}
@@ -502,6 +528,9 @@ func (s *sock) Epollable() bool {
 }
 
 // Read implements vfs.FileDescriptionImpl.
+//
+// +checklocksexclude:s.readMu
+// +checklocksexclude:s.mu
 func (s *sock) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
 	// All flags other than RWF_NOWAIT should be ignored.
 	// TODO(gvisor.dev/issue/2601): Support RWF_NOWAIT.
@@ -523,6 +552,8 @@ func (s *sock) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOp
 }
 
 // Write implements vfs.FileDescriptionImpl.
+//
+// +checklocksexclude:s.mu
 func (s *sock) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
 	// All flags other than RWF_NOWAIT should be ignored.
 	// TODO(gvisor.dev/issue/2601): Support RWF_NOWAIT.
@@ -604,6 +635,8 @@ func (s *sock) Accept(t *kernel.Task, peerRequested bool, flags int, blocking bo
 
 // GetSockOpt implements the linux syscall getsockopt(2) for sockets backed by
 // tcpip.Endpoint.
+//
+// +checklocksexclude:s.readMu
 func (s *sock) GetSockOpt(t *kernel.Task, level, name int, outPtr hostarch.Addr, outLen int) (marshal.Marshallable, *syserr.Error) {
 	// TODO(b/78348848): Unlike other socket options, SO_TIMESTAMP is
 	// implemented specifically for netstack.Socket rather than
@@ -663,7 +696,12 @@ func (s *sock) GetSockOpt(t *kernel.Task, level, name int, outPtr hostarch.Addr,
 
 // SetSockOpt implements the linux syscall setsockopt(2) for sockets backed by
 // tcpip.Endpoint.
+//
+// +checklocksexclude:s.readMu
 func (s *sock) SetSockOpt(t *kernel.Task, level int, name int, optVal []byte) *syserr.Error {
+	if level == linux.SOL_TLS || (level == linux.SOL_TCP && name == linux.TCP_ULP) {
+		return syserr.ErrProtocolNotAvailable
+	}
 	// TODO(b/78348848): Unlike other socket options, SO_TIMESTAMP is
 	// implemented specifically for netstack.Socket rather than
 	// commonEndpoint. commonEndpoint should be extended to support socket
@@ -1150,6 +1188,14 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 
 		v := primitive.Int32(ep.SocketOptions().GetRcvlowat())
 		return &v, nil
+
+	case linux.SO_MARK:
+		if outLen < sizeOfInt32 {
+			return nil, syserr.ErrInvalidArgument
+		}
+
+		v := primitive.Uint32(ep.SocketOptions().GetMark())
+		return &v, nil
 	default:
 		if v, err, handled := getSockOptSocketCustom(t, s, ep, name, outLen); handled {
 			return v, err
@@ -1166,88 +1212,56 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 
 	switch name {
 	case linux.TCP_NODELAY:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(!ep.SocketOptions().GetDelayOption()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.TCP_CORK:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetCorkOption()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.TCP_QUICKACK:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetQuickAck()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.TCP_MAXSEG:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v, err := ep.GetSockOptInt(tcpip.MaxSegOption)
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		vP := primitive.Int32(v)
-		return &vP, nil
+		return truncateInt32Result(vP, outLen)
 
 	case linux.TCP_KEEPIDLE:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		var v tcpip.KeepaliveIdleOption
 		if err := ep.GetSockOpt(&v); err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		keepAliveIdle := primitive.Int32(time.Duration(v) / time.Second)
-		return &keepAliveIdle, nil
+		return truncateInt32Result(keepAliveIdle, outLen)
 
 	case linux.TCP_KEEPINTVL:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		var v tcpip.KeepaliveIntervalOption
 		if err := ep.GetSockOpt(&v); err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		keepAliveInterval := primitive.Int32(time.Duration(v) / time.Second)
-		return &keepAliveInterval, nil
+		return truncateInt32Result(keepAliveInterval, outLen)
 
 	case linux.TCP_KEEPCNT:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v, err := ep.GetSockOptInt(tcpip.KeepaliveCountOption)
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		vP := primitive.Int32(v)
-		return &vP, nil
+		return truncateInt32Result(vP, outLen)
 
 	case linux.TCP_USER_TIMEOUT:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		var v tcpip.TCPUserTimeoutOption
 		if err := ep.GetSockOpt(&v); err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		tcpUserTimeout := primitive.Int32(time.Duration(v) / time.Millisecond)
-		return &tcpUserTimeout, nil
+		return truncateInt32Result(tcpUserTimeout, outLen)
 
 	case linux.TCP_INFO:
 		var v tcpip.TCPInfoOption
@@ -1256,12 +1270,20 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 		}
 
 		info := linux.TCPInfo{
-			State:       uint8(v.State),
-			RTO:         uint32(v.RTO / time.Microsecond),
-			RTT:         uint32(v.RTT / time.Microsecond),
-			RTTVar:      uint32(v.RTTVar / time.Microsecond),
-			SndSsthresh: v.SndSsthresh,
-			SndCwnd:     v.SndCwnd,
+			State:        uint8(v.State),
+			RTO:          uint32(v.RTO / time.Microsecond),
+			RTT:          uint32(v.RTT / time.Microsecond),
+			RTTVar:       uint32(v.RTTVar / time.Microsecond),
+			SndSsthresh:  v.SndSsthresh,
+			SndCwnd:      v.SndCwnd,
+			SndMss:       v.SndMss,
+			TotalRetrans: v.TotalRetrans,
+		}
+		if v.Timestamps {
+			info.Options |= linux.TCPI_OPT_TIMESTAMPS
+		}
+		if v.SACKPermitted {
+			info.Options |= linux.TCPI_OPT_SACK
 		}
 		switch v.CcState {
 		case tcpip.RTORecovery:
@@ -1324,10 +1346,6 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 		return &bP, nil
 
 	case linux.TCP_LINGER2:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		var v tcpip.TCPLingerTimeoutOption
 		if err := ep.GetSockOpt(&v); err != nil {
 			return nil, syserr.TranslateNetstackError(err)
@@ -1338,44 +1356,31 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 		} else {
 			lingerTimeout = -1
 		}
-		return &lingerTimeout, nil
+		return truncateInt32Result(lingerTimeout, outLen)
 
 	case linux.TCP_DEFER_ACCEPT:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		var v tcpip.TCPDeferAcceptOption
 		if err := ep.GetSockOpt(&v); err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
-
 		tcpDeferAccept := primitive.Int32(time.Duration(v) / time.Second)
-		return &tcpDeferAccept, nil
+		return truncateInt32Result(tcpDeferAccept, outLen)
 
 	case linux.TCP_SYNCNT:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v, err := ep.GetSockOptInt(tcpip.TCPSynCountOption)
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		vP := primitive.Int32(v)
-		return &vP, nil
+		return truncateInt32Result(vP, outLen)
 
 	case linux.TCP_WINDOW_CLAMP:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v, err := ep.GetSockOptInt(tcpip.TCPWindowClampOption)
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		vP := primitive.Int32(v)
-		return &vP, nil
+		return truncateInt32Result(vP, outLen)
 	}
 	return nil, syserr.ErrProtocolNotAvailable
 }
@@ -1428,7 +1433,7 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 		return nil, syserr.ErrUnknownProtocolOption
 	}
 
-	family, skType, _ := s.Type()
+	family, _, _ := s.Type()
 	if family != linux.AF_INET6 {
 		return nil, syserr.ErrNotSupported
 	}
@@ -1554,17 +1559,12 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 		return a.(*linux.SockAddrInet6), nil
 
 	case linux.IP6T_SO_GET_INFO:
-		if outLen < linux.SizeOfIPTGetinfo {
-			return nil, syserr.ErrInvalidArgument
-		}
-
-		// Only valid for raw IPv6 sockets.
-		if skType != linux.SOCK_RAW {
-			return nil, syserr.ErrProtocolNotAvailable
-		}
-
 		if !s.HasCapability(linux.CAP_NET_ADMIN, t) {
 			return nil, syserr.ErrNotPermitted
+		}
+
+		if outLen != linux.SizeOfIPTGetinfo {
+			return nil, syserr.ErrInvalidArgument
 		}
 
 		stk := inet.StackFromContext(t)
@@ -1581,10 +1581,6 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 		// IPTGetEntries is reused for IPv6.
 		if outLen < linux.SizeOfIPTGetEntries {
 			return nil, syserr.ErrInvalidArgument
-		}
-		// Only valid for raw IPv6 sockets.
-		if skType != linux.SOCK_RAW {
-			return nil, syserr.ErrProtocolNotAvailable
 		}
 
 		if !s.HasCapability(linux.CAP_NET_ADMIN, t) {
@@ -1604,11 +1600,6 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 	case linux.IP6T_SO_GET_REVISION_MATCH:
 		if outLen < linux.SizeOfXTGetRevision {
 			return nil, syserr.ErrInvalidArgument
-		}
-
-		// Only valid for raw IPv6 sockets.
-		if skType != linux.SOCK_RAW {
-			return nil, syserr.ErrProtocolNotAvailable
 		}
 
 		if !s.HasCapability(linux.CAP_NET_ADMIN, t) {
@@ -1631,11 +1622,6 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 	case linux.IP6T_SO_GET_REVISION_TARGET:
 		if outLen < linux.SizeOfXTGetRevision {
 			return nil, syserr.ErrInvalidArgument
-		}
-
-		// Only valid for raw IPv6 sockets.
-		if skType != linux.SOCK_RAW {
-			return nil, syserr.ErrProtocolNotAvailable
 		}
 
 		if !s.HasCapability(linux.CAP_NET_ADMIN, t) {
@@ -1811,17 +1797,12 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 		return a.(*linux.SockAddrInet), nil
 
 	case linux.IPT_SO_GET_INFO:
-		if outLen < linux.SizeOfIPTGetinfo {
-			return nil, syserr.ErrInvalidArgument
-		}
-
-		// Only valid for raw IPv4 sockets.
-		if family, skType, _ := s.Type(); family != linux.AF_INET || skType != linux.SOCK_RAW {
-			return nil, syserr.ErrProtocolNotAvailable
-		}
-
 		if !s.HasCapability(linux.CAP_NET_ADMIN, t) {
 			return nil, syserr.ErrNotPermitted
+		}
+
+		if outLen != linux.SizeOfIPTGetinfo {
+			return nil, syserr.ErrInvalidArgument
 		}
 
 		stk := inet.StackFromContext(t)
@@ -1837,11 +1818,6 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 	case linux.IPT_SO_GET_ENTRIES:
 		if outLen < linux.SizeOfIPTGetEntries {
 			return nil, syserr.ErrInvalidArgument
-		}
-
-		// Only valid for raw IPv4 sockets.
-		if family, skType, _ := s.Type(); family != linux.AF_INET || skType != linux.SOCK_RAW {
-			return nil, syserr.ErrProtocolNotAvailable
 		}
 
 		if !s.HasCapability(linux.CAP_NET_ADMIN, t) {
@@ -1861,12 +1837,6 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 	case linux.IPT_SO_GET_REVISION_MATCH:
 		if outLen < linux.SizeOfXTGetRevision {
 			return nil, syserr.ErrInvalidArgument
-		}
-
-		// Only valid for raw IPv4 sockets.
-		family, skType, _ := s.Type()
-		if family != linux.AF_INET || skType != linux.SOCK_RAW {
-			return nil, syserr.ErrProtocolNotAvailable
 		}
 
 		if !s.HasCapability(linux.CAP_NET_ADMIN, t) {
@@ -1889,11 +1859,6 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 	case linux.IPT_SO_GET_REVISION_TARGET:
 		if outLen < linux.SizeOfXTGetRevision {
 			return nil, syserr.ErrInvalidArgument
-		}
-
-		// Only valid for raw IPv4 sockets.
-		if family, skType, _ := s.Type(); family != linux.AF_INET || skType != linux.SOCK_RAW {
-			return nil, syserr.ErrProtocolNotAvailable
 		}
 
 		if !s.HasCapability(linux.CAP_NET_ADMIN, t) {
@@ -2059,6 +2024,14 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		return nil
 
 	case linux.SO_BINDTODEVICE:
+		// Since Linux 5.7, CAP_NET_RAW is only required to overwrite an existing
+		// SO_BINDTODEVICE binding. See net/core/sock.c:sock_bindtoindex_locked()
+		// and upstream commit c427bfec18f2 ("net: core: enable SO_BINDTODEVICE for
+		// non-root users").
+		if ep.SocketOptions().GetBindToDevice() != 0 &&
+			!t.HasCapabilityIn(linux.CAP_NET_RAW, t.NetworkNamespace().UserNamespace()) {
+			return syserr.ErrNotPermitted
+		}
 		n := bytes.IndexByte(optVal, 0)
 		if n == -1 {
 			n = len(optVal)
@@ -2163,6 +2136,14 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		})
 		return nil
 
+	case linux.SO_ATTACH_FILTER:
+		if socket.IsTCP(s) &&
+			!t.HasCapabilityIn(linux.CAP_NET_ADMIN, t.NetworkNamespace().UserNamespace()) {
+			return syserr.ErrNotPermitted
+		}
+		incrementBadSetSocketOptionMetric(t, &socketLevelSocketFieldValue, name)
+		return nil
+
 	case linux.SO_DETACH_FILTER:
 		// optval is ignored.
 		var v tcpip.SocketDetachFilterOption
@@ -2178,6 +2159,20 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		v := hostarch.ByteOrder.Uint32(optVal)
 		ep.SocketOptions().SetRcvlowat(int32(v))
 		return nil
+	case linux.SO_MARK:
+		ns := t.NetworkNamespace().UserNamespace()
+		if !t.HasCapabilityIn(linux.CAP_NET_RAW, ns) &&
+			!t.HasCapabilityIn(linux.CAP_NET_ADMIN, ns) {
+			return syserr.ErrNotPermitted
+		}
+
+		if len(optVal) < sizeOfInt32 {
+			return syserr.ErrInvalidArgument
+		}
+
+		v := hostarch.ByteOrder.Uint32(optVal)
+		ep.SocketOptions().SetMark(v)
+		return nil
 	case linux.SO_DEBUG,
 		linux.SO_TYPE,
 		linux.SO_ERROR,
@@ -2186,7 +2181,6 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		linux.SO_BSDCOMPAT,
 		linux.SO_PEERCRED,
 		linux.SO_SNDLOWAT,
-		linux.SO_ATTACH_FILTER,
 		linux.SO_PEERNAME,
 		linux.SO_TIMESTAMP,
 		linux.SO_ACCEPTCONN,
@@ -2194,7 +2188,6 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		linux.SO_SNDBUFFORCE,
 		linux.SO_PASSSEC,
 		linux.SO_TIMESTAMPNS,
-		linux.SO_MARK,
 		linux.SO_TIMESTAMPING,
 		linux.SO_PROTOCOL,
 		linux.SO_DOMAIN,
@@ -2397,7 +2390,6 @@ func (s *sock) setSockOptTCP(t *kernel.Task, ep commonEndpoint, name int, optVal
 		linux.TCP_SAVED_SYN,
 		linux.TCP_REPAIR_WINDOW,
 		linux.TCP_FASTOPEN_CONNECT,
-		linux.TCP_ULP,
 		linux.TCP_MD5SIG_EXT,
 		linux.TCP_FASTOPEN_KEY,
 		linux.TCP_FASTOPEN_NO_COOKIE,
@@ -2599,11 +2591,6 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 	case linux.IP6T_SO_SET_REPLACE:
 		if len(optVal) < linux.SizeOfIP6TReplace {
 			return syserr.ErrInvalidArgument
-		}
-
-		// Only valid for raw IPv6 sockets.
-		if !socket.IsRaw(s) {
-			return syserr.ErrProtocolNotAvailable
 		}
 
 		if !s.HasCapability(linux.CAP_NET_ADMIN, t) {
@@ -2903,11 +2890,6 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 			return syserr.ErrInvalidArgument
 		}
 
-		// Only valid for raw IPv4 sockets.
-		if family, skType, _ := s.Type(); family != linux.AF_INET || skType != linux.SOCK_RAW {
-			return syserr.ErrProtocolNotAvailable
-		}
-
 		if !s.HasCapability(linux.CAP_NET_ADMIN, t) {
 			return syserr.ErrNotPermitted
 		}
@@ -3078,6 +3060,7 @@ func (s *sock) GetPeerCreds(*kernel.Task) (marshal.Marshallable, *syserr.Error) 
 	return nil, syserr.ErrNotSupported
 }
 
+// +checklocks:s.readMu
 func (s *sock) fillCmsgInq(cmsg *socket.ControlMessages) {
 	if !s.sockOptInq {
 		return
@@ -3110,6 +3093,9 @@ func toLinuxPacketType(pktType tcpip.PacketType) uint8 {
 // nonBlockingRead issues a non-blocking read.
 //
 // TODO(b/78348848): Support timestamps for stream sockets.
+//
+// +checklocksexclude:s.readMu
+// +checklocksexclude:s.mu
 func (s *sock) nonBlockingRead(ctx context.Context, dst usermem.IOSequence, peek, trunc, senderRequested bool) (int, int, linux.SockAddr, uint32, socket.ControlMessages, *syserr.Error) {
 	isPacket := s.isPacketBased()
 
@@ -3210,6 +3196,7 @@ func (s *sock) nonBlockingRead(ctx context.Context, dst usermem.IOSequence, peek
 	return res.Count, 0, nil, 0, cmsg, syserr.TranslateNetstackError(err)
 }
 
+// +checklocks:s.readMu
 func (s *sock) netstackToLinuxControlMessages(cm tcpip.ReceivableControlMessages) socket.ControlMessages {
 	readCM := socket.NewIPControlMessages(s.family, cm)
 	return socket.ControlMessages{
@@ -3248,7 +3235,7 @@ func (s *sock) linuxToNetstackControlMessages(cm socket.ControlMessages) tcpip.S
 // updateTimestamp sets the timestamp for SIOCGSTAMP. It should be called after
 // successfully writing packet data out to userspace.
 //
-// Precondition: s.readMu must be locked.
+// +checklocks:s.readMu
 func (s *sock) updateTimestamp(cm tcpip.ReceivableControlMessages) {
 	// Save the SIOCGSTAMP timestamp only if SO_TIMESTAMP is disabled.
 	if !s.sockOptTimestamp {
@@ -3315,6 +3302,9 @@ func (s *sock) recvErr(t *kernel.Task, dst usermem.IOSequence) (int, int, linux.
 
 // RecvMsg implements the linux syscall recvmsg(2) for sockets backed by
 // tcpip.Endpoint.
+//
+// +checklocksexclude:s.readMu
+// +checklocksexclude:s.mu
 func (s *sock) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDeadline bool, deadline ktime.Time, senderRequested bool, _ uint64) (n int, msgFlags int, senderAddr linux.SockAddr, senderAddrLen uint32, controlMessages socket.ControlMessages, err *syserr.Error) {
 	if flags&linux.MSG_ERRQUEUE != 0 {
 		return s.recvErr(t, dst)
@@ -3348,9 +3338,8 @@ func (s *sock) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDe
 	// Don't overwrite any data we received.
 	dst = dst.DropFirst(n)
 
-	// We'll have to block. Register for notifications and keep trying to
-	// send all the data.
-	e, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+	// A connected UDP socket can receive an ICMP error without receiving data.
+	e, ch := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventErr)
 	s.EventRegister(&e)
 	defer s.EventUnregister(&e)
 
@@ -3460,6 +3449,8 @@ func (s *sock) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags 
 }
 
 // Ioctl implements vfs.FileDescriptionImpl.
+//
+// +checklocksexclude:s.readMu
 func (s *sock) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
 	t := kernel.TaskFromContext(ctx)
 	if t == nil {
@@ -3738,9 +3729,10 @@ func ifconfIoctl(ctx context.Context, t *kernel.Task, _ usermem.IO, ifc *linux.I
 
 	max := ifc.Len
 	ifc.Len = 0
-	for key, ifaceAddrs := range stk.InterfaceAddrs() {
+	ifAddrs := stk.InterfaceAddrs()
+	for _, key := range stk.InterfaceIDs() {
 		iface := stk.Interfaces()[key]
-		for _, ifaceAddr := range ifaceAddrs {
+		for _, ifaceAddr := range ifAddrs[key] {
 			// Don't write past the end of the buffer.
 			if ifc.Len+int32(linux.SizeOfIFReq) > max {
 				break
@@ -3799,6 +3791,9 @@ func nicStateFlagsToLinux(f stack.NICStateFlags) uint32 {
 	}
 	if f.Loopback {
 		rv |= linux.IFF_LOOPBACK
+	}
+	if f.Multicast {
+		rv |= linux.IFF_MULTICAST
 	}
 	return rv
 }

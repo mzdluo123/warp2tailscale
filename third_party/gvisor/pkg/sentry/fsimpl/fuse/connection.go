@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/goid"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -43,6 +44,49 @@ const (
 	fuseDefaultMaxPagesPerReq = 32
 )
 
+// fuseConn abstracts the FUSE request/response transport. The connection
+// struct delegates call dispatch to its fuseConn implementation.
+type fuseConn interface {
+	call(ctx context.Context, r *Request) (*Response, error)
+	release(ctx context.Context)
+
+	// interrupt notifies the FUSE server that the task waiting on fut has
+	// been interrupted by a signal by sending it a FUSE_INTERRUPT request.
+	//
+	// Preconditions: conn.mu must be unlocked.
+	interrupt(fut *futureResponse)
+}
+
+// deviceConn implements fuseConn for the in-sandbox /dev/fuse path.
+// It uses the queue-based mechanism where the FUSE daemon reads requests
+// from and writes responses to the DeviceFD.
+type deviceConn struct {
+	conn *connection
+}
+
+func (dc *deviceConn) call(ctx context.Context, r *Request) (*Response, error) {
+	fut, err := dc.conn.callFuture(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if fut.async {
+		return nil, nil
+	}
+	return dc.conn.waitForResponse(ctx, r, fut)
+}
+
+func (dc *deviceConn) release(ctx context.Context) {}
+
+// interrupt implements fuseConn.interrupt.
+func (dc *deviceConn) interrupt(fut *futureResponse) {
+	conn := dc.conn
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if conn.markInterruptedLocked(fut) && fut.sent {
+		conn.queueInterruptLocked(fut)
+	}
+}
+
 // connection is the struct by which the sentry communicates with the FUSE server daemon.
 //
 // Lock order:
@@ -53,6 +97,19 @@ const (
 // +stateify savable
 type connection struct {
 	connectionRefs
+
+	// fuseConn is the transport implementation. For the DeviceFD path this
+	// is a *deviceConn; for host passthrough this is a *hostConnection.
+	fuseConn fuseConn `state:"nosave"`
+
+	// hostTransport is true if fuseConn is a *hostConnection, i.e. the FUSE
+	// server is outside the sandbox. Unlike fuseConn, it is saved, so that
+	// restore can tell that the connection to the server has been lost:
+	// the host FD isn't carried across checkpoint/restore, and requests that
+	// were in flight on it can never be answered.
+	//
+	// Immutable after mount.
+	hostTransport bool
 
 	// We target FUSE 7.23.
 	// The following FUSE_INIT flags are currently unsupported by this implementation:
@@ -73,7 +130,7 @@ type connection struct {
 
 	// initialized after receiving FUSE_INIT reply.
 	// Until it's set, suspend sending FUSE requests.
-	// Use SetInitialized() and IsInitialized() for atomic access.
+	// Use setInitialized() and isInitialized() for atomic access.
 	initialized atomicbitops.Int32
 
 	// initializedChan is used to block requests before initialization.
@@ -105,6 +162,20 @@ type connection struct {
 	//
 	// +checklocks:mu
 	queue requestList
+
+	// interrupts is the list of FUSE_INTERRUPT requests that need to be
+	// processed by the FUSE server. As in Linux, interrupts take precedence
+	// over the requests in queue.
+	//
+	// +checklocks:mu
+	interrupts requestList
+
+	// noInterrupt is set if the FUSE server replied to a FUSE_INTERRUPT
+	// request with ENOSYS, indicating that it doesn't support interrupts. No
+	// further FUSE_INTERRUPT requests are sent once it is set.
+	//
+	// +checklocks:mu
+	noInterrupt bool
 
 	// nextOpID is used to create new requests.
 	//
@@ -226,23 +297,98 @@ type connection struct {
 	// Negotiated in INIT.
 	dontMask bool
 
+	// noAccess records an ENOSYS reply to FUSE_ACCESS. Permission checks on
+	// different inodes access this connection-wide capability concurrently.
+	noAccess atomicbitops.Bool
+
+	// noFlush records an ENOSYS reply to FUSE_FLUSH. FLUSH is not sent again
+	// on this connection.
+	noFlush atomicbitops.Bool
+
 	// noOpen if FUSE server doesn't support open operation.
 	// This flag only influences performance, not correctness of the program.
 	noOpen bool
+
+	// noCreate if FUSE server doesn't support the create operation. Files are
+	// then created with FUSE_MKNOD followed by FUSE_OPEN, as Linux does.
+	noCreate bool
 }
 
-func connError(err error) error {
+func linuxError(err error) error {
+	if err == nil {
+		return nil
+	}
 	// The error may contain arbitrary errno values that can't be converted.
 	switch e := err.(type) {
 	case unix.Errno:
 		if syserr.IsValid(e) {
-			return err
+			return linuxerr.ErrorFromUnix(e)
 		}
 	default:
-		return err
+		// FUSE requests are only abandoned with ErrInterrupted when the task
+		// must enter a stop for checkpointing, in which case the syscall
+		// should be restarted once the stop ends (see
+		// connection.waitForResponse).
+		return linuxerr.ConvertIntr(err, linuxerr.ERESTARTSYS)
 	}
 	log.Warningf("fusefs: failed with invalid error: %v", err)
-	return unix.EINVAL
+	return linuxerr.EINVAL
+}
+
+// blockingTask returns the task for ctx if it is running on the task
+// goroutine. Contexts such as Task.AsyncContext() (used e.g. by AIO) refer to a
+// task but run on other goroutines, which must not block as the task.
+func blockingTask(ctx context.Context) *kernel.Task {
+	if t := kernel.TaskFromContext(ctx); t != nil && t.GoroutineID() == goid.Get() {
+		return t
+	}
+	return nil
+}
+
+// blockKillable blocks until ch is ready. If ctx is a task, only fatal
+// signals and stops (e.g. for checkpointing) interrupt the wait.
+func blockKillable(ctx context.Context, ch <-chan struct{}) error {
+	if t := blockingTask(ctx); t != nil {
+		return t.BlockKillable(ch)
+	}
+	return ctx.Block(ch)
+}
+
+// setInitializedLocked atomically sets the connection as initialized.
+//
+// +checklocks:conn.mu
+func (conn *connection) setInitializedLocked() {
+	if conn.initialized.Load() != 0 {
+		return
+	}
+
+	// Unblock the requests sent before INIT.
+	close(conn.initializedChan)
+
+	// Close the channel first to avoid the non-atomic situation
+	// where conn.initialized is true but there are
+	// tasks being blocked on the channel.
+	// And it prevents the newer tasks from gaining
+	// unnecessary higher chance to be issued before the blocked one.
+
+	conn.initialized.Store(1)
+}
+
+// setInitialized atomically sets the connection as initialized.
+func (conn *connection) setInitialized() {
+	if conn.isInitialized() {
+		return
+	}
+
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+
+	conn.setInitializedLocked()
+}
+
+// isInitialized atomically check if the connection is initialized.
+func (conn *connection) isInitialized() bool {
+	return conn.initialized.Load() != 0
 }
 
 func (conn *connection) saveInitializedChan() bool {
@@ -269,7 +415,12 @@ func newFUSEConnection(_ context.Context, fuseFD *DeviceFD, opts *filesystemOpti
 	// synchronization and without checking if fuseFD has already been used to
 	// mount another filesystem.
 
-	// Create the writeBuf for the header to be stored in.
+	return newFUSEConnectionOpts(opts)
+}
+
+// newFUSEConnectionOpts creates a FUSE connection with the given options.
+// This is used by both the DeviceFD path and the host FD passthrough path.
+func newFUSEConnectionOpts(opts *filesystemOptions) (*connection, error) {
 	conn := &connection{
 		completions:              make(map[linux.FUSEOpID]*futureResponse),
 		fullQueueCh:              make(chan struct{}, opts.maxActiveRequests),
@@ -281,6 +432,7 @@ func newFUSEConnection(_ context.Context, fuseFD *DeviceFD, opts *filesystemOpti
 		initializedChan:          make(chan struct{}),
 		connected:                true,
 	}
+	conn.fuseConn = &deviceConn{conn: conn}
 	conn.InitRefs()
 	return conn, nil
 }
@@ -320,9 +472,9 @@ func (conn *connection) CallAsync(ctx context.Context, r *Request) error {
 // as documented in include/uapi/linux/fuse.h:FUSE_FORGET.
 func (conn *connection) Call(ctx context.Context, r *Request) (*Response, error) {
 	// Block requests sent before connection is initialized.
-	if !conn.Initialized() && r.hdr.Opcode != linux.FUSE_INIT {
-		if err := ctx.Block(conn.initializedChan); err != nil {
-			return nil, connError(err)
+	if !conn.isInitialized() && r.hdr.Opcode != linux.FUSE_INIT {
+		if err := blockKillable(ctx, conn.initializedChan); err != nil {
+			return nil, linuxError(err)
 		}
 	}
 
@@ -339,21 +491,13 @@ func (conn *connection) Call(ctx context.Context, r *Request) (*Response, error)
 		return nil, linuxerr.ECONNREFUSED
 	}
 
-	fut, err := conn.callFuture(ctx, r)
-	if err != nil {
-		return nil, connError(err)
-	}
-
-	res, err := fut.resolve(ctx)
-	if err != nil {
-		return res, connError(err)
-	}
-	return res, nil
+	res, err := conn.fuseConn.call(ctx, r)
+	return res, linuxError(err)
 }
 
 // callFuture makes a request to the server and returns a future response.
 // Call resolve() when the response needs to be fulfilled.
-func (conn *connection) callFuture(b context.Blocker, r *Request) (*futureResponse, error) {
+func (conn *connection) callFuture(ctx context.Context, r *Request) (*futureResponse, error) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 
@@ -368,11 +512,15 @@ func (conn *connection) callFuture(b context.Blocker, r *Request) (*futureRespon
 	// This can potentially starve a request forever but this can only happen
 	// if there are always too many ongoing requests all the time. The
 	// supported maxActiveRequests setting should be really high to avoid this.
-	for conn.numActiveRequests == conn.maxActiveRequests {
+	//
+	// Forced requests (e.g. FUSE_FLUSH and FUSE_RELEASE, which
+	// must reach the server even if the calling task is killed) aren't
+	// subject to this limit.
+	for !r.force && conn.numActiveRequests >= conn.maxActiveRequests {
 		log.Infof("Blocking request %v from being queued. Too many active requests: %v",
 			r.id, conn.numActiveRequests)
 		conn.mu.Unlock()
-		err := b.Block(conn.fullQueueCh)
+		err := blockKillable(ctx, conn.fullQueueCh)
 		conn.mu.Lock()
 		if err != nil {
 			return nil, err
@@ -404,12 +552,165 @@ func (conn *connection) callFutureLocked(r *Request) (*futureResponse, error) {
 	return fut, nil
 }
 
+// waitForResponse waits for the server's reply to the synchronous request r.
+// It is analogous to fs/fuse/dev.c:request_wait_answer() in Linux. A signal
+// causes a FUSE_INTERRUPT request to be sent once r has been read by the
+// server.
+//
+// Unlike Linux, the wait also ends if:
+//
+//   - The task is killed after r was read. Waiting could hang task exit
+//     forever, since the server may be dead. The reply is discarded.
+//
+//   - The task must enter a stop (e.g. for checkpointing), which requires
+//     returning from the syscall. ErrInterrupted is returned, so that the
+//     syscall is restarted (see linuxError). If r was read, a FUSE_INTERRUPT
+//     request is sent and r is forgotten. The restarted syscall should resend
+//     it.
+func (conn *connection) waitForResponse(ctx context.Context, r *Request, fut *futureResponse) (*Response, error) {
+	t := blockingTask(ctx)
+	if t == nil {
+		// Not running on a task goroutine, so there are no signals to handle;
+		// treat an interruption like a stop.
+		if err := ctx.Block(fut.ch); err != nil {
+			conn.fuseConn.interrupt(fut)
+			return conn.abandonRequest(r, fut, false /* killed */, err)
+		}
+		return fut.getResponse(), nil
+	}
+
+	err := t.Block(fut.ch)
+	if err == nil {
+		return fut.getResponse(), nil
+	}
+
+	conn.fuseConn.interrupt(fut)
+
+	killed := t.FatalSignalPending()
+	if !killed && !t.StopRequested() {
+		// Interrupted by a non-fatal signal. Only fatal signals (or stops) may
+		// interrupt the wait from now on.
+		if err = t.BlockKillable(fut.ch); err == nil {
+			return fut.getResponse(), nil
+		}
+		killed = t.FatalSignalPending()
+	}
+	if killed {
+		err = linuxerr.EINTR
+	}
+	return conn.abandonRequest(r, fut, killed, err)
+}
+
+// abandonRequest is called when the task waiting on fut stops waiting for the
+// response to r before receiving it. If the response arrived in the meantime,
+// it is returned. Otherwise, err is returned, and r is disposed of.
+func (conn *connection) abandonRequest(r *Request, fut *futureResponse, killed bool, err error) (*Response, error) {
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if conn.completions[fut.unique] != fut {
+		return fut.getResponse(), nil
+	}
+	switch {
+	case !fut.sent && !r.force:
+		conn.queue.Remove(r)
+		conn.releaseLocked(fut)
+	case killed || r.force:
+		// Leave the request outstanding; its reply is discarded.
+	default:
+		// Stop with the request already in the server's hands. The
+		// restarted syscall will send a new request.
+		conn.releaseLocked(fut)
+	}
+	return nil, err
+}
+
+// releaseLocked forgets the outstanding request whose future response is
+// fut, releasing its active request slot. Any reply subsequently sent by the
+// server for it is rejected with ENOENT, as in Linux. A FUSE_INTERRUPT
+// request that is already queued for it is still sent.
+//
+// +checklocks:conn.mu
+func (conn *connection) releaseLocked(fut *futureResponse) {
+	delete(conn.completions, fut.unique)
+	fut.intrReq = nil
+	conn.numActiveRequests--
+	select {
+	case conn.fullQueueCh <- struct{}{}:
+	default:
+	}
+}
+
+// markInterruptedLocked marks the request whose future response is fut as
+// interrupted, and returns true if the server should be sent a
+// FUSE_INTERRUPT request for it.
+//
+// +checklocks:conn.mu
+func (conn *connection) markInterruptedLocked(fut *futureResponse) bool {
+	if conn.noInterrupt || conn.completions[fut.unique] != fut {
+		// Either the server doesn't support interrupts, or the request has
+		// already been answered.
+		return false
+	}
+	fut.interrupted = true
+	return true
+}
+
+// queueInterruptLocked queues a FUSE_INTERRUPT request for fut, if one isn't
+// already queued.
+//
+// Preconditions: fut has been sent to the server and has not been answered.
+//
+// +checklocks:conn.mu
+func (conn *connection) queueInterruptLocked(fut *futureResponse) {
+	if conn.noInterrupt || fut.intrReq != nil {
+		return
+	}
+	fut.intrReq = newInterruptRequest(fut.unique)
+	conn.interrupts.PushBack(fut.intrReq)
+	conn.waitQueue.Notify(waiter.ReadableEvents)
+}
+
+// handleInterruptReplyLocked processes the FUSE server's reply to a
+// FUSE_INTERRUPT request. It is analogous to Linux's
+// fs/fuse/dev.c:fuse_dev_do_write(). size is the total size of the reply.
+//
+// If the server replied with EAGAIN, the future response of the interrupted
+// request is returned and the caller must re-send the FUSE_INTERRUPT request.
+//
+// +checklocks:conn.mu
+func (conn *connection) handleInterruptReplyLocked(hdr *linux.FUSEHeaderOut, size int64) (*futureResponse, error) {
+	fut, ok := conn.completions[hdr.Unique&^linux.FUSE_INT_REQ_BIT]
+	if !ok || !fut.sent {
+		return nil, linuxerr.ENOENT
+	}
+	if size != int64(linux.SizeOfFUSEHeaderOut) {
+		return nil, linuxerr.EINVAL
+	}
+	switch hdr.Error {
+	case -int32(unix.ENOSYS):
+		conn.noInterrupt = true
+	case -int32(unix.EAGAIN):
+		if !fut.interrupted {
+			return nil, linuxerr.EINVAL
+		}
+		return fut, nil
+	}
+	return nil, nil
+}
+
 // sendResponse sends a response to the waiting task (if any).
 //
 // +checklocks:conn.mu
 func (conn *connection) sendResponse(ctx context.Context, fut *futureResponse) error {
 	// Signal the task waiting on a response if any.
 	defer close(fut.ch)
+
+	// A pending FUSE_INTERRUPT request is moot now that the request has been
+	// answered.
+	if fut.intrReq != nil {
+		conn.interrupts.Remove(fut.intrReq)
+		fut.intrReq = nil
+	}
 
 	// Signal that the queue is no longer full.
 	select {
@@ -447,7 +748,7 @@ func (conn *connection) readiness(ready waiter.EventMask) waiter.EventMask {
 	defer conn.mu.Unlock()
 	// FD is always writable.
 	ready |= waiter.WritableEvents
-	if !conn.queue.Empty() {
+	if !conn.queue.Empty() || !conn.interrupts.Empty() {
 		// Have reqs available, FD is readable.
 		ready |= waiter.ReadableEvents
 	}
@@ -462,7 +763,7 @@ func (conn *connection) read(ctx context.Context, dst usermem.IOSequence) (int64
 	// read buffer. It must have the capacity for the fixed parts of any request
 	// header (Linux uses the request header and the FUSEWriteIn header for this
 	// calculation) + the negotiated MaxWrite room for the data.
-	negotiatedMinBuffSize := linux.SizeOfFUSEHeaderIn + linux.SizeOfFUSEHeaderOut + conn.maxWrite
+	negotiatedMinBuffSize := linux.SizeOfFUSEHeaderIn + linux.SizeOfFUSEWriteIn + conn.maxWrite
 	if minBuffSize < negotiatedMinBuffSize {
 		minBuffSize = negotiatedMinBuffSize
 	}
@@ -471,6 +772,23 @@ func (conn *connection) read(ctx context.Context, dst usermem.IOSequence) (int64
 	if dst.NumBytes() < int64(minBuffSize) {
 		return 0, linuxerr.EINVAL
 	}
+
+	// Interrupts take precedence over other requests.
+	if intr := conn.interrupts.Front(); intr != nil {
+		n, err := dst.CopyOut(ctx, intr.data)
+		if err != nil {
+			return 0, err
+		}
+		if n != len(intr.data) {
+			return 0, linuxerr.EIO
+		}
+		conn.interrupts.Remove(intr)
+		if fut := conn.completions[intr.hdr.Unique&^linux.FUSE_INT_REQ_BIT]; fut != nil {
+			fut.intrReq = nil
+		}
+		return int64(n), nil
+	}
+
 	// Find the first valid request. For the normal case this loop only executes
 	// once.
 	var req *Request
@@ -509,6 +827,11 @@ func (conn *connection) read(ctx context.Context, dst usermem.IOSequence) (int64
 	if req.noReply {
 		conn.numActiveRequests--
 		delete(conn.completions, req.hdr.Unique)
+	} else if fut, ok := conn.completions[req.hdr.Unique]; ok {
+		fut.sent = true
+		if fut.interrupted {
+			conn.queueInterruptLocked(fut)
+		}
 	}
 	return int64(n), nil
 }
@@ -529,11 +852,23 @@ func (conn *connection) write(ctx context.Context, src usermem.IOSequence) (int6
 		return 0, linuxerr.EINVAL
 	}
 
+	if hdr.Unique&linux.FUSE_INT_REQ_BIT != 0 {
+		fut, err := conn.handleInterruptReplyLocked(&hdr, src.NumBytes())
+		if err != nil {
+			return 0, err
+		}
+		if fut != nil {
+			conn.queueInterruptLocked(fut)
+		}
+		return int64(n), nil
+	}
+
 	fut, ok := conn.completions[hdr.Unique]
 	if !ok {
-		// Server sent us a response for a request we never sent, or for which we
-		// already received a reply (e.g. aborted), an unlikely event.
-		return 0, linuxerr.EINVAL
+		// Server sent us a response for a request we never sent, or for which
+		// we already received a reply, or which was abandoned (e.g. aborted).
+		// As in Linux, return ENOENT, which FUSE servers expect in this case.
+		return 0, linuxerr.ENOENT
 	}
 	delete(conn.completions, hdr.Unique)
 

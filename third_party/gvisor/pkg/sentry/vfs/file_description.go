@@ -56,15 +56,25 @@ type FileDescription struct {
 	// access to asyncHandler.
 	statusFlags atomicbitops.Uint32
 
+	// fmodeFlags contains FMODE_* flags that describe the file's open mode
+	// properties, analogous to Linux's struct file::f_mode. fmodeFlags is
+	// immutable after initialization and is used on hot paths, so it is
+	// accessed without locking.
+	fmodeFlags uint32
+
 	// asyncHandler handles O_ASYNC signal generation. It is set with the
 	// F_SETOWN or F_SETOWN_EX fcntls. For asyncHandler to be used, O_ASYNC must
 	// also be set by fcntl(2).
+	//
+	// +checklocks:flagsMu
 	asyncHandler FileAsync
 
-	// epolls is the set of epollInterests registered for this FileDescription.
-	// epolls is protected by epollMu.
 	epollMu epollMutex `state:"nosave"`
-	epolls  map[*epollInterest]struct{}
+
+	// epolls is the set of epollInterests registered for this FileDescription.
+	//
+	// +checklocks:epollMu
+	epolls map[*epollInterest]struct{}
 
 	// vd is the filesystem location at which this FileDescription was opened.
 	// A reference is held on vd. vd is immutable.
@@ -74,24 +84,26 @@ type FileDescription struct {
 	// immutable.
 	opts FileDescriptionOptions
 
-	// readable is MayReadFileWithOpenFlags(statusFlags). readable is
-	// immutable.
-	//
-	// readable is analogous to Linux's FMODE_READ.
-	readable bool
-
-	// writable is MayWriteFileWithOpenFlags(statusFlags). If writable is true,
-	// the FileDescription holds a write count on vd.mount. writable is
-	// immutable.
-	//
-	// writable is analogous to Linux's FMODE_WRITE.
-	writable bool
-
 	usedLockBSD atomicbitops.Uint32
 
 	// impl is the FileDescriptionImpl associated with this Filesystem. impl is
 	// immutable. This should be the last field in FileDescription.
 	impl FileDescriptionImpl
+}
+
+// SetCreated marks this FileDescription as having been created by the
+// current open operation.
+//
+// Preconditions: Must only be called during FD creation and initialization
+// phase, before the FD is visible to other goroutines.
+func (fd *FileDescription) SetCreated() {
+	fd.fmodeFlags |= linux.FMODE_CREATED
+}
+
+// IsCreated returns true if the file was newly created by the current open
+// operation.
+func (fd *FileDescription) IsCreated() bool {
+	return fd.fmodeFlags&linux.FMODE_CREATED != 0
 }
 
 // FileDescriptionOptions contains options to FileDescription.Init().
@@ -124,6 +136,11 @@ type FileDescriptionOptions struct {
 
 	// If DenySpliceIn is true, splice into descriptor isn't allowed.
 	DenySpliceIn bool
+
+	// If SpecialFile is true, this file description is for a special file.
+	// Currently, the only difference for special files is that they can be
+	// opened for writing through read-only mounts.
+	SpecialFile bool
 }
 
 // FileCreationFlags are the set of flags passed to FileDescription.Init() but
@@ -134,11 +151,17 @@ const FileCreationFlags = linux.O_CREAT | linux.O_EXCL | linux.O_NOCTTY | linux.
 // references on mnt and d. flags is the initial file description flags, which
 // is usually the full set of flags passed to open(2).
 func (fd *FileDescription) Init(impl FileDescriptionImpl, flags uint32, creds *auth.Credentials, mnt *Mount, d *Dentry, opts *FileDescriptionOptions) error {
-	writable := MayWriteFileWithOpenFlags(flags)
-	if writable {
-		if err := mnt.CheckBeginWrite(); err != nil {
-			return err
+	if MayWriteFileWithOpenFlags(flags) {
+		// Skip the mount writability check for special files.
+		if !opts.SpecialFile {
+			if err := mnt.CheckBeginWrite(); err != nil {
+				return err
+			}
 		}
+		fd.fmodeFlags |= linux.FMODE_WRITE
+	}
+	if MayReadFileWithOpenFlags(flags) {
+		fd.fmodeFlags |= linux.FMODE_READ
 	}
 
 	fd.InitRefs()
@@ -154,10 +177,18 @@ func (fd *FileDescription) Init(impl FileDescriptionImpl, flags uint32, creds *a
 	mnt.IncRef()
 	d.IncRef()
 	fd.opts = *opts
-	fd.readable = MayReadFileWithOpenFlags(flags)
-	fd.writable = writable
 	fd.impl = impl
+	mnt.vfs.numFiles.Add(1)
 	return nil
+}
+
+// NumFiles returns the number of live file descriptions, as reported in the
+// first field of /proc/sys/fs/file-nr.
+func (vfs *VirtualFilesystem) NumFiles() int64 {
+	if n := vfs.numFiles.Load(); n > 0 {
+		return n
+	}
+	return 0
 }
 
 // DecRef decrements fd's reference count.
@@ -170,7 +201,12 @@ func (fd *FileDescription) DecRef(ctx context.Context) {
 		}
 		fd.Dentry().InotifyWithParent(ctx, ev, 0, PathEvent)
 
-		// Unregister fd from all epoll instances.
+		// Detach the set before taking any EpollInstance.interestMu:
+		// registering or deleting an interest takes interestMu before epollMu.
+		//
+		// Linux's eventpoll_release_file likewise drops file->f_lock before
+		// acquiring ep->mtx:
+		// https://github.com/torvalds/linux/blob/adc218676/fs/eventpoll.c#L1095-L1107
 		fd.epollMu.Lock()
 		epolls := fd.epolls
 		fd.epolls = nil
@@ -207,9 +243,11 @@ func (fd *FileDescription) DecRef(ctx context.Context) {
 
 		// Release implementation resources.
 		fd.impl.Release(ctx)
-		if fd.writable {
+		// Only release a mount write reference if Init() acquired one.
+		if fd.IsWritable() && !fd.opts.SpecialFile {
 			fd.vd.mount.EndWrite()
 		}
+		fd.vd.mount.vfs.numFiles.Add(-1)
 		fd.vd.DecRef(ctx)
 	})
 }
@@ -305,17 +343,24 @@ func (fd *FileDescription) SetStatusFlags(ctx context.Context, creds *auth.Crede
 
 // IsReadable returns true if fd was opened for reading.
 func (fd *FileDescription) IsReadable() bool {
-	return fd.readable
+	return fd.fmodeFlags&linux.FMODE_READ != 0
 }
 
 // IsWritable returns true if fd was opened for writing.
 func (fd *FileDescription) IsWritable() bool {
-	return fd.writable
+	return fd.fmodeFlags&linux.FMODE_WRITE != 0
 }
 
 // Impl returns the FileDescriptionImpl associated with fd.
 func (fd *FileDescription) Impl() FileDescriptionImpl {
 	return fd.impl
+}
+
+// SyncOptions contains options for FileDescriptionImpl.Sync.
+type SyncOptions struct {
+	// DataOnly indicates that only file data (and necessary metadata to read data)
+	// needs to be synced, equivalent to fdatasync(2).
+	DataOnly bool
 }
 
 // FileDescriptionImpl contains implementation details for an FileDescription.
@@ -447,7 +492,7 @@ type FileDescriptionImpl interface {
 	// Sync requests that cached state associated with the file represented by
 	// the FileDescription is synchronized with persistent storage, and blocks
 	// until this is complete.
-	Sync(ctx context.Context) error
+	Sync(ctx context.Context, opts SyncOptions) error
 
 	// ConfigureMMap mutates opts to implement mmap(2) for the file. Most
 	// implementations that support memory mapping can call
@@ -471,6 +516,12 @@ type FileDescriptionImpl interface {
 	// RemoveXattr removes the given extended attribute from the file.
 	RemoveXattr(ctx context.Context, name string) error
 
+	// GetPosixACL fetches the POSIX ACL from the file.
+	GetPosixACL(ctx context.Context, t ACLType) (*PosixACL, error)
+
+	// SetPosixACL sets the POSIX ACL for the file, returning the resulting ACL and mode.
+	SetPosixACL(ctx context.Context, t ACLType, acl *PosixACL, clearSGID bool) (*PosixACL, linux.FileMode, error)
+
 	// SupportsLocks indicates whether file locks are supported.
 	SupportsLocks() bool
 
@@ -489,7 +540,13 @@ type FileDescriptionImpl interface {
 	// TestPOSIX returns information about whether the specified lock can be held, in the style of the F_GETLK fcntl.
 	TestPOSIX(ctx context.Context, uid lock.UniqueID, t lock.LockType, r lock.LockRange) (linux.Flock, error)
 
+	// RegisterFileAsyncHandler registers fd's handler for I/O notifications.
+	// The caller holds fd.flagsMu. On error, the implementation must leave
+	// the handler unregistered.
 	RegisterFileAsyncHandler(fd *FileDescription) error
+
+	// UnregisterFileAsyncHandler removes a successful registration.
+	// The caller holds fd.flagsMu.
 	UnregisterFileAsyncHandler(fd *FileDescription)
 }
 
@@ -540,17 +597,33 @@ func (fd *FileDescription) OnClose(ctx context.Context) error {
 
 // Stat returns metadata for the file represented by fd.
 func (fd *FileDescription) Stat(ctx context.Context, opts StatOptions) (linux.Statx, error) {
+	var (
+		stat linux.Statx
+		err  error
+	)
 	if fd.opts.UseDentryMetadata {
 		vfsObj := fd.vd.mount.vfs
 		rp := vfsObj.getResolvingPath(auth.CredentialsFromContext(ctx), &PathOperation{
 			Root:  fd.vd,
 			Start: fd.vd,
 		})
-		stat, err := fd.vd.mount.fs.impl.StatAt(ctx, rp, opts)
+		stat, err = fd.vd.mount.fs.impl.StatAt(ctx, rp, opts)
 		rp.Release(ctx)
-		return stat, err
+	} else {
+		stat, err = fd.impl.Stat(ctx, opts)
 	}
-	return fd.impl.Stat(ctx, opts)
+	if err == nil {
+		if opts.Mask&linux.STATX_MNT_ID != 0 {
+			stat.MntID = fd.vd.mount.ID
+			stat.Mask |= linux.STATX_MNT_ID
+		}
+		// A statx via this fd uses AT_EMPTY_PATH; set the mount-root bit here.
+		if fd.vd.dentry == fd.vd.mount.root {
+			stat.Attributes |= linux.STATX_ATTR_MOUNT_ROOT
+		}
+		stat.AttributesMask |= linux.STATX_ATTR_MOUNT_ROOT
+	}
+	return stat, err
 }
 
 // SetStat updates metadata for the file represented by fd.
@@ -635,7 +708,7 @@ func (fd *FileDescription) PRead(ctx context.Context, dst usermem.IOSequence, of
 	if fd.opts.DenyPRead {
 		return 0, linuxerr.ESPIPE
 	}
-	if !fd.readable {
+	if !fd.IsReadable() {
 		return 0, linuxerr.EBADF
 	}
 	start := fsmetric.StartReadWait()
@@ -650,7 +723,7 @@ func (fd *FileDescription) PRead(ctx context.Context, dst usermem.IOSequence, of
 
 // Read is similar to PRead, but does not specify an offset.
 func (fd *FileDescription) Read(ctx context.Context, dst usermem.IOSequence, opts ReadOptions) (int64, error) {
-	if !fd.readable {
+	if !fd.IsReadable() {
 		return 0, linuxerr.EBADF
 	}
 	start := fsmetric.StartReadWait()
@@ -670,7 +743,7 @@ func (fd *FileDescription) PWrite(ctx context.Context, src usermem.IOSequence, o
 	if fd.opts.DenyPWrite {
 		return 0, linuxerr.ESPIPE
 	}
-	if !fd.writable {
+	if !fd.IsWritable() {
 		return 0, linuxerr.EBADF
 	}
 	n, err := fd.impl.PWrite(ctx, src, offset, opts)
@@ -682,7 +755,7 @@ func (fd *FileDescription) PWrite(ctx context.Context, src usermem.IOSequence, o
 
 // Write is similar to PWrite, but does not specify an offset.
 func (fd *FileDescription) Write(ctx context.Context, src usermem.IOSequence, opts WriteOptions) (int64, error) {
-	if !fd.writable {
+	if !fd.IsWritable() {
 		return 0, linuxerr.EBADF
 	}
 	n, err := fd.impl.Write(ctx, src, opts)
@@ -707,7 +780,12 @@ func (fd *FileDescription) Seek(ctx context.Context, offset int64, whence int32)
 
 // Sync has the semantics of fsync(2).
 func (fd *FileDescription) Sync(ctx context.Context) error {
-	return fd.impl.Sync(ctx)
+	return fd.impl.Sync(ctx, SyncOptions{DataOnly: false})
+}
+
+// SyncData has the semantics of fdatasync(2).
+func (fd *FileDescription) SyncData(ctx context.Context) error {
+	return fd.impl.Sync(ctx, SyncOptions{DataOnly: true})
 }
 
 // ConfigureMMap mutates opts to implement mmap(2) for the file represented by
@@ -809,6 +887,37 @@ func (fd *FileDescription) RemoveXattr(ctx context.Context, name string) error {
 	}
 	fd.Dentry().InotifyWithParent(ctx, linux.IN_ATTRIB, 0, InodeEvent)
 	return nil
+}
+
+// GetPosixACL gets the POSIX ACL from the file represented by fd.
+func (fd *FileDescription) GetPosixACL(ctx context.Context, t ACLType) (*PosixACL, error) {
+	if fd.opts.UseDentryMetadata {
+		vfsObj := fd.vd.mount.vfs
+		rp := vfsObj.getResolvingPath(auth.CredentialsFromContext(ctx), &PathOperation{
+			Root:  fd.vd,
+			Start: fd.vd,
+		})
+		acl, err := fd.vd.mount.fs.impl.GetPosixACLAt(ctx, rp, t)
+		rp.Release(ctx)
+		return acl, err
+	}
+	return fd.impl.GetPosixACL(ctx, t)
+}
+
+// SetPosixACL sets the POSIX ACL for the file represented by fd.
+// The resulting ACL and mode are returned.
+func (fd *FileDescription) SetPosixACL(ctx context.Context, t ACLType, acl *PosixACL, clearSGID bool) (*PosixACL, linux.FileMode, error) {
+	if fd.opts.UseDentryMetadata {
+		vfsObj := fd.vd.mount.vfs
+		rp := vfsObj.getResolvingPath(auth.CredentialsFromContext(ctx), &PathOperation{
+			Root:  fd.vd,
+			Start: fd.vd,
+		})
+		acl, mode, err := fd.vd.mount.fs.impl.SetPosixACLAt(ctx, rp, t, acl, clearSGID)
+		rp.Release(ctx)
+		return acl, mode, err
+	}
+	return fd.impl.SetPosixACL(ctx, t, acl, clearSGID)
 }
 
 // SyncFS instructs the filesystem containing fd to execute the semantics of
@@ -959,6 +1068,7 @@ func (fd *FileDescription) SetAsyncHandler(newHandler func() FileAsync) (FileAsy
 		fd.asyncHandler = newHandler()
 		if fd.statusFlags.RacyLoad()&linux.O_ASYNC != 0 {
 			if err := fd.impl.RegisterFileAsyncHandler(fd); err != nil {
+				fd.asyncHandler = nil
 				return nil, err
 			}
 		}

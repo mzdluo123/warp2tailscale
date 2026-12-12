@@ -14,8 +14,10 @@ Tailscale 客户端 ⇄ WireGuard ⇄ tsnet ── TCP/UDP 中继 ── 宿主�
 |---|---|---|
 | 公网 IPv4 / IPv6 TCP | 通过 WARP gVisor 栈连接公网。 | 通过宿主机 TCP socket 连接公网。 |
 | 公网 IPv4 / IPv6 UDP | WARP 内存栈做源地址转换。 | 按流使用宿主机 UDP socket。 |
-| Tailscale 出口 DNS | PeerAPI 检查客户端权限和查询名，再经 WARP 向 `1.1.1.1:53` 查询。 | 同样的 PeerAPI 校验，经宿主机连接 `1.1.1.1:53`。 |
+| Tailscale 出口 DNS | PeerAPI 检查客户端权限和查询名，再经 WARP 向 `dns.upstreams`（默认 `1.1.1.1`、`1.0.0.1`、`2606:4700:4700::1111` 的 53 端口）查询。 | 同样的 PeerAPI 校验，经宿主机连接 `dns.upstreams`。 |
 | 公网 IPv4 / IPv6 ICMP | 支持 echo 和流关联的 ICMP 错误，包括超时、不可达和 MTU 通知。 | 支持 echo。UDP socket 收到的不可达、Packet Too Big 等错误目前不会转成客户端侧 ICMP 报文。 |
+
+出口 DNS 和代理解析共用一个解析器：按顺序尝试 `dns.upstreams`，每个上游保持一条可流水线复用的 TCP 连接（RFC 7766），空闲 10 秒后关闭；未命中缓存的查询只需一个往返，不再每次握手。成功和否定应答（NXDOMAIN、NODATA，按 SOA 计算）按 TTL 缓存，最长 1 小时，`dns.cache_entries` 控制条数（0 为 4096，-1 关闭）。缓存按查询名的原始大小写、类型以及 RD、CD、DO 位区分，返回时按已缓存时长递减各记录 TTL。
 
 `policy.udp: all` 允许任意公网目的端口，默认拦截 UDP/443 上可识别的 QUIC 流量。`dns-only` 限制为 UDP/53。PeerAPI DNS 在两种模式下都使用 TCP。设置 `policy.icmp: true` 开启公网 echo。 直连在隔离网络中验证了双栈 1200 字节 UDP 回显。超过 Tailscale MTU 的 UDP 回包依赖客户端路径上的分片重组，2400 字节 IPv4 回显在 tsnet 客户端测试中超时。
 
@@ -25,7 +27,7 @@ WARP 会话断开时，节点关闭该会话中的连接，并拒绝新的出口
 
 ## 在 Linux 上运行
 
-需要 Go 1.26.4 或更新版本，以及一个可注册设备的 Tailnet 账号。WARP 模式还需要可建立 MASQUE 连接的网络。在仓库根目录构建，本地修改的依赖由根模块的 `replace` 指向。
+需要 Go 1.27.4 或更新版本，以及一个可注册设备的 Tailnet 账号。WARP 模式还需要可建立 MASQUE 连接的网络。在仓库根目录构建，本地修改的依赖由根模块的 `replace` 指向。
 
 ```bash
 mkdir -p bin
@@ -73,6 +75,8 @@ dig @100.100.100.100 example.com AAAA
 
 计划重启时，出口先拒绝新的 TCP 连接，再通过仍在线的 Tailscale 隧道向存续连接发送 RST。`tcp.shutdown_grace_period` 为报文送出和处理客户端响应预留时间，默认 2 秒。正常完成的 TCP 传输继续使用 FIN。断电、强制终止或链路丢包时，客户端仍可能超时。
 
+出口节点和 Tailnet 代理中继的 TCP 连接只要任一方向仍有数据流动就保持打开。双向无数据达到 `tcp.idle_timeout`（默认 1 小时）时，节点关闭两端；对端停止读取、发送缓冲一直写不进去也算无进展。SSH、WebSocket 等长连接如果可能静默超过 1 小时，应开启应用层 keepalive 或调大该值。
+
 ## Tailnet 单端口 HTTP / SOCKS5 代理
 
 在同一出口节点上设置以下配置并重启。代理默认关闭。启用后，Tailnet 客户端可以在应用中指定节点的 Tailscale IP 或 MagicDNS 名称，无需先将它选作系统出口。
@@ -82,10 +86,11 @@ proxy:
   enabled: true
   listen: ":1080"
   max_brutal_mbps: 1000
+  max_brutal_mbps_per_peer: 0
   idle_timeout: 5m
 ```
 
-同一 TCP 端口接受明文 HTTP 转发、HTTP CONNECT 和 SOCKS5。默认免认证，可用 Tailnet 访问规则限制客户端。目的域名通过当前出口向 `1.1.1.1:53` 做 TCP DNS 查询，仅连接策略允许的公网地址。SOCKS5 UDP ASSOCIATE 在节点同地址族的 Tailnet IP 上分配临时 UDP 端口，客户端需要能访问返回的端口。中继遵守 `policy.udp` 和 `policy.block_quic_443`，控制连接关闭或双向空闲达 `idle_timeout` 时释放。超时设为 0 时使用 5 分钟。
+同一 TCP 端口接受明文 HTTP 转发、HTTP CONNECT 和 SOCKS5。默认免认证，可用 Tailnet 访问规则限制客户端。目的域名经同一 DNS 解析器查询，仅连接策略允许的公网地址。TCP 目标同时查询 A 和 AAAA，按 Happy Eyeballs（RFC 8305）优先尝试 IPv6、两族交替，每 250 ms 或上一个尝试失败时发起下一个，先建立的连接胜出；只有 A 先返回时最多等 AAAA 50 ms。UDP 目标仍先用 IPv4 地址。SOCKS5 UDP ASSOCIATE 在节点同地址族的 Tailnet IP 上分配临时 UDP 端口，客户端需要能访问返回的端口。中继遵守 `policy.udp` 和 `policy.block_quic_443`，控制连接关闭或双向空闲达 `idle_timeout` 时释放。超时设为 0 时使用 5 分钟。
 
 ```bash
 curl --proxy http://warp-bbr-exit-mvp:1080 https://example.com/
@@ -101,7 +106,7 @@ curl --proxy socks5h://warp-bbr-exit-mvp:1080 --proxy-user 'speed:12.5' https://
 
 发送端按字节区间记录已成功提交过副本的序号。DSACK 落在这些区间内时仍计入统计，RACK 只用其余 DSACK 推断是否需要放宽乱序等待。记录范围覆盖累计 ACK 后方最多 1 GiB 的序号空间，最多保存 512 个区间。普通 `speed` 和默认 BBR 继续沿用各自的发送与恢复设置。
 
-同一设备请求相同速率的 TCP 连接共享发送预算，设备身份查询失败时按客户端 IP 分组。使用 SOCKS5 时客户端可同时提供两种认证方法，节点优先选择用户名密码以读取调速参数。可设置 `logging.quiet_flows: false` 查看流日志及 TCP 指标。
+同一设备请求相同速率的 TCP 连接共享发送预算，设备身份查询失败时按客户端 IP 分组。不同速率各自成组，但同一设备所有活跃速率之和不能超过 `proxy.max_brutal_mbps_per_peer`（0 表示沿用 `max_brutal_mbps`），同时存在的不同速率数不超过 `proxy.max_brutal_groups_per_peer`（0 表示 4）。超出时 HTTP 返回 429，SOCKS5 子协商失败；加入已有速率组的连接不额外占用额度，连接关闭后额度释放。使用 SOCKS5 时客户端可同时提供两种认证方法，节点优先选择用户名密码以读取调速参数。可设置 `logging.quiet_flows: false` 查看流日志及 TCP 指标。
 
 ## TCP 调优
 
@@ -212,7 +217,7 @@ s2 上启用 `runtime.udp_gso` 后，WireGuard 实际将多个数据报交给 Li
 | BBR standard | 53 | 794.69 | 719.53 | 720.57 | 644.18 |
 | Brutal，目标 520 Mbit/s | 49 | — | 520.76 | — | 519.82 |
 
-BBR 在种子 49 先跑修复版，种子 53 先跑父提交。两组持续下载的平均吞吐分别下降 10.9% 和 9.5%。间歇传输的改进由可控时钟单独验证。在固定 100 ms RTT 下，带宽估计达到 1 MB/s 后连续 12 轮各交付 1 KB，三个档位均保留该估计并停留在 STARTUP。Brutal 通过平均 500 Mbit/s、最慢 10 秒 480 Mbit/s 的验收线。
+BBR 在种子 49 先跑修复版，种子 53 先跑父提交。两组持续下载的平均吞吐分别下降 10.9% 和 9.5%。后续在进程内模拟中复现了这次回退：非 RACK 连接新增的 SACK 交付采样每个 ACK 都要从发送队列头部遍历，而且恢复期间拥塞窗口一直保持在模型目标，导致重传增加约 55%、每 MiB CPU 增加约 13%。修复后，遍历从上一次停下的位置继续，非 RACK 连接在快速恢复中采用 Linux BBRv1 的包守恒。模拟中 CPU、重传和吞吐都回到修复前水平；真实链路的复测结果待补。[定位与修复记录](docs/research/2026-12-11-bbr-regression/README.md)间歇传输的改进由可控时钟单独验证。在固定 100 ms RTT 下，带宽估计达到 1 MB/s 后连续 12 轮各交付 1 KB，三个档位均保留该估计并停留在 STARTUP。Brutal 通过平均 500 Mbit/s、最慢 10 秒 480 Mbit/s 的验收线。
 
 ### 包处理和协议检查
 
@@ -224,7 +229,7 @@ go test tailscale.com/wgengine/netstack/gro -run '^$' -bench '^BenchmarkTCPRecei
 
 在同一台 Linux 出口服务器上交替运行优化前后的版本，1200 字节 TCP 载荷的中位耗时从 438 ns 降到 170 ns，每包堆分配从 1 次降到 0 次。评估实际出口服务时，还需同时记录完整下载期间的服务 CPU 时间、下载字节数和负载下的 RTT。
 
-WARP 接收路径使用基于 quic-go v0.59.0 的本地版本。QUIC 接收队列接管解析器已复制的 DATAGRAM 载荷，开启 `warp.http3_receive_ring` 时，HTTP/3 流在收到首个数据报时分配 32 槽环形队列。可单独测量这两段的每包耗时和分配量。
+WARP 接收路径使用基于 quic-go v0.66.0 的本地版本。QUIC 接收队列接管解析器已复制的 DATAGRAM 载荷，开启 `warp.http3_receive_ring` 时，HTTP/3 流在收到首个数据报时分配 32 槽环形队列。可单独测量这两段的每包耗时和分配量。
 
 ```sh
 (cd third_party/quic-go && go test -run '^$' -cpu 1 -benchmem \
@@ -235,4 +240,4 @@ Tailscale 发包、gVisor 收包和 MASQUE 前缀组装的拷贝优化、基准�
 
 `bash scripts/test-mvp.sh local` 构建程序并运行 Go 测试。已选中出口且启用 Tailscale DNS 的双栈 Linux 客户端可运行 `bash scripts/test-mvp.sh client`；需要支持 HTTP/3 的 curl、dig 和 ping。它会验证默认解析、双栈 HTTPS、显式 UDP/53、QUIC 拦截时的 TCP 回退和公网 echo。关闭 `policy.block_quic_443` 后，使用 `EXIT_BLOCK_QUIC_443=false bash scripts/test-mvp.sh client` 验证 HTTP/3 可用。直连测试设置 `EXIT_EGRESS=direct`，并用 `EXIT_DIRECT_IPV4` 和 `EXIT_DIRECT_IPV6` 指定宿主机的公网出口地址。测试 DNS-only 策略时可设置 `EXIT_UDP_POLICY=dns-only EXIT_ICMP=false`。示例中的 `logging.quiet_flows: true` 关闭逐流和 DNS 查询日志，保留节点启动与 WARP 会话状态。需要核对单条连接时，设为 `false` 并重启。按 TCP 四元组核对 BBR 日志与本地 tailscale0 抓包的用法见 `python3 scripts/verify-bbr-flow.py --help`。
 
-本项目包含修改过的上游源码。相应许可证见 [Tailscale](third_party/tailscale/LICENSE)、[gVisor](third_party/gvisor/LICENSE)、[wireguard-go](third_party/wireguard/LICENSE)、[usque](third_party/usque/LICENSE.md)、[quic-go](third_party/quic-go/LICENSE) 和 [CONNECT-IP](third_party/connect-ip-go/LICENSE)。
+本项目包含修改过的上游源码，每个依赖的上游版本和补丁列表见 [patches/README.md](patches/README.md)，`scripts/forks.sh verify` 检查 `third_party/` 与之一致。相应许可证见 [Tailscale](third_party/tailscale/LICENSE)、[gVisor](third_party/gvisor/LICENSE)、[wireguard-go](third_party/wireguard/LICENSE)、[usque](third_party/usque/LICENSE.md)、[quic-go](third_party/quic-go/LICENSE) 和 [CONNECT-IP](third_party/connect-ip-go/LICENSE)。

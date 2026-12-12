@@ -11,6 +11,34 @@ import (
 	"gvisor.dev/gvisor/pkg/state"
 )
 
+func (s *syscallPatch) StateTypeName() string {
+	return "pkg/sentry/platform/systrap/usertrap.syscallPatch"
+}
+
+func (s *syscallPatch) StateFields() []string {
+	return []string{
+		"sysno",
+		"trapAddr",
+	}
+}
+
+func (s *syscallPatch) beforeSave() {}
+
+// +checklocksignore
+func (s *syscallPatch) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.SaveUint32(0, &s.sysno)
+	stateSinkObject.Save(1, &s.trapAddr)
+}
+
+func (s *syscallPatch) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *syscallPatch) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint32(0, &s.sysno)
+	stateSourceObject.Load(1, &s.trapAddr)
+}
+
 func (s *State) StateTypeName() string {
 	return "pkg/sentry/platform/systrap/usertrap.State"
 }
@@ -19,6 +47,8 @@ func (s *State) StateFields() []string {
 	return []string{
 		"nextTrap",
 		"tableAddr",
+		"disabled",
+		"patches",
 	}
 }
 
@@ -27,18 +57,23 @@ func (s *State) beforeSave() {}
 // +checklocksignore
 func (s *State) StateSave(stateSinkObject state.Sink) {
 	s.beforeSave()
-	stateSinkObject.Save(0, &s.nextTrap)
+	stateSinkObject.SaveUint32(0, &s.nextTrap)
 	stateSinkObject.Save(1, &s.tableAddr)
+	stateSinkObject.SaveBool(2, &s.disabled)
+	stateSinkObject.Save(3, &s.patches)
 }
 
 func (s *State) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (s *State) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &s.nextTrap)
+	stateSourceObject.LoadUint32(0, &s.nextTrap)
 	stateSourceObject.Load(1, &s.tableAddr)
+	stateSourceObject.LoadBool(2, &s.disabled)
+	stateSourceObject.Load(3, &s.patches)
 }
 
 func init() {
-	state.Register((*State)(nil))
+	state.RegisterNoHooks((*syscallPatch)(nil))
+	state.RegisterNoHooks((*State)(nil))
 }

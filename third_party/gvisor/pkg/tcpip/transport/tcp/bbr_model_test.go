@@ -330,3 +330,71 @@ func TestBBRShortWriteSamples(t *testing.T) {
 		})
 	}
 }
+
+// Fast recovery holds the window to what is in flight plus what was just
+// delivered for one round, then grows it by the delivered amount toward the
+// model's window, which returns once recovery ends.
+func TestBBRRecoveryPacketConservation(t *testing.T) {
+	clock := faketime.NewManualClock()
+	st := stack.New(stack.Options{Clock: clock})
+	defer st.Close()
+	s := &sender{ep: &Endpoint{stack: st}}
+	s.MaxPayloadSize = 1000
+	b := newBBR(s)
+	b.settings.Quiet = true
+	// sentAgo dates the delivered packet's transmission before this ACK.
+	ack := func(advance bool, sentAgo time.Duration) {
+		now := clock.NowMonotonic()
+		snap := deliverySnapshot{bytes: b.delivered, lastACK: now, sent: now.Add(-sentAgo), valid: true}
+		clock.Advance(time.Millisecond)
+		if advance {
+			s.SndNxt += 1000
+			s.SndUna = s.SndNxt
+		}
+		b.ack(1000, 100*time.Millisecond, &snap)
+	}
+	for b.mode != "PROBE_BW" {
+		ack(true, 0)
+	}
+	for range 20 {
+		ack(true, 0)
+	}
+	target := s.SndCwnd
+	if target < 150 {
+		t.Fatalf("model window %d, want about two BDPs of 100 packets", target)
+	}
+	s.SndNxt += 100000 // a flight of 100 packets is outstanding
+	s.Outstanding = 60
+	b.HandleLossDetected()
+	s.SndCwnd = s.Ssthresh + 3      // enterRecovery
+	ack(false, 50*time.Millisecond) // sent before the loss was detected
+	if s.SndCwnd != 61 {
+		t.Fatalf("first recovery ACK: cwnd %d, want in flight + delivered = 61", s.SndCwnd)
+	}
+	s.Outstanding = 40
+	ack(false, 50*time.Millisecond)
+	if s.SndCwnd != 61 {
+		t.Fatalf("conservation round shrank or grew cwnd to %d", s.SndCwnd)
+	}
+	// A packet sent after recovery began is delivered: the round is over.
+	ack(false, 0)
+	ack(false, 0)
+	if s.SndCwnd != 63 {
+		t.Fatalf("after one round cwnd %d, want 61 + 1 per delivered packet", s.SndCwnd)
+	}
+	s.SndCwnd = s.Ssthresh // leaveRecovery restores the prior window
+	b.PostRecovery()
+	ack(true, 0)
+	if s.SndCwnd < target-5 {
+		t.Fatalf("model window not restored after recovery: %d, was %d", s.SndCwnd, target)
+	}
+	b.HandleRTOExpired()
+	if b.recovering {
+		t.Fatal("RTO left fast-recovery conservation active")
+	}
+	s.ep.tcpRecovery = tcpip.TCPRACKLossDetection
+	b.HandleLossDetected()
+	if b.recovering {
+		t.Fatal("RACK sender entered packet conservation")
+	}
+}

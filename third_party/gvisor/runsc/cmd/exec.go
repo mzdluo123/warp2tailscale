@@ -29,8 +29,9 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/console"
@@ -41,6 +42,7 @@ import (
 
 // Exec implements subcommands.Command for the "exec" command.
 type Exec struct {
+	containerLoader
 	cwd string
 	env stringSlice
 	// user contains the UID and GID with which to run the new process.
@@ -59,10 +61,18 @@ type Exec struct {
 
 	// passFDs are user-supplied FDs from the host to be exposed to the
 	// sandboxed app.
-	passFDs fdMappings
+	passFDs sandboxsetup.FDMappings
 
 	// execFD is the host file descriptor used for program execution.
 	execFD int
+
+	// execPath is the path of the program to execute. If empty, the program is
+	// resolved from argv[0]. Mutually exclusive with --exec-fd.
+	execPath string
+
+	// newPIDNS runs the process as PID 1 of a new PID namespace that is a
+	// child of the container's PID namespace.
+	newPIDNS bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -108,6 +118,17 @@ func (ex *Exec) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&ex.consoleSocket, "console-socket", "", "path to an AF_UNIX socket which will receive a file descriptor referencing the master end of the console's pseudoterminal")
 	f.Var(&ex.passFDs, "pass-fd", "file descriptor passed to the container in M:N format, where M is the host and N is the guest descriptor (can be supplied multiple times)")
 	f.IntVar(&ex.execFD, "exec-fd", -1, "host file descriptor used for program execution")
+	f.StringVar(&ex.execPath, "exec-path", "", "path of the program to execute; if unset, it is resolved from argv[0]. Mutually exclusive with --exec-fd")
+	f.BoolVar(&ex.newPIDNS, "new-pidns", false, "run the process as PID 1 of a new PID namespace; when it exits, all processes left in that namespace are killed")
+}
+
+// FetchSpec implements util.SubCommand.FetchSpec.
+func (ex *Exec) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
+	c, err := ex.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
+	if err != nil {
+		return "", nil, fmt.Errorf("loading container: %w", err)
+	}
+	return c.ID, c.Spec, nil
 }
 
 // Execute implements subcommands.Command.Execute. It starts a process in an
@@ -116,20 +137,20 @@ func (ex *Exec) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	conf := args[0].(*config.Config)
 	waitStatus := args[1].(*unix.WaitStatus)
 
-	if f.NArg() < 1 {
-		f.Usage()
-		util.Fatalf("a container-id is required")
-	}
-	id := f.Arg(0)
-	c, err := container.Load(conf.RootDir, container.FullID{ContainerID: id}, container.LoadOpts{})
+	c, err := ex.loadContainer(conf, f, container.LoadOpts{ReadOnly: true})
 	if err != nil {
-		util.Fatalf("loading sandbox: %v", err)
+		util.Fatalf("loading container failed: %v", err)
+	}
+
+	if c.Spec.Process == nil {
+		util.Fatalf("cannot exec in %q: it is a sandbox booted without a root container; exec into its containers by their own IDs instead", c.ID)
 	}
 
 	e, err := ex.parseArgs(f, c.Spec.Process, conf.EnableRaw)
 	if err != nil {
 		util.Fatalf("parsing process spec: %v", err)
 	}
+	e.NewPIDNamespace = ex.newPIDNS
 
 	log.Debugf("Exec arguments: %+v", e)
 	log.Debugf("Exec capabilities: %+v", e.Capabilities)
@@ -169,7 +190,7 @@ func (ex *Exec) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		}
 	}()
 
-	e.FilePayload = control.NewFilePayload(fdMap, execFile)
+	e.FilePayload = controlapi.NewFilePayload(fdMap, execFile)
 
 	// containerd expects an actual process to represent the container being
 	// executed. If detach was specified, starts a child in non-detach mode,
@@ -181,7 +202,7 @@ func (ex *Exec) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	return ex.exec(conf, c, e, waitStatus)
 }
 
-func (ex *Exec) exec(conf *config.Config, c *container.Container, e *control.ExecArgs, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
+func (ex *Exec) exec(conf *config.Config, c *container.Container, e *controlapi.ExecArgs, waitStatus *unix.WaitStatus) subcommands.ExitStatus {
 	// Start the new process and get its pid.
 	pid, err := c.Execute(conf, e)
 	if err != nil {
@@ -222,11 +243,7 @@ func (ex *Exec) exec(conf *config.Config, c *container.Container, e *control.Exe
 
 func (ex *Exec) execChildAndWait(waitStatus *unix.WaitStatus) subcommands.ExitStatus {
 	var args []string
-	for _, a := range os.Args[1:] {
-		if !strings.Contains(a, "detach") {
-			args = append(args, a)
-		}
-	}
+	var pidFileArg string
 
 	// The command needs to write a pid file so that execChildAndWait can tell
 	// when it has started. If no pid-file was provided, we should use a
@@ -239,7 +256,17 @@ func (ex *Exec) execChildAndWait(waitStatus *unix.WaitStatus) subcommands.ExitSt
 		}
 		defer os.RemoveAll(tmpDir)
 		pidFile = filepath.Join(tmpDir, "pid")
-		args = append(args, "--pid-file="+pidFile)
+		pidFileArg = "--pid-file=" + pidFile
+	}
+
+	for _, a := range os.Args[1:] {
+		if !strings.Contains(a, "detach") {
+			if a == ex.Name() && pidFileArg != "" {
+				args = append(args, a, pidFileArg)
+			} else {
+				args = append(args, a)
+			}
+		}
 	}
 
 	cmd := exec.Command(specutils.ExePath, args...)
@@ -313,7 +340,10 @@ func (ex *Exec) execChildAndWait(waitStatus *unix.WaitStatus) subcommands.ExitSt
 
 // parseArgs parses exec information from the command line or a JSON file
 // depending on whether the --process flag was used.
-func (ex *Exec) parseArgs(f *flag.FlagSet, p *specs.Process, enableRaw bool) (*control.ExecArgs, error) {
+func (ex *Exec) parseArgs(f *flag.FlagSet, p *specs.Process, enableRaw bool) (*controlapi.ExecArgs, error) {
+	if ex.execPath != "" && ex.execFD >= 0 {
+		return nil, fmt.Errorf("--exec-path and --exec-fd are mutually exclusive")
+	}
 	if ex.processPath == "" {
 		// Requires at least a container ID and command.
 		if f.NArg() < 2 {
@@ -321,6 +351,9 @@ func (ex *Exec) parseArgs(f *flag.FlagSet, p *specs.Process, enableRaw bool) (*c
 			return nil, fmt.Errorf("both a container-id and command are required")
 		}
 		return ex.argsFromCLI(p, f.Args()[1:], enableRaw)
+	}
+	if ex.execPath != "" {
+		return nil, fmt.Errorf("--exec-path cannot be used with --process, the process file already contains the program to execute")
 	}
 	// Requires only the container ID.
 	if f.NArg() != 1 {
@@ -331,15 +364,15 @@ func (ex *Exec) parseArgs(f *flag.FlagSet, p *specs.Process, enableRaw bool) (*c
 	return e, err
 }
 
-func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*control.ExecArgs, error) {
+func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*controlapi.ExecArgs, error) {
 	extraKGIDs := make([]auth.KGID, 0, len(p.User.AdditionalGids)+len(ex.extraKGIDs))
 	for _, kgid := range p.User.AdditionalGids {
 		extraKGIDs = append(extraKGIDs, auth.KGID(kgid))
 	}
 	for _, s := range ex.extraKGIDs {
-		kgid, err := strconv.Atoi(s)
+		kgid, err := strconv.ParseUint(s, 10, 32)
 		if err != nil {
-			util.Fatalf("parsing GID: %s, %v", s, err)
+			return nil, fmt.Errorf("parsing GID %q: %w", s, err)
 		}
 		extraKGIDs = append(extraKGIDs, auth.KGID(kgid))
 	}
@@ -366,7 +399,8 @@ func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*c
 		kgid = ex.user.kgid
 	}
 
-	return &control.ExecArgs{
+	return &controlapi.ExecArgs{
+		Filename:         ex.execPath,
 		Argv:             argv,
 		Envv:             envv,
 		WorkingDirectory: cwd,
@@ -376,10 +410,11 @@ func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*c
 		Capabilities:     caps,
 		StdioIsPty:       ex.consoleSocket != "" || console.StdioIsPty(),
 		NoNewPrivileges:  p.NoNewPrivileges,
+		SupportTTYs:      true,
 	}, nil
 }
 
-func (ex *Exec) argsFromProcessFile(specProc *specs.Process, enableRaw bool) (*control.ExecArgs, error) {
+func (ex *Exec) argsFromProcessFile(specProc *specs.Process, enableRaw bool) (*controlapi.ExecArgs, error) {
 	f, err := os.Open(ex.processPath)
 	if err != nil {
 		return nil, fmt.Errorf("error opening process file: %s, %v", ex.processPath, err)
@@ -410,7 +445,7 @@ func validateProcessSpec(p *specs.Process) error {
 
 // argsFromProcess performs all the non-IO conversion from the Process struct
 // to ExecArgs.
-func argsFromProcess(specProc *specs.Process, p *specs.Process, enableRaw bool) (*control.ExecArgs, error) {
+func argsFromProcess(specProc *specs.Process, p *specs.Process, enableRaw bool) (*controlapi.ExecArgs, error) {
 	// Create capabilities.
 	procCaps := p.Capabilities
 	if procCaps == nil {
@@ -433,7 +468,7 @@ func argsFromProcess(specProc *specs.Process, p *specs.Process, enableRaw bool) 
 		extraKGIDs = append(extraKGIDs, auth.KGID(GID))
 	}
 
-	return &control.ExecArgs{
+	return &controlapi.ExecArgs{
 		Argv:             p.Args,
 		Envv:             p.Env,
 		WorkingDirectory: p.Cwd,
@@ -443,6 +478,7 @@ func argsFromProcess(specProc *specs.Process, p *specs.Process, enableRaw bool) 
 		Capabilities:     caps,
 		StdioIsPty:       p.Terminal,
 		NoNewPrivileges:  p.NoNewPrivileges,
+		SupportTTYs:      true,
 	}, nil
 }
 
@@ -515,16 +551,16 @@ func (u *user) Get() any {
 // Set implements flag.Value.Set. Set(String()) should be idempotent.
 func (u *user) Set(s string) error {
 	parts := strings.SplitN(s, ":", 2)
-	kuid, err := strconv.Atoi(parts[0])
+	kuid, err := strconv.ParseUint(parts[0], 10, 32)
 	if err != nil {
-		return fmt.Errorf("couldn't parse UID: %s", parts[0])
+		return fmt.Errorf("parsing UID %q: %w", parts[0], err)
 	}
 	u.kuid = auth.KUID(kuid)
 	u.kuidSet = true
 	if len(parts) > 1 {
-		kgid, err := strconv.Atoi(parts[1])
+		kgid, err := strconv.ParseUint(parts[1], 10, 32)
 		if err != nil {
-			return fmt.Errorf("couldn't parse GID: %s", parts[1])
+			return fmt.Errorf("parsing GID %q: %w", parts[1], err)
 		}
 		u.kgid = auth.KGID(kgid)
 		u.kgidSet = true

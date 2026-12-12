@@ -17,7 +17,6 @@ package accel
 import (
 	"fmt"
 
-	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/gasket"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -27,7 +26,9 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/util"
+	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -43,19 +44,28 @@ type accelFD struct {
 	vfs.FileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
+	memmap.MappableNoTrackMappings
+	memmap.MappableNoHugepages
 
 	hostFD     int32
 	device     *accelDevice
 	queue      waiter.Queue
-	memmapFile accelFDMemmapFile
+	memmapFile fsutil.MmapNoInternalFile
+
+	// writable is true if this FD was opened with write access and is
+	// therefore counted in device.openWriteFDs. It is immutable after
+	// initialization.
+	writable bool
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *accelFD) Release(context.Context) {
 	fd.device.mu.Lock()
 	defer fd.device.mu.Unlock()
-	fd.device.openWriteFDs--
-	if fd.device.openWriteFDs == 0 {
+	if fd.writable {
+		fd.device.openWriteFDs--
+	}
+	if fd.writable && fd.device.openWriteFDs == 0 {
 		log.Infof("openWriteFDs is zero, unpinning all sentry memory mappings")
 		s := &fd.device.devAddrSet
 		seg := s.FirstSegment()
@@ -78,7 +88,8 @@ func (fd *accelFD) Release(context.Context) {
 		fd.device.owner = nil
 	}
 	fdnotifier.RemoveFD(fd.hostFD)
-	unix.Close(int(fd.hostFD))
+	fd.memmapFile.Closer = &fd.memmapFile
+	fd.memmapFile.MappableRelease() // eventually closes fd.hostFD
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -130,6 +141,7 @@ func (fd *accelFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, arg
 		gasket.GASKET_IOCTL_NUMBER_PAGE_TABLES, gasket.GASKET_IOCTL_PAGE_TABLE_SIZE,
 		gasket.GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE, gasket.GASKET_IOCTL_PARTITION_PAGE_TABLE,
 		gasket.GASKET_IOCTL_MAP_DMA_BUF:
+
 		return 0, linuxerr.ENOSYS
 	case gasket.GASKET_IOCTL_RESET:
 		return util.IOCTLInvoke[gasket.Ioctl, uint64](fd.hostFD, gasket.GASKET_IOCTL_RESET, args[2].Uint64())

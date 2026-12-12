@@ -5,7 +5,6 @@ package ipnlocal
 
 import (
 	"log"
-	"net/netip"
 	"runtime"
 	"time"
 
@@ -117,16 +116,13 @@ func (b *LocalBackend) probeLocks() {
 		dm.ProbeLocks()
 	}
 	if e, ok := sys.Engine.GetOK(); ok && e != nil {
-		e.PeerForIP(netip.Addr{}) // acquires e.mu and e.wgLock
+		e.ProbeLocks()
 	}
 	if nm, ok := sys.NetMon.GetOK(); ok && nm != nil {
 		nm.ProbeLocks()
 	}
 	if mc, ok := sys.MagicSock.GetOK(); ok && mc != nil {
 		mc.ProbeLocks()
-	}
-	if tun, ok := sys.Tun.GetOK(); ok && tun != nil {
-		tun.ProbeLocks()
 	}
 	if ht, ok := sys.HealthTracker.GetOK(); ok && ht != nil {
 		ht.ProbeLocks()

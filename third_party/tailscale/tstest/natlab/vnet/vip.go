@@ -21,12 +21,56 @@ var (
 	fakeSyslog            = newVIP("syslog.tailscale", 9)
 	fakeCloudInit         = newVIP("cloud-init.tailscale", 5) // serves cloud-init metadata/userdata per node
 	fakeFiles             = newVIP("files.tailscale", 6)      // serves binary files (tta, tailscale, tailscaled) to VMs
+	fakeACME              = newVIP("acme.example", 7)         // fake ACME CA for vmtests
+
+	// fakeSplitDNS is a second DNS server, distinct from fakeDNS, serving only
+	// splitDNSZone.
+	fakeSplitDNS = newVIP("split-dns", "4.11.4.12", "2411::412")
 
 	// FakeDualStackWeb is a dual-stack webserver VIP used by
 	// TestExitNodeV4Only to verify that traffic works through an
 	// IPv4-only exit node even when DNS returns both A and AAAA.
 	FakeDualStackWeb = newVIP("dualstack-web.example.com", "5.0.0.100", "2052::5:100")
 )
+
+// The zone served *only* by fakeSplitDNS, never by the default fakeDNS. An
+// answer of SplitDNSAddr for SplitDNSName therefore proves a split-DNS route to
+// fakeSplitDNS was honored; point a route for SplitDNSDomain at
+// [FakeSplitDNSIPv4] to verify that. Names are in DNS wire format, as the query
+// parser produces them: no trailing dot.
+const (
+	SplitDNSDomain = "split-dns.example"
+	SplitDNSName   = "internal." + SplitDNSDomain
+	SplitDNSAddr   = "10.99.1.1"
+
+	// SplitDNSBareName is a single label, for tests that need an
+	// upstream-only answer for a name no search domain has completed. Being
+	// outside SplitDNSDomain, it is reached by a resolver pointed at
+	// [FakeSplitDNSIPv4], not by a route for that domain.
+	SplitDNSBareName = "bare-upstream-only"
+	SplitDNSBareAddr = "10.99.1.2"
+
+	// SplitDNSRefusedName is answered REFUSED by fakeSplitDNS instead of with an
+	// address, for tests that need an upstream rcode rather than a resolution
+	// failure. Nothing in vnet serves DNS over TCP, and TCP to a DNS VIP is
+	// dropped rather than refused, so a forwarder that retries this rcode over
+	// TCP waits on an answer that never comes.
+	SplitDNSRefusedName = "refused." + SplitDNSDomain
+)
+
+// splitDNSZone holds the names served only by fakeSplitDNS.
+var splitDNSZone = map[string]netip.Addr{
+	SplitDNSName:     netip.MustParseAddr(SplitDNSAddr),
+	SplitDNSBareName: netip.MustParseAddr(SplitDNSBareAddr),
+}
+
+// FakeSplitDNSIPv4 returns the IPv4 address of the secondary (split-DNS) fake
+// DNS server. It answers only [SplitDNSName] and [SplitDNSBareName].
+func FakeSplitDNSIPv4() netip.Addr { return fakeSplitDNS.v4 }
+
+// FakeSplitDNSIPv6 returns the IPv6 address of the secondary (split-DNS) fake
+// DNS server.
+func FakeSplitDNSIPv6() netip.Addr { return fakeSplitDNS.v6 }
 
 type virtualIP struct {
 	name string // for DNS
@@ -47,6 +91,11 @@ const TestDriverPort = 8008
 
 // FakeDNSIPv4 returns the fake DNS IPv4 address.
 func FakeDNSIPv4() netip.Addr { return fakeDNS.v4 }
+
+// FakeLogCatcherIPv4 returns the IPv4 address of the fake log.tailscale.com,
+// which collects the tailscaled logs that [Server.NodeLogs] returns. It
+// accepts uploads over HTTPS on port 443 and over plain HTTP on port 80.
+func FakeLogCatcherIPv4() netip.Addr { return fakeLogCatcher.v4 }
 
 // FakeDNSIPv6 returns the fake DNS IPv6 address.
 func FakeDNSIPv6() netip.Addr { return fakeDNS.v6 }

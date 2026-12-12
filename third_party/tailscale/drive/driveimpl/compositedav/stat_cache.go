@@ -13,12 +13,24 @@ import (
 	"time"
 
 	"github.com/jellydator/ttlcache/v3"
+	"golang.org/x/text/unicode/norm"
 	"tailscale.com/drive/driveimpl/shared"
 )
 
 var (
 	notFound = newCacheEntry(http.StatusNotFound, nil)
 )
+
+// normalize converts the given path into a canonical form for use as a cache
+// key. In addition to path cleanup, it applies Unicode NFC normalization so
+// that canonically equivalent names (e.g. the NFC name on disk and the NFD
+// name requested by a macOS WebDAV client) share a single cache entry.
+// Without this, a depth 0 lookup for the NFD form of a name would miss the
+// entry cached from the NFC href in the parent directory's listing, and get
+// would wrongly infer that the file doesn't exist.
+func normalize(p string) string {
+	return norm.NFC.String(shared.Normalize(p))
+}
 
 // StatCache provides a cache for directory listings and file metadata.
 // Especially when used from the command-line, mapped WebDAV drives can
@@ -89,7 +101,7 @@ func (c *StatCache) get(name string, depth int) *cacheEntry {
 		return nil
 	}
 
-	name = shared.Normalize(name)
+	name = normalize(name)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -142,7 +154,7 @@ func (c *StatCache) set(name string, depth int, ce *cacheEntry) {
 		return
 	}
 
-	name = shared.Normalize(name)
+	name = normalize(name)
 
 	var self *cacheEntry
 	var children map[string]*cacheEntry
@@ -171,7 +183,7 @@ func (c *StatCache) set(name string, depth int, ce *cacheEntry) {
 					log.Printf("statcache.set child parse error: %s", err)
 					return
 				}
-				name = shared.Normalize(name)
+				name = normalize(name)
 				raw := marshalMultiStatus(response)
 				entry := newCacheEntry(ce.Status, raw)
 				if i == 0 {
@@ -204,9 +216,15 @@ func (c *StatCache) setLocked(name string, depth int, ce *cacheEntry) {
 		cache = ttlcache.New(
 			ttlcache.WithTTL[string, *cacheEntry](c.TTL),
 		)
-		go cache.Start()
 		c.cachesByDepthAndPath[depth] = cache
 	}
+	// Rather than running ttlcache's background cleanup goroutine (which
+	// would need to be started and stopped, and which races if Stop is
+	// called before Start runs), evict expired entries opportunistically
+	// on each write. Get already ignores expired entries, so this only
+	// bounds memory. DeleteExpired is cheap: it pops from the front of the
+	// expiration heap and stops at the first unexpired entry.
+	cache.DeleteExpired()
 	cache.Set(name, ce, ttlcache.DefaultTTL)
 }
 
@@ -221,15 +239,6 @@ func (c *StatCache) invalidate() {
 
 	for _, cache := range c.cachesByDepthAndPath {
 		cache.DeleteAll()
-	}
-}
-
-func (c *StatCache) stop() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	for _, cache := range c.cachesByDepthAndPath {
-		cache.Stop()
 	}
 }
 

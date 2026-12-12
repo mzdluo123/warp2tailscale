@@ -48,12 +48,12 @@
 //
 // Lock order:
 //
-//	kernel.CgroupRegistry.mu
-//		kernfs.filesystem.mu
-//		kernel.TaskSet.mu
-//	  	kernel.Task.mu
-//	    	cgroupfs.filesystem.tasksMu.
-//	      	cgroupfs.dir.OrderedChildren.mu
+//	kernfs.filesystem.mu
+//	kernel.TaskSet.mu
+//	  kernel.Task.mu
+//	    cgroupfs.filesystem.tasksMu
+//	      cgroupfs.dir.OrderedChildren.mu
+//	    kernel.CgroupRegistry.mu
 package cgroupfs
 
 import (
@@ -305,7 +305,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	//
 	// Note: we're guaranteed to have at least one requested controller, since
 	// no explicit controller name implies all controllers.
-	vfsfs, err := r.FindHierarchy(name, wantControllers)
+	vfsfs, err := r.FindHierarchy(ctx, name, wantControllers)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -390,7 +390,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	// Register controllers. The registry may be modified concurrently, so if we
 	// get an error, we raced with someone else who registered the same
 	// controllers first.
-	if err := r.Register(name, fs.kcontrollers, fs); err != nil {
+	if err := r.Register(ctx, name, fs.kcontrollers, fs); err != nil {
 		ctx.Infof("cgroupfs.FilesystemType.GetFilesystem: failed to register new hierarchy with controllers %v: %v", wantControllers, err)
 		rootD.DecRef(ctx)
 		fs.VFSFilesystem().DecRef(ctx)
@@ -428,8 +428,8 @@ func (fs *filesystem) prepareInitialCgroup(ctx context.Context, vfsObj *vfs.Virt
 
 	ownerCreds := auth.CredentialsFromContext(ctx).Fork()
 	if idata.InitialCgroup.SetOwner {
-		ownerCreds.EffectiveKUID = idata.InitialCgroup.UID
-		ownerCreds.EffectiveKGID = idata.InitialCgroup.GID
+		ownerCreds.FilesystemKUID = idata.InitialCgroup.UID
+		ownerCreds.FilesystemKGID = idata.InitialCgroup.GID
 	}
 	mode := defaultDirMode
 	if idata.InitialCgroup.SetMode {
@@ -468,9 +468,12 @@ func (fs *filesystem) Release(ctx context.Context) {
 	k := kernel.KernelFromContext(ctx)
 	r := k.CgroupRegistry()
 
+	// Remove registry entries for cgroups still owned by this filesystem.
+	fs.removeCgroupsFromRegistry(r)
+
 	if fs.hierarchyID != kernel.InvalidCgroupHierarchyID {
 		k.ReleaseCgroupHierarchy(fs.hierarchyID)
-		r.Unregister(fs.hierarchyID)
+		r.Unregister(ctx, fs.hierarchyID)
 	}
 
 	if fs.root != fs.effectiveRoot {
@@ -479,6 +482,27 @@ func (fs *filesystem) Release(ctx context.Context) {
 
 	fs.Filesystem.VFSFilesystem().VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 	fs.Filesystem.Release(ctx)
+}
+
+// removeCgroupsFromRegistry removes each cgroup in fs.root from the registry.
+func (fs *filesystem) removeCgroupsFromRegistry(r *kernel.CgroupRegistry) {
+	if fs.root == nil {
+		return
+	}
+	rootInode, ok := fs.root.Inode().(*cgroupInode)
+	if !ok {
+		return
+	}
+	var walk func(c *cgroupInode)
+	walk = func(c *cgroupInode) {
+		r.RemoveCgroup(c.id)
+		c.dir.forEachChildDir(func(child *dir) {
+			if child.cgi != nil {
+				walk(child.cgi)
+			}
+		})
+	}
+	walk(rootInode)
 }
 
 // MountOptions implements vfs.FilesystemImpl.MountOptions.
@@ -640,6 +664,13 @@ func (d *dir) RmDir(ctx context.Context, name string, child kernfs.Inode) error 
 	err := d.OrderedChildren.RmDir(ctx, name, child)
 	if err == nil {
 		d.InodeAttrs.DecLinks()
+		// Drop the registry entry created by newCgroupInode so the inode is
+		// not pinned for the lifetime of the sentry. Lock order mirrors the
+		// mkdir path (kernfs.filesystem.mu -> CgroupRegistry.mu, see
+		// newCgroupInode); CgroupRegistry.mu is a leaf here so no cycle is
+		// possible.
+		kernel.KernelFromContext(ctx).CgroupRegistry().RemoveCgroup(cgi.id)
+		d.fs.numCgroups.Add(^uint64(0))
 	}
 	return err
 }

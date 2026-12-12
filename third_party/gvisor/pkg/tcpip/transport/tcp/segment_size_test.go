@@ -13,7 +13,7 @@ import (
 
 func TestOutgoingPayloadSize(t *testing.T) {
 	makeSegment := func(s string) *segment {
-		seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData([]byte(s)))
+		seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData([]byte(s)), 0)
 		t.Cleanup(seg.DecRef)
 		return seg
 	}
@@ -62,7 +62,7 @@ func TestNextSegSkipsAcknowledgedAggregate(t *testing.T) {
 		}
 	})
 	appendData := func(start seqnum.Value, size int) *segment {
-		seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, size)))
+		seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, size)), 0)
 		seg.flags = header.TCPFlagAck
 		seg.sequenceNumber = start
 		s.writeList.PushBack(seg)
@@ -123,7 +123,7 @@ func TestRACKRepairOfPartiallySACKedAggregate(t *testing.T) {
 	s.rc.init(s, base)
 	s.cc = &bbrController{s: s}
 	s.writeList.set = make(map[*segment]struct{})
-	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)))
+	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)), 0)
 	seg.flags = header.TCPFlagAck
 	seg.sequenceNumber = base
 	seg.xmitCount = 1
@@ -163,7 +163,7 @@ func TestNextSegRepairsOnlyMissingBytes(t *testing.T) {
 	s.writeList.set = make(map[*segment]struct{})
 	s.SndNxt = base.Add(4 * mss)
 	s.FastRecovery.HighRxt = base - 1
-	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)))
+	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)), 0)
 	seg.sequenceNumber = base
 	seg.flags = header.TCPFlagAck
 	s.writeList.PushBack(seg)

@@ -19,7 +19,8 @@ import (
 	"fmt"
 
 	"github.com/google/subcommands"
-	"gvisor.dev/gvisor/pkg/sentry/control"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
@@ -27,7 +28,9 @@ import (
 )
 
 // WriteControl implements subcommands.Command for the "write-control" command.
-type WriteControl struct{}
+type WriteControl struct {
+	containerLoader
+}
 
 // Name implements subcommands.Command.Name.
 func (*WriteControl) Name() string {
@@ -44,34 +47,46 @@ func (*WriteControl) Usage() string {
 	return `write-control <container-id> <controller> <cgroup-path> <control-value-name> <data-to-write>
 
 Where "<container-id>" is the name for the instance of the container,
-"<controller>" is the name of an active cgroupv1 controller, <cgroup-path> is
-the path to the cgroup to write and <control-value-name> is the name of the
-control file to write.
+"<controller>" is the name of an active cgroup controller (used for cgroup v1
+hierarchies; ignored for cgroup v2 unified hierarchy), <cgroup-path> is the path
+to the cgroup to write and <control-value-name> is the name of the control file
+to write.
 
 EXAMPLE:
+       # cgroup v1:
        # runsc write-control <container-id> memory / memory.limit_in_bytes 536870912
+       # cgroup v2:
+       # runsc write-control <container-id> memory /subcgroup memory.max 524288000
+       # runsc write-control <container-id> memory /subcgroup memory.max max
 `
 }
 
 // SetFlags implements subcommands.Command.SetFlags.
 func (r *WriteControl) SetFlags(f *flag.FlagSet) {}
 
+// FetchSpec implements util.SubCommand.FetchSpec.
+func (r *WriteControl) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
+	c, err := r.loadContainer(conf, f, container.LoadOpts{SkipCheck: true, ReadOnly: true})
+	if err != nil {
+		return "", nil, fmt.Errorf("loading container: %w", err)
+	}
+	return c.ID, c.Spec, nil
+}
+
 // Execute implements subcommands.Command.Execute.
 func (r *WriteControl) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
-	if f.NArg() < 5 {
+	if f.NArg() != 5 {
 		f.Usage()
 		return subcommands.ExitUsageError
 	}
 
-	id := f.Arg(0)
 	conf := args[0].(*config.Config)
-
-	c, err := container.Load(conf.RootDir, container.FullID{ContainerID: id}, container.LoadOpts{SkipCheck: true})
+	c, err := r.loadContainer(conf, f, container.LoadOpts{SkipCheck: true, ReadOnly: true})
 	if err != nil {
-		util.Fatalf("loading sandbox: %v", err)
+		util.Fatalf("loading container: %v", err)
 	}
 
-	err = c.Sandbox.CgroupsWriteControlFile(control.CgroupControlFile{
+	err = c.Sandbox.CgroupsWriteControlFile(controlapi.CgroupControlFile{
 		Controller: f.Arg(1),
 		Path:       f.Arg(2),
 		Name:       f.Arg(3),

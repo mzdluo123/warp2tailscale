@@ -68,7 +68,14 @@ func (sample *deliverySnapshot) consider(seg *segment) {
 }
 
 type bbrController struct {
-	deliverySACK                        *SACKScoreboard
+	deliverySACK *SACKScoreboard
+	sackHint     *segment // last segment sampleSACK visited; validated before use
+	// Loss recovery (Linux BBRv1 bbr_set_cwnd_to_recover_or_restore): for
+	// one round after loss, send no more than is delivered, then grow by
+	// the delivered amount toward the model's window.
+	recovering, conserving              bool
+	recoveryStart                       tcpip.MonotonicTime
+	recoveryCwnd                        int
 	settings                            BBRSettings
 	tuning                              bbrTuning
 	feedback                            *bbrProfileFeedback // Used by conservative and aggressive senders.
@@ -136,9 +143,24 @@ func (b *bbrController) deliverySequence() seqnum.Value {
 // sampleSACK finds a transmission timestamp for newly reported bytes without
 // touching RACK's loss/reordering state. A partial GSO range shares the
 // original transmission's snapshot. Repeated ranges contribute no sample.
+//
+// A SACK block usually grows at its right edge while SndUna waits on a hole,
+// so walking from the head of the write list on every ACK costs a full window
+// of segments and scoreboard lookups (quadratic per round trip). The walk
+// resumes at the last segment it visited when that segment is still queued and
+// every byte of the block before it was already SACKed: segments before it
+// cannot hold newly reported bytes.
 func (b *bbrController) sampleSACK(block header.SACKBlock) (sample deliverySnapshot) {
 	board := b.deliveryBoard()
-	for seg := b.s.writeList.Front(); seg != nil && seg.xmitCount != 0 && seg.sequenceNumber.LessThan(block.End); seg = seg.Next() {
+	seg := b.s.writeList.Front()
+	if h := b.sackHint; h != nil && h.xmitCount != 0 {
+		if _, queued := b.s.writeList.set[h]; queued && (!block.Start.LessThan(h.sequenceNumber) ||
+			board.IsSACKED(header.SACKBlock{Start: block.Start, End: h.sequenceNumber})) {
+			seg = h
+		}
+	}
+	for ; seg != nil && seg.xmitCount != 0 && seg.sequenceNumber.LessThan(block.End); seg = seg.Next() {
+		b.sackHint = seg
 		if seg.xmitCount != 1 || !seg.delivery.valid {
 			continue
 		}
@@ -159,9 +181,23 @@ func (b *bbrController) sampleSACK(block header.SACKBlock) (sample deliverySnaps
 	return sample
 }
 
-func (b *bbrController) HandleLossDetected() { b.s.Ssthresh = max(4, b.s.SndCwnd) }
+// HandleLossDetected runs as fast recovery begins. Without RACK it starts
+// packet conservation (see recoverWindow). Ssthresh keeps the prior
+// window, which leaveRecovery restores (BBR does not reduce its model on loss).
+func (b *bbrController) HandleLossDetected() {
+	b.s.Ssthresh = max(4, b.s.SndCwnd)
+	// RACK senders already sampled SACKed delivery during recovery before
+	// non-RACK senders did, and at 5% random loss conservation cost them
+	// about 12% in the simulated path, so they keep the model window.
+	if !b.recovering && b.s.ep.tcpRecovery&tcpip.TCPRACKLossDetection == 0 {
+		b.recovering, b.conserving = true, true
+		b.recoveryStart = b.s.ep.stack.Clock().NowMonotonic()
+		b.recoveryCwnd = 0
+	}
+}
 func (b *bbrController) HandleRTOExpired() {
-	b.HandleLossDetected()
+	b.s.Ssthresh = max(4, b.s.SndCwnd)
+	b.recovering = false
 	if !b.settings.Quiet {
 		s := b.s
 		log.Printf("flow=%v cc=bbr event=rto rto_count=%d next_rto=%s delivered_bytes=%d bytes_in_flight=%d sacked_bytes=%d snd_wnd_bytes=%d",
@@ -169,8 +205,13 @@ func (b *bbrController) HandleRTOExpired() {
 			s.SndUna.Size(s.SndNxt), s.ep.scoreboard.Sacked(), s.SndWnd)
 	}
 }
-func (b *bbrController) PostRecovery()             {}
-func (b *bbrController) Update(int, time.Duration) {} // ack() samples delivery during recovery.
+func (b *bbrController) PostRecovery()                                  { b.recovering = false }
+func (b *bbrController) Update(int, time.Duration, tcpip.MonotonicTime) {} // ack() samples delivery during recovery.
+
+// HandleWindowRestart implements congestionControl.HandleWindowRestart. The
+// sender already clamped cwnd to the profile's restart window; the BBR model
+// is unchanged by idleness.
+func (b *bbrController) HandleWindowRestart() {}
 func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 	now := b.s.ep.stack.Clock().NowMonotonic()
 	previous := b.mode
@@ -262,6 +303,9 @@ func (b *bbrController) ack(n int, rtt time.Duration, snap *deliverySnapshot) {
 	case "PROBE_RTT":
 		b.s.SndCwnd = 4
 	}
+	if b.recovering && b.mode != "PROBE_RTT" {
+		b.recoverWindow(n, mss, target, snap)
+	}
 	rate := max(1., b.bw*gain)
 	if b.mode == "STARTUP" {
 		if b.tuning.conservative && !b.feedback.correctedOvershoot && rate < b.rate &&
@@ -317,6 +361,34 @@ func (b *bbrController) updateBandwidth(now tcpip.MonotonicTime, snap *deliveryS
 	b.peak[b.peakSlot] = max(b.peak[b.peakSlot], sample)
 	b.bw = max(b.bw, sample)
 	return measuredRound
+}
+
+// recoverWindow replaces the model window while fast recovery lasts. Without
+// it, SACK-driven delivery samples keep the window at the model's full target
+// (up to twice the BDP) throughout recovery, so a sender that already
+// overflowed the bottleneck queue keeps it full and retransmits far more.
+//
+// Conservation lasts one round: until a packet sent after recovery began is
+// delivered, cumulatively or selectively. SndUna would stay behind the holes
+// for at least another round trip.
+func (b *bbrController) recoverWindow(n, mss, target int, snap *deliverySnapshot) {
+	s := b.s
+	acked := (n + mss - 1) / mss
+	if b.conserving && snap != nil && snap.valid && b.recoveryStart.Before(snap.sent) {
+		b.conserving = false
+	}
+	inflight := s.Outstanding + acked
+	switch {
+	case b.recoveryCwnd == 0:
+		b.recoveryCwnd = inflight
+	case b.conserving:
+		b.recoveryCwnd = max(b.recoveryCwnd, inflight)
+	case b.mode == "STARTUP":
+		b.recoveryCwnd += acked
+	default:
+		b.recoveryCwnd = min(b.recoveryCwnd+acked, max(target, b.recoveryCwnd))
+	}
+	s.SndCwnd = max(4, min(b.recoveryCwnd, max(s.SndCwnd, 4)))
 }
 
 func (b *bbrController) targetWindow(bdp, extra float64, mss int) int {

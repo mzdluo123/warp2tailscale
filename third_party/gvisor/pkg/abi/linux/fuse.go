@@ -175,9 +175,10 @@ const (
 
 // Constants relevant to FUSE operations.
 const (
-	FUSE_NAME_MAX     = 1024
-	FUSE_PAGE_SIZE    = 4096
-	FUSE_DIRENT_ALIGN = 8
+	FUSE_NAME_MAX        = 1024
+	FUSE_PAGE_SIZE       = 4096
+	FUSE_DIRENT_ALIGN    = 8
+	FUSE_FSYNC_FDATASYNC = 1 << 0
 )
 
 // FUSEInitIn is the request sent by the kernel to the daemon,
@@ -923,6 +924,87 @@ func (r *FUSERmDirIn) SizeBytes() int {
 	return r.Name.SizeBytes()
 }
 
+// FUSEGetXattrHdr contains the static fields of FUSEGetXattrIn.
+//
+// +marshal
+type FUSEGetXattrHdr struct {
+	_    structs.HostLayout
+	Size uint32
+	_    uint32
+}
+
+// FUSEGetXattrIn contains the arguments for FUSE_GETXATTR.
+//
+// +marshal dynamic
+type FUSEGetXattrIn struct {
+	_    structs.HostLayout
+	Hdr  FUSEGetXattrHdr
+	Name CString
+}
+
+// MarshalBytes implements marshal.Marshallable.MarshalBytes.
+func (r *FUSEGetXattrIn) MarshalBytes(buf []byte) []byte {
+	buf = r.Hdr.MarshalBytes(buf)
+	return r.Name.MarshalBytes(buf)
+}
+
+// UnmarshalBytes implements marshal.Marshallable.UnmarshalBytes.
+func (r *FUSEGetXattrIn) UnmarshalBytes(buf []byte) []byte {
+	panic("Unimplemented, FUSEGetXattrIn is never unmarshalled")
+}
+
+// SizeBytes implements marshal.Marshallable.SizeBytes.
+func (r *FUSEGetXattrIn) SizeBytes() int {
+	return r.Hdr.SizeBytes() + r.Name.SizeBytes()
+}
+
+// FUSEGetXattrOut is the reply sent by the daemon to the kernel
+// for FUSE_GETXATTR and FUSE_LISTXATTR when the input size was 0.
+//
+// +marshal
+type FUSEGetXattrOut struct {
+	_    structs.HostLayout
+	Size uint32
+	_    uint32
+}
+
+// FUSESetXattrHdr contains the static fields of FUSESetXattrIn.
+//
+// +marshal
+type FUSESetXattrHdr struct {
+	_     structs.HostLayout
+	Size  uint32
+	Flags uint32
+}
+
+// FUSESetXattrIn contains the arguments for FUSE_SETXATTR.
+//
+// +marshal dynamic
+type FUSESetXattrIn struct {
+	_     structs.HostLayout
+	Hdr   FUSESetXattrHdr
+	Name  CString
+	Value []byte `hostlayout:"ignore"`
+}
+
+// MarshalBytes implements marshal.Marshallable.MarshalBytes.
+func (r *FUSESetXattrIn) MarshalBytes(buf []byte) []byte {
+	buf = r.Hdr.MarshalBytes(buf)
+	buf = r.Name.MarshalBytes(buf)
+	copy(buf, r.Value)
+	return buf[len(r.Value):]
+}
+
+// UnmarshalBytes implements marshal.Marshallable.UnmarshalBytes.
+func (r *FUSESetXattrIn) UnmarshalBytes(buf []byte) []byte {
+	panic("Unimplemented, FUSESetXattrIn is never unmarshalled")
+}
+
+// SizeBytes implements marshal.Marshallable.SizeBytes.
+func (r *FUSESetXattrIn) SizeBytes() int {
+	return r.Hdr.SizeBytes() + r.Name.SizeBytes() + len(r.Value)
+}
+
 // FUSEDirents is a list of Dirents received from the FUSE daemon server.
 // It is used for FUSE_READDIR.
 //
@@ -977,19 +1059,17 @@ func (r *FUSEDirents) MarshalBytes(buf []byte) []byte {
 
 // UnmarshalBytes deserializes FUSEDirents from the src buffer.
 func (r *FUSEDirents) UnmarshalBytes(src []byte) []byte {
-	for len(src) > (*FUSEDirentMeta)(nil).SizeBytes() {
-		// Its unclear how many dirents there are in src. Each dirent is dynamically
-		// sized and so we can't make assumptions about how many dirents we can allocate.
+	for len(src) >= (*FUSEDirentMeta)(nil).SizeBytes() {
+		var dirent FUSEDirent
+		rem := dirent.UnmarshalBytes(src)
+		if len(rem) == len(src) || len(dirent.Name) == 0 {
+			break
+		}
 		if r.Dirents == nil {
 			r.Dirents = make([]*FUSEDirent, 0)
 		}
-
-		// We have to allocate a struct for each dirent - there must be a better way
-		// to do this. Linux allocates 1 page to store all the dirents and then
-		// simply reads them from the page.
-		var dirent FUSEDirent
-		src = dirent.UnmarshalBytes(src)
 		r.Dirents = append(r.Dirents, &dirent)
+		src = rem
 	}
 	return src
 }
@@ -1021,12 +1101,18 @@ func (r *FUSEDirent) shiftNextDirent(buf []byte) []byte {
 
 // UnmarshalBytes implements marshal.Marshallable.UnmarshalBytes.
 func (r *FUSEDirent) UnmarshalBytes(src []byte) []byte {
+	if len(src) < (*FUSEDirentMeta)(nil).SizeBytes() {
+		return src
+	}
 	srcP := r.Meta.UnmarshalBytes(src)
 
-	if r.Meta.NameLen > FUSE_NAME_MAX || r.Meta.NameLen > uint32(len(srcP)) {
-		// The name is too long and therefore invalid. We don't
-		// need to unmarshal the name since it'll be thrown away.
-		return r.shiftNextDirent(src)
+	// Calculate the 8-byte aligned size of this directory entry record.
+	recLen := (r.Meta.SizeBytes() + int(r.Meta.NameLen) + (FUSE_DIRENT_ALIGN - 1)) & ^(FUSE_DIRENT_ALIGN - 1)
+	// If the name is invalid or if the record straddles the end of the source
+	// buffer (making it incomplete), return the buffer unconsumed. This leaves
+	// the offset at the start of this entry so it can be re-fetched whole.
+	if r.Meta.NameLen == 0 || r.Meta.NameLen > FUSE_NAME_MAX || recLen > len(src) {
+		return src
 	}
 
 	buf := make([]byte, r.Meta.NameLen)
@@ -1152,6 +1238,21 @@ type FUSEAccessIn struct {
 	Mask uint32
 	// padding
 	_ uint32
+}
+
+// FUSE_INT_REQ_BIT is set in the Unique field of a FUSE_INTERRUPT request (and
+// its reply) to distinguish it from ordinary requests, whose Unique values are
+// always even.
+const FUSE_INT_REQ_BIT FUSEOpID = 1
+
+// FUSEInterruptIn is the request sent by the kernel to the daemon to interrupt
+// a previously sent request.
+//
+// +marshal
+type FUSEInterruptIn struct {
+	_ structs.HostLayout
+	// Unique is the unique ID of the request to interrupt.
+	Unique FUSEOpID
 }
 
 // FUSEFallocateIn is the request sent by the kernel to the daemon to perform

@@ -103,8 +103,13 @@ func (fd *opathFD) RemoveXattr(ctx context.Context, name string) error {
 	return linuxerr.EBADF
 }
 
+// GetPosixACL implements FileDescriptionImpl.GetPosixACL.
+func (fd *opathFD) GetPosixACL(ctx context.Context, t ACLType) (*PosixACL, error) {
+	return nil, linuxerr.EBADF
+}
+
 // Sync implements FileDescriptionImpl.Sync.
-func (fd *opathFD) Sync(ctx context.Context) error {
+func (fd *opathFD) Sync(ctx context.Context, opts SyncOptions) error {
 	return linuxerr.EBADF
 }
 
@@ -155,7 +160,7 @@ func (vfs *VirtualFilesystem) openOPathFD(ctx context.Context, creds *auth.Crede
 		if err != nil {
 			return nil, err
 		}
-		if stat.Mode&linux.S_IFDIR == 0 {
+		if stat.Mode&linux.S_IFMT != linux.S_IFDIR {
 			return nil, linuxerr.ENOTDIR
 		}
 	}

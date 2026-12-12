@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -86,7 +87,11 @@ func (f *session) proxyAuthorization(ctx context.Context, header string) error {
 func (f *session) request(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := f.proxyAuthorization(ctx, r.Header.Get("Proxy-Authorization")); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		code := http.StatusBadRequest
+		if errors.Is(err, errBrutalBudget) {
+			code = http.StatusTooManyRequests
+		}
+		http.Error(w, err.Error(), code)
 		return
 	}
 	connect := r.Method == http.MethodConnect
@@ -96,20 +101,20 @@ func (f *session) request(w http.ResponseWriter, r *http.Request) {
 		var err error
 		port, err = strconv.ParseUint(p, 10, 16)
 		if err != nil || port == 0 {
-			http.Error(w, "invalid target port", 400)
+			http.Error(w, "invalid target port", http.StatusBadRequest)
 			return
 		}
 	} else if connect || strings.HasSuffix(r.URL.Host, ":") {
-		http.Error(w, "missing target port", 400)
+		http.Error(w, "missing target port", http.StatusBadRequest)
 		return
 	}
 	if host == "" || r.URL.User != nil || !connect && r.URL.Scheme != "http" {
-		http.Error(w, "expected an HTTP proxy target", 400)
+		http.Error(w, "expected an HTTP proxy target", http.StatusBadRequest)
 		return
 	}
 	c, dst, err := f.dial(ctx, target{host, uint16(port)}, f.DialTCP)
 	if err != nil {
-		http.Error(w, "upstream unavailable", 502)
+		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return
 	}
 	defer c.Close()

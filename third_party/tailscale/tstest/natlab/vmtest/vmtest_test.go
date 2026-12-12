@@ -6,6 +6,7 @@ package vmtest_test
 import (
 	"bytes"
 	"context"
+	"flag"
 	"fmt"
 	"net/netip"
 	"runtime"
@@ -17,6 +18,7 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/net/udprelay/status"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/tstest"
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/tstest/natlab/vmtest"
@@ -25,6 +27,16 @@ import (
 	"tailscale.com/types/netmap"
 	"tailscale.com/util/set"
 )
+
+var runSlowTests = flag.Bool("run-slow-tests", false, "run tests that are too slow for the default suite")
+
+// skipIfNotSlowTests skips the test unless --run-slow-tests is set.
+func skipIfNotSlowTests(t *testing.T) {
+	t.Helper()
+	if !*runSlowTests {
+		t.Skip("skipping slow test; set --run-slow-tests to run")
+	}
+}
 
 // skipIfNotMacOSArm64 skips the test when the host isn't a macOS arm64 host.
 // macOS VM tests require Apple Virtualization.framework via tailmac.
@@ -84,7 +96,29 @@ func TestSubnetRouterFreeBSD(t *testing.T) {
 	testSubnetRouterForOS(t, vmtest.FreeBSD150)
 }
 
-func testSubnetRouterForOS(t testing.TB, srOS vmtest.OSImage) {
+func TestSubnetRouterFedora(t *testing.T) {
+	testSubnetRouterForOS(t, vmtest.Fedora43)
+}
+
+// TestFedoraDNSDirect verifies that provisioning a Fedora node with
+// WithDNSMode(DNSDirect) — which masks systemd-resolved — makes tailscaled
+// select the "direct" DNS backend instead of the image default
+// ("systemd-resolved"). This is what lets one distro image cover multiple DNS
+// backends, so adding a distro isn't "basically equivalent" to the others.
+func TestFedoraDNSDirect(t *testing.T) {
+	env := vmtest.New(t)
+
+	net := env.AddNetwork("2.1.1.1", "192.168.1.1/24", vnet.EasyNAT)
+	node := env.AddNode("fedora", net,
+		vmtest.OS(vmtest.Fedora43),
+		vmtest.WithDNSMode(vmtest.DNSDirect))
+
+	env.Start()
+
+	env.AssertDNSBackend(node, "direct")
+}
+
+func testSubnetRouterForOS(t testing.TB, srOS vmtest.OSImageLinux) {
 	t.Helper()
 	env := vmtest.New(t)
 
@@ -107,6 +141,14 @@ func testSubnetRouterForOS(t testing.TB, srOS vmtest.OSImage) {
 
 	env.Start()
 
+	// Log which DNS backend the (Linux) subnet router selected. This is the
+	// whole point of testing multiple distros: they should exercise different
+	// DNS managers. Once we've confirmed the expected value per distro, this
+	// can become an AssertDNSBackend. FreeBSD has no Linux DNS gauge, so skip.
+	if srOS.GOOS() == "linux" {
+		t.Logf("subnet-router (%s) DNS backend: %s", srOS.Name, env.DNSBackend(sr))
+	}
+
 	approveStep.Begin()
 	env.ApproveRoutes(sr, "10.0.0.0/24")
 	approveStep.End(nil)
@@ -117,10 +159,23 @@ func testSubnetRouterForOS(t testing.TB, srOS vmtest.OSImage) {
 		httpStep.Fatalf("got %q", body)
 	}
 	httpStep.End(nil)
+
+	// FreeBSD routes subnets in netstack by default, so tailscaled must
+	// leave the host's pf alone: no kldload, no anchor refs, no rules.
+	if srOS.GOOS() == "freebsd" {
+		out, err := env.SSHExec(sr, "if kldstat -q -m pf; then pfctl -s nat; pfctl -a tailscale -s nat; else echo no-pf; fi 2>&1")
+		if err != nil {
+			t.Fatalf("checking pf on subnet router: %v\n%s", err, out)
+		}
+		if strings.Contains(out, "tailscale") || strings.Contains(out, "100.64.0.0/10") {
+			t.Fatalf("tailscaled touched pf in netstack mode:\n%s", out)
+		}
+		t.Logf("pf on subnet router: %s", strings.TrimSpace(out))
+	}
 }
 
 func TestSiteToSite(t *testing.T) {
-	testSiteToSite(t, vmtest.Ubuntu2404)
+	testSiteToSite(t, vmtest.Ubuntu2404, vmtest.Ubuntu2404)
 }
 
 // testSiteToSite runs a site-to-site subnet routing test with
@@ -135,7 +190,7 @@ func TestSiteToSite(t *testing.T) {
 // Both subnet routers are on Tailscale with --snat-subnet-routes=false.
 // The test sends HTTP from backend-a to backend-b through the subnet routers
 // and verifies that backend-b sees backend-a's LAN IP (not the subnet router's).
-func testSiteToSite(t *testing.T, srOS vmtest.OSImage) {
+func testSiteToSite(t *testing.T, srOS, backendOS vmtest.OSImageLinux) {
 	env := vmtest.New(t)
 
 	// WAN networks for each site (each behind NAT).
@@ -160,11 +215,11 @@ func testSiteToSite(t *testing.T, srOS vmtest.OSImage) {
 	// Backend servers on each site's LAN (not on Tailscale).
 	// Use Ubuntu so we can SSH in to add static routes.
 	backendA := env.AddNode("backend-a", lanA,
-		vmtest.OS(vmtest.Ubuntu2404),
+		vmtest.OS(backendOS),
 		vmtest.DontJoinTailnet(),
 		vmtest.WebServer(8080))
 	backendB := env.AddNode("backend-b", lanB,
-		vmtest.OS(vmtest.Ubuntu2404),
+		vmtest.OS(backendOS),
 		vmtest.DontJoinTailnet(),
 		vmtest.WebServer(8080))
 
@@ -820,6 +875,98 @@ func checkDiscoRotated(t *testing.T, env *vmtest.Env, a, b, pingFrom, pingTo *vm
 	return newDisco
 }
 
+// TestHomeDERPReportedAfterRelogin is a regression test for the bug where, after
+// an in-process control-client swap (an interactive login or profile switch),
+// magicsock's NetInfo de-dup cache (netInfoLast) survived the swap. Because the
+// post-relogin NetInfo was structurally identical (same PreferredDERP, same NAT
+// shape), it was suppressed as unchanged and never re-reported to the new
+// control session, so control never learned the node's home DERP and peers
+// couldn't reach it over DERP. See ipn/ipnlocal:
+// setControlClientLocked -> MagicConn().ResetNetInfoLast.
+//
+// The test brings a node up, records the home DERP region the test control
+// learned, re-logs the node in (new node identity, same control/network/NAT/
+// DERP), and asserts control re-learns the same non-zero home DERP for the new
+// identity. Without the fix this assertion times out at HomeDERP==0.
+func TestHomeDERPReportedAfterRelogin(t *testing.T) {
+	env := vmtest.New(t)
+	net := env.AddNetwork("2.1.1.1", "192.168.1.1/24", vnet.EasyNAT)
+	n := env.AddNode("node", net, vmtest.OS(vmtest.Gokrazy))
+
+	baseStep := env.AddStep("Record initial home DERP from control")
+	switchStep := env.AddStep("Re-login (logout + up)")
+	verifyStep := env.AddStep("Verify home DERP re-reported to control after relogin")
+
+	env.Start()
+
+	cs := env.ControlServer()
+
+	// Pin the home DERP region so the reported NetInfo (including PreferredDERP)
+	// is identical before and after the switch. natlab has two DERP regions with
+	// no latency differentiation, so the natural pick could differ across the
+	// switch; a changed PreferredDERP would NOT be de-duped and would mask the
+	// regression. The force persists on the long-lived magicsock.Conn across the
+	// in-process profile switch.
+	const region = 1
+	env.ForcePreferredDERP(n, region)
+
+	// Baseline: control learned the (forced) home DERP for the initial identity.
+	baseStep.Begin()
+	st := env.Status(n)
+	oldKey := st.Self.PublicKey
+	if err := tstest.WaitFor(30*time.Second, func() error {
+		cn := cs.Node(oldKey)
+		if cn == nil {
+			return fmt.Errorf("control has no node for initial key %v", oldKey.ShortString())
+		}
+		if cn.HomeDERP != region {
+			return fmt.Errorf("control home DERP for initial identity = %d, want %d", cn.HomeDERP, region)
+		}
+		return nil
+	}); err != nil {
+		baseStep.Fatal(err)
+	}
+	t.Logf("[node] initial: key=%s homeDERP=%d", oldKey.ShortString(), region)
+	baseStep.End(nil)
+
+	// Re-login on the same control/network/NAT/DERP. The new identity reports a
+	// structurally-identical NetInfo, which the buggy de-dup would have
+	// suppressed. (logout + up funnels through the same
+	// resetForProfileChangeLocked -> setControlClientLocked path as a
+	// localapi PUT /profiles/ switch.)
+	switchStep.Begin()
+	env.Relogin(n)
+	st2 := env.Status(n)
+	newKey := st2.Self.PublicKey
+	if newKey == oldKey {
+		switchStep.Fatalf("node key unchanged after relogin: %v", newKey.ShortString())
+	}
+	t.Logf("[node] after relogin: key=%s", newKey.ShortString())
+	switchStep.End(nil)
+
+	// Regression assertion: control must re-learn the same non-zero home DERP for
+	// the new identity. Times out at HomeDERP==0 without ResetNetInfoLast.
+	verifyStep.Begin()
+	if err := tstest.WaitFor(60*time.Second, func() error {
+		cn := cs.Node(newKey)
+		if cn == nil {
+			return fmt.Errorf("control has no node for new key %v yet", newKey.ShortString())
+		}
+		if cn.HomeDERP == 0 {
+			return fmt.Errorf("home DERP not re-reported after profile switch (HomeDERP=0)")
+		}
+		if cn.HomeDERP != region {
+			return fmt.Errorf("home DERP region changed across switch: was %d, now %d", region, cn.HomeDERP)
+		}
+		return nil
+	}); err != nil {
+		env.DumpStatus(n)
+		verifyStep.Fatal(err)
+	}
+	t.Logf("[node] home DERP %d re-reported to control after profile switch", region)
+	verifyStep.End(nil)
+}
+
 // TestMullvadExitNode verifies that a Tailscale client whose netmap contains
 // a plain-WireGuard exit node (the way Mullvad exit nodes are wired up by
 // the control plane) can route internet traffic through it, with the source
@@ -981,6 +1128,20 @@ func checkClientMetrics(t *testing.T, label string, metrics vmtest.ClientMetrics
 	}
 }
 
+// checkClientMetricsAtLeast verifies that each entry in want exists and has at
+// least the given value in metrics.
+func checkClientMetricsAtLeast(t *testing.T, label string, metrics vmtest.ClientMetrics, want map[string]int64) {
+	t.Helper()
+	for name, minValue := range want {
+		got, ok := metrics[name]
+		if !ok {
+			t.Errorf("%s: required metric %q not found", label, name)
+		} else if got.Value < minValue {
+			t.Errorf("%s: metric %q: %v < %v", label, name, got.Value, minValue)
+		}
+	}
+}
+
 // TestCachedNetmapAfterRestart verifies that two nodes with netmap
 // caching enabled (NodeAttrCacheNetworkMaps) can re-establish a direct
 // WireGuard tunnel after both are restarted while the control server is
@@ -994,10 +1155,10 @@ func TestCachedNetmapAfterRestart(t *testing.T) {
 
 	a := env.AddNode("a", aNet,
 		vmtest.OS(vmtest.Gokrazy),
-		tailcfg.NodeCapMap{tailcfg.NodeAttrCacheNetworkMaps: nil})
+		tailcfg.NodeCapMap{nodecap.CacheNetworkMaps: nil})
 	b := env.AddNode("b", bNet,
 		vmtest.OS(vmtest.Gokrazy),
-		tailcfg.NodeCapMap{tailcfg.NodeAttrCacheNetworkMaps: nil})
+		tailcfg.NodeCapMap{nodecap.CacheNetworkMaps: nil})
 
 	connectStep := env.AddStep("Establish initial TSMP tunnel")
 	cutControlStep := env.AddStep("Cut control server access")
@@ -1015,8 +1176,8 @@ func TestCachedNetmapAfterRestart(t *testing.T) {
 
 	cutControlStep.Begin()
 	// Both nodes lose connection to control
-	a.DropControlTraffic()
-	b.DropControlTraffic()
+	env.DropControlTraffic(a)
+	env.DropControlTraffic(b)
 	env.ControlServer().SetOnMapRequest(func(nk key.NodePublic) {
 		panic(fmt.Sprintf("got connection from %v", nk))
 	})
@@ -1064,9 +1225,18 @@ func TestCachedNetmapAfterRestart(t *testing.T) {
 //
 // The test has two modes, pinging from the offline node to the online node,
 // and pinging from the online node to the offline node.
+//
+// TODO(cmol): The online -> offline test is skipped for now (as of 2026-06-12).
+// The TSMP disco key exchange currently relies on disco ping messages being
+// sent. These will however not be sent if there is not endpoints on the online
+// node which is possible in the event where a node has registered but not
+// finished STUN.
 func TestDirectConnectionWithCachedNetmapOnOneNode(t *testing.T) {
 	for _, testPingFrom := range []string{"offline", "online"} {
 		t.Run(fmt.Sprintf("ping_from_%s", testPingFrom), func(t *testing.T) {
+			if testPingFrom == "online" {
+				t.Skip("https://github.com/tailscale/tailscale/issues/19843")
+			}
 			env := vmtest.New(t)
 
 			aNet := env.AddNetwork("1.0.0.1", "192.168.1.1/24", vnet.EasyNAT)
@@ -1075,10 +1245,10 @@ func TestDirectConnectionWithCachedNetmapOnOneNode(t *testing.T) {
 			// Node "a" is the offline peer, node "b" is the online peer.
 			a := env.AddNode("a", aNet,
 				vmtest.OS(vmtest.Gokrazy),
-				tailcfg.NodeCapMap{tailcfg.NodeAttrCacheNetworkMaps: nil})
+				tailcfg.NodeCapMap{nodecap.CacheNetworkMaps: nil})
 			b := env.AddNode("b", bNet,
 				vmtest.OS(vmtest.Gokrazy),
-				tailcfg.NodeCapMap{tailcfg.NodeAttrCacheNetworkMaps: nil})
+				tailcfg.NodeCapMap{nodecap.CacheNetworkMaps: nil})
 
 			pStr := "Ping a → b"
 			if testPingFrom == "online" {
@@ -1102,7 +1272,7 @@ func TestDirectConnectionWithCachedNetmapOnOneNode(t *testing.T) {
 			checkInitialMetrics.End(nil)
 
 			cutControlStep.Begin()
-			a.DropControlTraffic()
+			env.DropControlTraffic(a)
 			env.ControlServer().SetOnMapRequest(func(nk key.NodePublic) {
 				if env.ControlServer().Node(nk).Name == a.Name() {
 					panic(fmt.Sprintf("got connection from %v", a.Name()))
@@ -1127,18 +1297,18 @@ func TestDirectConnectionWithCachedNetmapOnOneNode(t *testing.T) {
 			tsmpPingStep.End(nil)
 
 			discoPingStep.Begin()
-			if err := env.PingExpect(pFrom, pTo, vmtest.PingRouteDirect, 90*time.Second); err != nil {
+			if _, err := env.PingExpect(pFrom, pTo, vmtest.PingRouteDirect, 90*time.Second); err != nil {
 				discoPingStep.Fatal(err)
 			}
 			// Ping back, mostly to give time for the metrics to be set.
-			if err := env.PingExpect(pTo, pFrom, vmtest.PingRouteDirect, 30*time.Second); err != nil {
+			if _, err := env.PingExpect(pTo, pFrom, vmtest.PingRouteDirect, 30*time.Second); err != nil {
 				discoPingStep.Fatal(err)
 			}
 			discoPingStep.End(nil)
 
 			// After: Verify that we recorded a direct contact on the disconnected node.
 			checkFinalMetrics.Begin()
-			checkClientMetrics(t, "Node A", env.ClientMetrics(a), map[string]int64{
+			checkClientMetricsAtLeast(t, "Node A", env.ClientMetrics(a), map[string]int64{
 				"magicsock_cached_peer_contact_direct": 1,
 			})
 			checkFinalMetrics.End(nil)
@@ -1151,7 +1321,12 @@ func TestDirectConnectionWithCachedNetmapOnOneNode(t *testing.T) {
 // WireGuard tunnel after both restarted while the control server is
 // unreachable. After restart one node must use only its on-disk cached
 // netmaps to re-connect and ping the other node.
+// TODO(cmol): The test is skipped for now (as of 2026-06-12). The TSMP disco
+// key exchange currently relies on disco ping messages being sent. These will
+// however not be sent if there is not endpoints on the online node which is
+// possible in the event where a node has registered but not finished STUN.
 func TestDirectConnectionWithCachedNetmapOnTwoNodes(t *testing.T) {
+	t.Skip("https://github.com/tailscale/tailscale/issues/19843")
 	env := vmtest.New(t)
 
 	aNet := env.AddNetwork("1.0.0.1", "192.168.1.1/24", vnet.EasyNAT)
@@ -1159,10 +1334,10 @@ func TestDirectConnectionWithCachedNetmapOnTwoNodes(t *testing.T) {
 
 	a := env.AddNode("a", aNet,
 		vmtest.OS(vmtest.Gokrazy),
-		tailcfg.NodeCapMap{tailcfg.NodeAttrCacheNetworkMaps: nil})
+		tailcfg.NodeCapMap{nodecap.CacheNetworkMaps: nil})
 	b := env.AddNode("b", bNet,
 		vmtest.OS(vmtest.Gokrazy),
-		tailcfg.NodeCapMap{tailcfg.NodeAttrCacheNetworkMaps: nil})
+		tailcfg.NodeCapMap{nodecap.CacheNetworkMaps: nil})
 
 	checkInitialMetrics := env.AddStep("Check initial client metrics")
 	cutControlStep := env.AddStep("Cut control server access")
@@ -1176,14 +1351,15 @@ func TestDirectConnectionWithCachedNetmapOnTwoNodes(t *testing.T) {
 	// Before: Verify that we have not recorded any cached contacts.
 	checkInitialMetrics.Begin()
 	checkClientMetrics(t, "Node A", env.ClientMetrics(a), map[string]int64{
-		"magicsock_cached_peer_contact_derp":   0,
-		"magicsock_cached_peer_contact_direct": 0,
+		"magicsock_cached_peer_contact_derp":          0,
+		"magicsock_cached_peer_contact_direct":        0,
+		"magicsock_tsmp_disco_key_advertisement_sent": 0,
 	})
 	checkInitialMetrics.End(nil)
 
 	cutControlStep.Begin()
-	a.DropControlTraffic()
-	b.DropControlTraffic()
+	env.DropControlTraffic(a)
+	env.DropControlTraffic(b)
 	env.ControlServer().SetOnMapRequest(func(nk key.NodePublic) {
 		nodeName := env.ControlServer().Node(nk).Name
 		if nodeName == a.Name() || nodeName == b.Name() {
@@ -1204,15 +1380,16 @@ func TestDirectConnectionWithCachedNetmapOnTwoNodes(t *testing.T) {
 	tsmpPingStep.End(nil)
 
 	discoPingStep.Begin()
-	if err := env.PingExpect(a, b, vmtest.PingRouteDirect, 30*time.Second); err != nil {
+	if _, err := env.PingExpect(a, b, vmtest.PingRouteDirect, 30*time.Second); err != nil {
 		discoPingStep.Fatal(err)
 	}
 	discoPingStep.End(nil)
 
 	// After: Verify that we recorded a direct contact on the disconnected node.
 	checkFinalMetrics.Begin()
-	checkClientMetrics(t, "Node A", env.ClientMetrics(a), map[string]int64{
-		"magicsock_cached_peer_contact_direct": 1,
+	checkClientMetricsAtLeast(t, "Node A", env.ClientMetrics(a), map[string]int64{
+		"magicsock_cached_peer_contact_direct":        1,
+		"magicsock_tsmp_disco_key_advertisement_sent": 1,
 	})
 	checkFinalMetrics.End(nil)
 }
@@ -1339,4 +1516,80 @@ func TestPeerRelay(t *testing.T) {
 	t.Logf("relay session VNI=%d %s <-> %s on UDP port %d",
 		session.VNI, session.Client1.ShortDisco, session.Client2.ShortDisco, *srv.UDPPort)
 	sessionsStep.End(nil)
+}
+
+// TestLinuxRoaming tests that a node can establish a direct connection, then
+// have one of its network interfaces disconnect, and then roam over to the
+// other interface and have a direct connection again. The roaming node has two
+// interfaces, one eth and one mobile, simulated by adding a 50ms latency to the
+// mobile link (not too far off of what to expect with LTE).
+func TestLinuxRoaming(t *testing.T) {
+	env := vmtest.New(t)
+
+	// Add two networks for the roaming node, one of them with a 50ms latency to
+	// push magicsock to select the faster path.
+	ethAddr := "1.0.0.1"
+	mobileAddr := "2.0.0.1"
+	roamingEth := env.AddNetwork(ethAddr, "192.168.1.0/24", vnet.EasyNAT)
+	roamingMobile := env.AddNetwork(mobileAddr, "10.0.0.0/24", vnet.EasyNAT)
+	roamingMobile.SetLatency(50 * time.Millisecond)
+
+	staticNet := env.AddNetwork("3.0.0.1", "192.168.2.0/24", vnet.EasyNAT)
+
+	roaming := env.AddNode("roaming", roamingEth, roamingMobile, vmtest.OS(vmtest.Ubuntu2404))
+	static := env.AddNode("static", staticNet, vmtest.OS(vmtest.Gokrazy))
+
+	stepPingEth := env.AddStep("Ping on eth")
+	stepDisconnect := env.AddStep("Disconnect eth")
+	stepPingMobile := env.AddStep("Ping on mobile")
+
+	env.Start()
+
+	// Run the test until the network converges onto the fast eth path.
+	// Run this in WaitFor to ensure that the endpoint we get back is the expected
+	// link, giving magicsock time to converge at the right interface.
+	stepPingEth.Begin()
+	if err := tstest.WaitFor(30*time.Second, func() error {
+		endpoint, err := env.PingExpect(static, roaming, vmtest.PingRouteDirect, 30*time.Second)
+		if err != nil {
+			return fmt.Errorf("did not get direct connection: %s", err)
+		}
+		ap, err := netip.ParseAddrPort(endpoint)
+		if err != nil {
+			return fmt.Errorf("unable to parse endpoint: %s", err)
+		}
+		if ap.Addr().String() != ethAddr {
+			return fmt.Errorf("wanted endpoint -%s got +%s", ethAddr, ap.Addr().String())
+		}
+		return nil
+	}); err != nil {
+		stepPingEth.Fatal(err)
+	}
+	stepPingEth.End(nil)
+
+	// "Disconnect" the ethernet from the node
+	stepDisconnect.Begin()
+	env.SetLinkUp(roaming, roamingEth, false)
+	stepDisconnect.End(nil)
+
+	roamingCtx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	if err := env.WaitForAgentConn(roamingCtx, roaming); err != nil {
+		cancel()
+		t.Fatalf("node did not come back up: %s", err.Error())
+	}
+	cancel()
+
+	stepPingMobile.Begin()
+	endpoint, err := env.PingExpect(static, roaming, vmtest.PingRouteDirect, 30*time.Second)
+	if err != nil {
+		stepPingMobile.Fatalf("did not get direct connection: %s", err)
+	}
+	ap, err := netip.ParseAddrPort(endpoint)
+	if err != nil {
+		stepPingMobile.Fatalf("unable to parse endpoint: %s", err)
+	}
+	if ap.Addr().String() != mobileAddr {
+		stepPingMobile.Fatalf("wanted endpoint -%s got +%s", mobileAddr, ap.Addr().String())
+	}
+	stepPingMobile.End(nil)
 }

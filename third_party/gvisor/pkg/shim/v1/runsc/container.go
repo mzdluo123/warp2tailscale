@@ -17,15 +17,39 @@ package runsc
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"sync"
 
+	"github.com/BurntSushi/toml"
+	cgroups "github.com/containerd/cgroups/v3"
+	cgroupsstats "github.com/containerd/cgroups/v3/cgroup1/stats"
+	cgroupsv2stats "github.com/containerd/cgroups/v3/cgroup2/stats"
 	"github.com/containerd/console"
-	"github.com/containerd/containerd/runtime/v2/task"
+	task "github.com/containerd/containerd/api/runtime/task/v2"
+	types "github.com/containerd/containerd/api/types"
+	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/containerd/v2/pkg/stdio"
 	"github.com/containerd/errdefs"
+	errgrpc "github.com/containerd/errdefs/pkg/errgrpc"
+	runc "github.com/containerd/go-runc"
 	"github.com/containerd/log"
+	typeurl "github.com/containerd/typeurl/v2"
+	"github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/types/known/anypb"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/shim/v1/extension"
 	"gvisor.dev/gvisor/pkg/shim/v1/proc"
+	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
+	"gvisor.dev/gvisor/pkg/shim/v1/runtimeoptions"
 )
+
+// CgroupMode is the cgroups mode that is being used by the container.
+// Accepts values from the containerd cgroups package.
+// Legacy for cgroups v1 and Unified for cgroups v2.
+type CgroupMode int
 
 // Container for operating on a runsc container and its processes
 type Container struct {
@@ -44,6 +68,163 @@ type Container struct {
 	//
 	// +checklocks:mu
 	processes map[string]extension.Process
+
+	// cgroup is the cgroups mode that is being used by the container.
+	cgroup CgroupMode
+}
+
+// ContainerConfig contains configuration for creating a container.
+type ContainerConfig struct {
+	ID                 string
+	Bundle             string
+	Rootfs             []*types.Mount
+	Options            *anypb.Any
+	Terminal           bool
+	Stdin              string
+	Stdout             string
+	Stderr             string
+	FSRestoreImagePath string
+	FSRestoreDirect    bool
+}
+
+// NewContainer returns a new runsc container
+func NewContainer(ctx context.Context, platform stdio.Platform, conf *ContainerConfig) (*Container, error) {
+	ns, err := namespaces.NamespaceRequired(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("create namespace: %w", err)
+	}
+	var opts Options
+	if conf.Options != nil {
+		runtimeOptions := &runtimeoptions.Options{}
+		if err := typeurl.UnmarshalTo(conf.Options, runtimeOptions); err != nil {
+			return nil, fmt.Errorf("unmarshal runtime options: %w", err)
+		}
+
+		path := runtimeOptions.GetConfigPath()
+		if path != "" {
+			// Read runsc options from the config file.
+			if _, err = toml.DecodeFile(path, &opts); err != nil {
+				return nil, fmt.Errorf("decode config file %q: %w", path, err)
+			}
+		}
+	}
+
+	if len(opts.LogLevel) != 0 {
+		lvl, err := logrus.ParseLevel(opts.LogLevel)
+		if err != nil {
+			return nil, err
+		}
+		logrus.SetLevel(lvl)
+	}
+	if len(opts.LogPath) != 0 {
+		logPath := runsccmd.FormatShimLogPath(opts.LogPath, conf.ID)
+		if err := os.MkdirAll(filepath.Dir(logPath), 0777); err != nil {
+			return nil, fmt.Errorf("failed to create log dir: %w", err)
+		}
+		logFile, err := os.Create(logPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create log file: %w", err)
+		}
+		std := logrus.StandardLogger()
+		std.SetOutput(io.MultiWriter(std.Out, logFile))
+
+		log.L.Debugf("Create runsc container")
+		log.L.Debugf("***************************")
+		log.L.Debugf("Args: %s", os.Args)
+		log.L.Debugf("PID: %d", os.Getpid())
+		log.L.Debugf("ID: %s", conf.ID)
+		log.L.Debugf("Options: %+v", opts)
+		log.L.Debugf("Bundle: %s", conf.Bundle)
+		log.L.Debugf("Terminal: %t", conf.Terminal)
+		log.L.Debugf("stdin: %s", conf.Stdin)
+		log.L.Debugf("stdout: %s", conf.Stdout)
+		log.L.Debugf("stderr: %s", conf.Stderr)
+		log.L.Debugf("***************************")
+		if log.L.Logger.IsLevelEnabled(logrus.DebugLevel) {
+			setDebugSigHandler()
+		}
+	}
+
+	// Save state before any action is taken to ensure Cleanup() will have all
+	// the information it needs to undo the operations.
+	st := State{
+		Rootfs:  filepath.Join(conf.Bundle, "rootfs"),
+		Options: opts,
+	}
+	if err := st.Save(conf.Bundle); err != nil {
+		return nil, err
+	}
+
+	if err := os.Mkdir(st.Rootfs, 0711); err != nil && !os.IsExist(err) {
+		return nil, err
+	}
+
+	// Convert from types.Mount to proc.Mount.
+	var mounts []proc.Mount
+	for _, m := range conf.Rootfs {
+		mounts = append(mounts, proc.Mount{
+			Type:    m.Type,
+			Source:  m.Source,
+			Target:  m.Target,
+			Options: m.Options,
+		})
+	}
+
+	// Cleans up all mounts in case of failure.
+	cu := cleanup.Make(func() {
+		if err := mount.UnmountAll(st.Rootfs, 0); err != nil {
+			log.L.Warningf("failed to cleanup rootfs mount: %v", err)
+		}
+	})
+
+	defer cu.Clean()
+	for _, rm := range mounts {
+		m := &mount.Mount{
+			Type:    rm.Type,
+			Source:  rm.Source,
+			Options: rm.Options,
+		}
+		if err := m.Mount(st.Rootfs); err != nil {
+			return nil, fmt.Errorf("failed to mount rootfs component %v: %w", m, err)
+		}
+	}
+
+	config := &proc.CreateConfig{
+		ID:                 conf.ID,
+		Bundle:             conf.Bundle,
+		Runtime:            opts.BinaryName,
+		Rootfs:             mounts,
+		Terminal:           conf.Terminal,
+		Stdin:              conf.Stdin,
+		Stdout:             conf.Stdout,
+		Stderr:             conf.Stderr,
+		FSRestoreImagePath: conf.FSRestoreImagePath,
+		FSRestoreDirect:    conf.FSRestoreDirect,
+	}
+
+	process, err := newInit(filepath.Join(conf.Bundle, "work"), ns, platform, config, &opts, st.Rootfs)
+	if err != nil {
+		return nil, err
+	}
+	if err := process.Create(ctx, config); err != nil {
+		return nil, err
+	}
+	// Set up cgroup mode.
+	cgroupMode := CgroupMode(cgroups.Legacy)
+	if opts.RunscConfig["systemd-cgroup"] == "true" {
+		cgroupMode = CgroupMode(cgroups.Unified)
+	}
+
+	// Success
+	cu.Release()
+	c := Container{
+		ID:        conf.ID,
+		Bundle:    conf.Bundle,
+		task:      process,
+		cgroup:    cgroupMode,
+		processes: make(map[string]extension.Process),
+	}
+	return &c, nil
 }
 
 // Pid of the main process of a container
@@ -179,7 +360,9 @@ func (c *Container) Pause(ctx context.Context, r *task.PauseRequest) error {
 		log.L.Debugf("Pause error, id: %s: container not created", r.ID)
 		return fmt.Errorf("container must be created")
 	}
-	return c.task.Runtime().Pause(ctx, r.ID)
+	return c.task.RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
+		return runtime.Pause(ctx, r.ID)
+	})
 }
 
 // Resume the container.
@@ -188,7 +371,9 @@ func (c *Container) Resume(ctx context.Context, r *task.ResumeRequest) error {
 		log.L.Debugf("Resume error, id: %s: container not created", r.ID)
 		return fmt.Errorf("container must be created")
 	}
-	return c.task.Runtime().Resume(ctx, r.ID)
+	return c.task.RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
+		return runtime.Resume(ctx, r.ID)
+	})
 }
 
 // Kill a process with the provided signal
@@ -215,6 +400,18 @@ func (c *Container) CloseIO(ctx context.Context, r *task.CloseIORequest) error {
 	return nil
 }
 
+// Update applies cgroup resource limits for the init task.
+func (c *Container) Update(ctx context.Context, r *task.UpdateTaskRequest) error {
+	if r.Resources == nil {
+		return fmt.Errorf("resources are required: %w", errdefs.ErrInvalidArgument)
+	}
+	p, err := c.Process("")
+	if err != nil {
+		return err
+	}
+	return p.(*proc.Init).Update(ctx, r.Resources)
+}
+
 // Restore a process in the container.
 func (c *Container) Restore(ctx context.Context, r *extension.RestoreRequest) (extension.Process, error) {
 	p, err := c.Process(r.Start.ExecID)
@@ -227,4 +424,125 @@ func (c *Container) Restore(ctx context.Context, r *extension.RestoreRequest) (e
 	// TODO: Set the cgroup and oom notifications on restore.
 	// https://github.com/google/gvisor-containerd-shim/issues/58
 	return p, nil
+}
+
+// CheckpointSandbox checkpoints the sandbox.
+func (c *Container) CheckpointSandbox(ctx context.Context, opts *runsccmd.CheckpointOpts) error {
+	p, err := c.Process("")
+	if err != nil {
+		return err
+	}
+	return p.(*proc.Init).CheckpointSandbox(ctx, opts)
+}
+
+// Stats returns the stats for the container.
+func (c *Container) Stats(ctx context.Context) (*task.StatsResponse, error) {
+	p, err := c.Process("")
+	if err != nil {
+		return nil, errgrpc.ToGRPC(err)
+	}
+	stats, err := p.(*proc.Init).Stats(ctx, c.ID)
+	if err != nil {
+		log.L.Debugf("Stats error, id: %s: %v", c.ID, err)
+		return nil, err
+	}
+	switch c.cgroup {
+	case CgroupMode(cgroups.Legacy):
+		return c.getV1Stats(stats)
+	case CgroupMode(cgroups.Unified):
+		return c.getV2Stats(stats)
+	default:
+		return nil, errdefs.ErrInvalidArgument
+	}
+}
+
+func (c *Container) getV1Stats(stats *runc.Stats) (*task.StatsResponse, error) {
+	metrics := &cgroupsstats.Metrics{
+		CPU: &cgroupsstats.CPUStat{
+			Usage: &cgroupsstats.CPUUsage{
+				Total:  stats.Cpu.Usage.Total,
+				Kernel: stats.Cpu.Usage.Kernel,
+				User:   stats.Cpu.Usage.User,
+				PerCPU: stats.Cpu.Usage.Percpu,
+			},
+			Throttling: &cgroupsstats.Throttle{
+				Periods:          stats.Cpu.Throttling.Periods,
+				ThrottledPeriods: stats.Cpu.Throttling.ThrottledPeriods,
+				ThrottledTime:    stats.Cpu.Throttling.ThrottledTime,
+			},
+		},
+		Memory: &cgroupsstats.MemoryStat{
+			Cache: stats.Memory.Cache,
+			Usage: &cgroupsstats.MemoryEntry{
+				Limit:   stats.Memory.Usage.Limit,
+				Usage:   stats.Memory.Usage.Usage,
+				Max:     stats.Memory.Usage.Max,
+				Failcnt: stats.Memory.Usage.Failcnt,
+			},
+			Swap: &cgroupsstats.MemoryEntry{
+				Limit:   stats.Memory.Swap.Limit,
+				Usage:   stats.Memory.Swap.Usage,
+				Max:     stats.Memory.Swap.Max,
+				Failcnt: stats.Memory.Swap.Failcnt,
+			},
+			Kernel: &cgroupsstats.MemoryEntry{
+				Limit:   stats.Memory.Kernel.Limit,
+				Usage:   stats.Memory.Kernel.Usage,
+				Max:     stats.Memory.Kernel.Max,
+				Failcnt: stats.Memory.Kernel.Failcnt,
+			},
+			KernelTCP: &cgroupsstats.MemoryEntry{
+				Limit:   stats.Memory.KernelTCP.Limit,
+				Usage:   stats.Memory.KernelTCP.Usage,
+				Max:     stats.Memory.KernelTCP.Max,
+				Failcnt: stats.Memory.KernelTCP.Failcnt,
+			},
+		},
+		Pids: &cgroupsstats.PidsStat{
+			Current: stats.Pids.Current,
+			Limit:   stats.Pids.Limit,
+		},
+	}
+	data, err := typeurl.MarshalAnyToProto(metrics)
+	if err != nil {
+		log.L.Debugf("Stats error v1, id: %s: %v", c.ID, err)
+		return nil, err
+	}
+	return &task.StatsResponse{
+		Stats: data,
+	}, nil
+}
+
+func (c *Container) getV2Stats(stats *runc.Stats) (*task.StatsResponse, error) {
+	metrics := &cgroupsv2stats.Metrics{
+		// The CGroup V2 stats are in microseconds instead of nanoseconds so divide by 1000
+		CPU: &cgroupsv2stats.CPUStat{
+			UsageUsec:     stats.Cpu.Usage.Total / 1000,
+			UserUsec:      stats.Cpu.Usage.User / 1000,
+			SystemUsec:    stats.Cpu.Usage.Kernel / 1000,
+			NrPeriods:     stats.Cpu.Throttling.Periods,
+			NrThrottled:   stats.Cpu.Throttling.ThrottledPeriods,
+			ThrottledUsec: stats.Cpu.Throttling.ThrottledTime / 1000,
+		},
+		Memory: &cgroupsv2stats.MemoryStat{
+			Usage:      stats.Memory.Usage.Usage,
+			UsageLimit: stats.Memory.Usage.Limit,
+			SwapUsage:  stats.Memory.Swap.Usage,
+			SwapLimit:  stats.Memory.Swap.Limit,
+			Slab:       stats.Memory.Kernel.Usage,
+			File:       stats.Memory.Cache,
+		},
+		Pids: &cgroupsv2stats.PidsStat{
+			Current: stats.Pids.Current,
+			Limit:   stats.Pids.Limit,
+		},
+	}
+	data, err := typeurl.MarshalAnyToProto(metrics)
+	if err != nil {
+		log.L.Debugf("Stats error v2, id: %s: %v", c.ID, err)
+		return nil, err
+	}
+	return &task.StatsResponse{
+		Stats: data,
+	}, nil
 }

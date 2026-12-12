@@ -112,11 +112,6 @@ func TestWritePacketDatagramFraming(t *testing.T) {
 			calls := 0
 			c := &Conn{str: &mockStream{sendDatagram: func(prefix, payload []byte) error {
 				calls++
-				if len(tc.packet) == 0 {
-					require.Empty(t, prefix)
-					require.Empty(t, payload)
-					return nil
-				}
 				require.Equal(t, []byte{0}, prefix)
 				require.Len(t, payload, len(tc.packet))
 				require.Same(t, &tc.packet[0], &payload[0])
@@ -129,7 +124,12 @@ func TestWritePacketDatagramFraming(t *testing.T) {
 			icmp, err := c.WritePacket(tc.packet)
 			require.NoError(t, err)
 			require.Nil(t, icmp)
-			require.Equal(t, 1, calls)
+			if len(tc.packet) == 0 {
+				// Empty packets are dropped rather than sent without a Context ID.
+				require.Zero(t, calls)
+			} else {
+				require.Equal(t, 1, calls)
+			}
 		})
 	}
 }
@@ -318,7 +318,7 @@ func TestSendingDatagrams(t *testing.T) {
 	t.Run("invalid IP version", func(t *testing.T) {
 		data := make([]byte, 20)
 		data[0] = 5 << 4 // IPv5
-		err := preparePacket(data)
+		err := validateOutgoingPacket(data)
 		require.ErrorContains(t, err, "connect-ip: unknown IP versions: 5")
 	})
 
@@ -330,13 +330,59 @@ func TestSendingDatagrams(t *testing.T) {
 			Checksum: 89,
 		}).Marshal()
 		require.NoError(t, err)
-		err = preparePacket(data[:ipv4.HeaderLen-1])
+		err = validateOutgoingPacket(data[:ipv4.HeaderLen-1])
 		require.ErrorContains(t, err, "connect-ip: IPv4 packet too short")
 	})
 
 	t.Run("IPv6 packet too short", func(t *testing.T) {
-		err := preparePacket(ipv6Header[:ipv6.HeaderLen-1])
+		err := validateOutgoingPacket(ipv6Header[:ipv6.HeaderLen-1])
 		require.ErrorContains(t, err, "connect-ip: IPv6 packet too short")
+	})
+
+	t.Run("empty packet", func(t *testing.T) {
+		require.ErrorContains(t, validateOutgoingPacket(nil), "connect-ip: empty packet")
+	})
+
+	t.Run("packet buffer sends in place", func(t *testing.T) {
+		packet, err := (&ipv4.Header{
+			Version:  4,
+			Len:      20,
+			TTL:      64,
+			Src:      net.IPv4(1, 2, 3, 4),
+			Dst:      net.IPv4(5, 6, 7, 8),
+			Protocol: 17,
+		}).Marshal()
+		require.NoError(t, err)
+
+		for _, headroom := range []int{0, len(contextIDZero), 4} {
+			buf := make([]byte, headroom+len(packet)+3)
+			copy(buf[headroom:], packet)
+			var calls int
+			conn := &Conn{str: &mockStream{sendDatagram: func(prefix, payload []byte) error {
+				calls++
+				require.Equal(t, contextIDZero, prefix)
+				require.Len(t, payload, len(packet))
+				require.Equal(t, byte(63), payload[8])
+				require.Same(t, &buf[headroom], &payload[0])
+				return nil
+			}}}
+			icmp, err := conn.WritePacketBuffer(buf, headroom, len(packet))
+			require.NoError(t, err)
+			require.Nil(t, icmp)
+			require.Equal(t, 1, calls)
+		}
+	})
+
+	t.Run("packet buffer bounds", func(t *testing.T) {
+		conn := &Conn{str: &mockStream{sendDatagram: func([]byte, []byte) error {
+			t.Fatal("unexpected datagram")
+			return nil
+		}}}
+		buf := make([]byte, 20)
+		for _, bounds := range [][2]int{{-1, 1}, {0, -1}, {1, 20}} {
+			_, err := conn.WritePacketBuffer(buf, bounds[0], bounds[1])
+			require.ErrorContains(t, err, "connect-ip: invalid packet bounds")
+		}
 	})
 }
 

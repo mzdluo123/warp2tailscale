@@ -1,0 +1,455 @@
+diff --git a/net/tstun/exit_copy_test.go b/net/tstun/exit_copy_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d1227ca99583bc2426b136cdb303aafd0734687
+--- /dev/null
++++ b/net/tstun/exit_copy_test.go
+@@ -0,0 +1,220 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++//go:build !ts_omit_netstack
++
++package tstun
++
++import (
++	"bytes"
++	"encoding/binary"
++	"fmt"
++	"net/netip"
++	"sync/atomic"
++	"testing"
++
++	"github.com/tailscale/wireguard-go/tun"
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"tailscale.com/net/packet"
++	"tailscale.com/types/ipproto"
++	"tailscale.com/util/eventbus/eventbustest"
++)
++
++// setInjectionQueueDepth replaces w's unused injection queue channel with one
++// of the given depth, for tests written against a particular queue depth.
++func setInjectionQueueDepth(w *Wrapper, depth int) {
++	if len(w.injectionQueue.ch) != 0 {
++		panic("injection queue in use")
++	}
++	w.injectionQueue.ch = make(chan tunInjectedRead, depth)
++}
++
++func injectedTCP(b testing.TB, ipv6 bool, segments int) (*stack.PacketBuffer, []byte, int) {
++	b.Helper()
++	var h packet.Header = &packet.IP4Header{IPProto: ipproto.TCP, Src: netip.MustParseAddr("192.0.2.1"), Dst: netip.MustParseAddr("192.0.2.2")}
++	gso := stack.GSOTCPv4
++	if ipv6 {
++		h = &packet.IP6Header{IPProto: ipproto.TCP, Src: netip.MustParseAddr("2001:db8::1"), Dst: netip.MustParseAddr("2001:db8::2")}
++		gso = stack.GSOTCPv6
++	}
++	tcp := make([]byte, 20+segments*1200)
++	tcp[12], tcp[13] = 0x50, 0x10 // 20-byte TCP header and ACK.
++	binary.BigEndian.PutUint32(tcp[4:8], 123)
++	for i := 20; i < len(tcp); i++ {
++		tcp[i] = byte(i % 251)
++	}
++	raw := packet.Generate(h, tcp)
++	payload := raw[h.Len()+20:]
++	var views buffer.Buffer
++	// Deliberately cross both packet and MSS boundaries in the view list.
++	for len(payload) != 0 {
++		n := min(631, len(payload))
++		views.Append(buffer.NewViewWithData(payload[:n]))
++		payload = payload[n:]
++	}
++	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: h.Len() + 20 + 32, Payload: views})
++	copy(pkt.TransportHeader().Push(20), tcp[:20])
++	copy(pkt.NetworkHeader().Push(h.Len()), raw[:h.Len()])
++	copy(pkt.LinkHeader().Push(4), []byte{1, 2, 3, 4}) // not part of the IP packet
++	if segments > 1 {
++		pkt.GSOOptions = stack.GSO{Type: gso, L3HdrLen: uint16(h.Len()), CsumOffset: 16, MSS: 1200}
++	}
++	return pkt, raw, h.Len()
++}
++
++func TestInjectedScatterPacket(t *testing.T) {
++	for _, ipv6 := range []bool{false, true} {
++		for _, segments := range []int{1, 3} {
++			t.Run(fmt.Sprintf("IPv6_%t/segments_%d", ipv6, segments), func(t *testing.T) {
++				pkt, raw, ipLen := injectedTCP(t, ipv6, segments)
++				const spacing = tun.ReadPacketSpacing
++				slab := bytes.Repeat([]byte{0xcc}, (segments+1)*spacing+segments*len(raw))
++				packets := make([]tun.ReadPacket, segments)
++				var w Wrapper
++				w.disableFilter = true
++				n, err := w.injectedRead(tunInjectedRead{packet: pkt}, slab, packets, spacing)
++				if err != nil || n != segments {
++					t.Fatalf("injectedRead: %d segments, %v", n, err)
++				}
++				if !bytes.Equal(slab[:spacing], bytes.Repeat([]byte{0xcc}, spacing)) {
++					t.Fatal("wrote into leading spacing")
++				}
++				for i, meta := range packets[:n] {
++					if meta.Size != ipLen+20+1200 {
++						t.Fatalf("segment %d: wrong size %d", i, meta.Size)
++					}
++					got := slab[meta.Offset : meta.Offset+meta.Size]
++					if segments == 1 {
++						if !bytes.Equal(got, raw) {
++							t.Fatal("non-GSO packet changed")
++						}
++						continue
++					}
++					var p packet.Parsed
++					p.Decode(got)
++					if p.IPProto != ipproto.TCP || binary.BigEndian.Uint32(got[ipLen+4:]) != uint32(123+i*1200) ||
++						!bytes.Equal(p.Payload(), raw[ipLen+20+i*1200:ipLen+20+(i+1)*1200]) {
++						t.Fatalf("segment %d: wrong TCP sequence or payload", i)
++					}
++				}
++			})
++		}
++	}
++}
++
++func TestCloseReleasesInjectedPacket(t *testing.T) {
++	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
++	var released atomic.Int32
++	// Waits in the injection queue, with no reader.
++	if err := w.InjectOutboundPacketBuffer(newInjectionTestPacket([]byte{1, 2, 3}, &released)); err != nil {
++		t.Fatal(err)
++	}
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++	// A late delivery after shutdown must release its reference too.
++	if err := w.InjectOutboundPacketBuffer(newInjectionTestPacket([]byte{1, 2, 3}, &released)); err != ErrClosed {
++		t.Fatalf("inject after Close = %v, want ErrClosed", err)
++	}
++	if got := released.Load(); got != 2 {
++		t.Fatalf("released %d of 2 packets", got)
++	}
++}
++
++func TestReadInjectedBatchDefersGSO(t *testing.T) {
++	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
++	defer w.Close()
++	w.Start()
++	for _, segments := range []int{1, 1, 3} {
++		pkt, _, _ := injectedTCP(t, false, segments)
++		if err := w.InjectOutboundPacketBuffer(pkt); err != nil {
++			t.Fatal(err)
++		}
++	}
++	slab := make([]byte, 64<<10)
++	packets := make([]tun.ReadPacket, 3)
++	for _, want := range []int{2, 3} {
++		n, err := w.injectionQueue.Read(slab, packets)
++		if err != nil || n != want {
++			t.Fatalf("got %d packets, %v; want %d", n, err, want)
++		}
++		end := 0
++		for i, meta := range packets[:n] {
++			if meta.Offset < end+tun.ReadPacketSpacing || meta.Size != 20+20+1200 {
++				t.Fatalf("packet %d: overlapping or wrong descriptor %+v", i, meta)
++			}
++			var p packet.Parsed
++			p.Decode(slab[meta.Offset : meta.Offset+meta.Size])
++			if p.IPProto != ipproto.TCP {
++				t.Fatalf("packet %d: not TCP", i)
++			}
++			end = meta.Offset + meta.Size
++		}
++		if end+tun.ReadPacketSpacing > len(slab) {
++			t.Fatal("no trailing spacing")
++		}
++	}
++}
++
++func TestReadInjectedBatchRespectsSlab(t *testing.T) {
++	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
++	defer w.Close()
++	w.Start()
++	data := bytes.Repeat([]byte{0x45}, 1000)
++	for range 3 {
++		if err := w.InjectOutbound(data); err != nil {
++			t.Fatal(err)
++		}
++	}
++	// Room for two packets with their spacing, but not three.
++	slab := make([]byte, 2*len(data)+3*tun.ReadPacketSpacing)
++	packets := make([]tun.ReadPacket, 8)
++	for _, want := range []int{2, 1} {
++		if n, err := w.injectionQueue.Read(slab, packets); err != nil || n != want {
++			t.Fatalf("got %d packets, %v; want %d", n, err, want)
++		}
++	}
++}
++
++func TestCloseReleasesDeferredRead(t *testing.T) {
++	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
++	var released atomic.Int32
++	pkt := newInjectionTestPacket(make([]byte, 2400), &released)
++	pkt.GSOOptions = stack.GSO{Type: stack.GSOTCPv4, MSS: 1200}
++	if err := w.InjectOutboundPacketBuffer(pkt); err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := w.injectionQueue.nextFitting(1, 64<<10); ok {
++		t.Fatal("GSO packet consumed too early")
++	}
++	if err := w.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if got := released.Load(); got != 1 {
++		t.Fatalf("released %d packets, want 1", got)
++	}
++}
++
++func BenchmarkExitInjectedPacket(b *testing.B) {
++	for _, segments := range []int{1, 8} {
++		b.Run(fmt.Sprintf("segments%d", segments), func(b *testing.B) {
++			pkt, raw, _ := injectedTCP(b, false, segments)
++			defer pkt.DecRef()
++			var w Wrapper
++			w.disableFilter = true
++			const spacing = tun.ReadPacketSpacing
++			slab := make([]byte, (segments+1)*spacing+segments*len(raw))
++			packets := make([]tun.ReadPacket, segments)
++			b.SetBytes(int64(segments * 1200))
++			b.ReportAllocs()
++			for b.Loop() {
++				pkt.IncRef()
++				n, err := w.injectedRead(tunInjectedRead{packet: pkt}, slab, packets, spacing)
++				if err != nil || n != segments {
++					b.Fatalf("injectedRead: %d segments, %v", n, err)
++				}
++			}
++		})
++	}
++}
+diff --git a/net/tstun/wrap.go b/net/tstun/wrap.go
+index 2be51f756a55275ef5107d1dee16d6ef917681ad..c1489eaf6c65b74ed7d4a0a80d9dd352270b2cc4 100644
+--- a/net/tstun/wrap.go
++++ b/net/tstun/wrap.go
+@@ -155,6 +155,8 @@ type Wrapper struct {
+ 	// PreFilterPacketInboundFromWireGuard is the inbound filter function that runs before the main filter
+ 	// and therefore sees the packets that may be later dropped by it.
+ 	PreFilterPacketInboundFromWireGuard FilterFunc
++	// NormalizeExitPacket reassembles selected exit traffic before applying peer ACLs.
++	NormalizeExitPacket func(*packet.Parsed) bool
+ 	// PostFilterPacketInboundFromWireGuardAppConnector runs after the filter, but before PostFilterPacketInboundFromWireGuard.
+ 	// Non-app connector traffic is passed along. Invalid app connector traffic is dropped.
+ 	// It may be set while the Wrapper is running.
+@@ -262,8 +264,19 @@ type injectionQueue struct {
+ 	// ch is never closed, senders and the reader select on [Wrapper.closed].
+ 	// Packets left in ch after Close are released by [Wrapper.drainInjected].
+ 	ch chan tunInjectedRead
++
++	// mu guards pending, a packet taken from ch while appending to a batch
++	// that did not fit. It is the first packet of the next read.
++	mu         sync.Mutex
++	pending    tunInjectedRead
++	hasPending bool
+ }
+ 
++// injectionQueueDepth is the capacity of [injectionQueue.ch]. Besides
++// absorbing bursts of injected packets, a deeper queue lets a single
++// [injectionQueue.Read] hand several injected packets to wireguard-go.
++const injectionQueueDepth = 32
++
+ // File implements [tun.Queue]. An injectionQueue has no file descriptor.
+ func (q *injectionQueue) File() *os.File { return nil }
+ 
+@@ -308,9 +321,9 @@ func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry,
+ 	// during write. That may inject a TSMP reject via [Wrapper.InjectOutbound].
+ 	// With depth 0, inbound delivery (shared among the ReceiveFunc peers)
+ 	// blocks until the outbound routine picks the reject up.
+-	// Depth 1 raises the threshold from one reject to two, and replicates the
+-	// past vectorOutbound behaviour.
+-	w.injectionQueue = &injectionQueue{w: w, ch: make(chan tunInjectedRead, 1)}
++	// A nonzero depth raises that threshold; injectionQueueDepth also lets
++	// one read batch several injected packets (e.g. exit traffic replies).
++	w.injectionQueue = &injectionQueue{w: w, ch: make(chan tunInjectedRead, injectionQueueDepth)}
+ 
+ 	if buildfeatures.HasTUNDevStats {
+ 		if f, ok := HookPollTUNDevStats.GetOk(); ok {
+@@ -390,6 +403,15 @@ func (t *Wrapper) Close() error {
+ // drainInjected releases packets queued for the injection queue's reader
+ // without waiting for more.
+ func (t *Wrapper) drainInjected() {
++	q := t.injectionQueue
++	q.mu.Lock()
++	r, ok := q.pending, q.hasPending
++	q.pending, q.hasPending = tunInjectedRead{}, false
++	q.mu.Unlock()
++	// Release outside q.mu: packet release callbacks may reenter Close.
++	if ok && r.packet != nil {
++		r.packet.DecRef()
++	}
+ 	for {
+ 		select {
+ 		case r := <-t.injectionQueue.ch:
+@@ -947,17 +969,102 @@ func (q *injectionQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error
+ 	if !t.started.Load() {
+ 		t.awaitStart()
+ 	}
+-	var r tunInjectedRead
+-	select {
+-	case r = <-q.ch:
+-	case <-t.closed:
+-		return 0, io.EOF
++	r, ok := q.takePending()
++	if !ok {
++		select {
++		case r = <-q.ch:
++		case <-t.closed:
++			return 0, io.EOF
++		}
++	}
++	n, err := t.injectedRead(r, slab, packets, tun.ReadPacketSpacing)
++	// Append injected packets that are already queued, while they fit, so
++	// that wireguard-go handles them in one batch.
++	for err == nil && n < len(packets) {
++		base := 0
++		if n > 0 {
++			base = packets[n-1].Offset + packets[n-1].Size
++		}
++		next, ok := q.nextFitting(len(packets)-n, len(slab)-base)
++		if !ok {
++			break
++		}
++		var added int
++		added, err = t.injectedRead(next, slab[base:], packets[n:], tun.ReadPacketSpacing)
++		for i := n; i < n+added; i++ {
++			packets[i].Offset += base
++		}
++		n += added
+ 	}
+-	return t.injectedRead(r, slab, packets, tun.ReadPacketSpacing)
++	return n, err
++}
++
++// takePending returns the packet deferred by [injectionQueue.nextFitting].
++func (q *injectionQueue) takePending() (r tunInjectedRead, ok bool) {
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	r, ok = q.pending, q.hasPending
++	q.pending, q.hasPending = tunInjectedRead{}, false
++	return r, ok
++}
++
++// nextFitting returns the next injected packet without waiting, if it fits in
++// slots packet descriptors and slabLen bytes of slab. A packet that does not
++// fit is kept, in order, for the next read.
++func (q *injectionQueue) nextFitting(slots, slabLen int) (r tunInjectedRead, ok bool) {
++	q.mu.Lock()
++	if q.hasPending {
++		r = q.pending
++	} else {
++		select {
++		case r = <-q.ch:
++		default:
++			q.mu.Unlock()
++			return r, false
++		}
++	}
++	fits := injectedFits(r, slots, slabLen)
++	if fits {
++		q.pending, q.hasPending = tunInjectedRead{}, false
++	} else {
++		q.pending, q.hasPending = r, true
++	}
++	q.mu.Unlock()
++	if !fits {
++		// Close may have drained the queue before we stashed r.
++		q.w.drainIfClosed()
++		return tunInjectedRead{}, false
++	}
++	return r, true
++}
++
++// injectedFits reports whether [Wrapper.injectedRead] can certainly write r
++// into slots packet descriptors and slabLen bytes, with [tun.ReadPacketSpacing]
++// around each packet. The estimate is conservative: it may defer a packet that
++// would fit, but must not accept one that GSOSplit would truncate.
++func injectedFits(r tunInjectedRead, slots, slabLen int) bool {
++	const spacing = tun.ReadPacketSpacing
++	if slots < 1 {
++		return false
++	}
++	if r.packet == nil {
++		return len(r.data)+2*spacing <= slabLen
++	}
++	// Size includes all headers, so it bounds the payload too.
++	size := r.packet.Size()
++	segments := 1
++	hdrLen := 0
++	if gso := r.packet.GSOOptions; gso.Type != netstack_GSONone && gso.MSS > 0 {
++		mss := int(gso.MSS)
++		segments = (size + mss - 1) / mss
++		hdrLen = int(gso.L3HdrLen) + maxTCPHeaderSize
++	}
++	return segments <= slots && size+segments*hdrLen+(segments+1)*spacing <= slabLen
+ }
+ 
+ const (
+ 	minTCPHeaderSize = 20
++	maxTCPHeaderSize = 60
+ )
+ 
+ func stackGSOToTunGSO(pkt []byte, gso netstack_GSO) (tun.GSOOptions, error) {
+@@ -1196,6 +1303,9 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
+ 		return filter.DropSilently, gro
+ 	}
+ 
++	if t.NormalizeExitPacket != nil && !t.NormalizeExitPacket(p) {
++		return filter.DropSilently, gro
++	}
+ 	if t.PreFilterPacketInboundFromWireGuard != nil {
+ 		if res := t.PreFilterPacketInboundFromWireGuard(p, t); res.IsDrop() {
+ 			return res, gro
+diff --git a/net/tstun/wrap_injection_test.go b/net/tstun/wrap_injection_test.go
+index e53e9add7a82086f718c9de9befa914fa7c6969f..c3ca879bef09341a40c5c0168fb614396eb4b46b 100644
+--- a/net/tstun/wrap_injection_test.go
++++ b/net/tstun/wrap_injection_test.go
+@@ -101,6 +101,7 @@ func TestInjectOutboundCancellationBehindBlockedSender(t *testing.T) {
+ 	synctest.Test(t, func(t *testing.T) {
+ 		bus := eventbustest.NewBus(t)
+ 		_, w := newFakeTUN(t.Logf, bus, false)
++		setInjectionQueueDepth(w, 1)
+ 		t.Cleanup(func() { w.Close() })
+ 		var released atomic.Int32
+ 		data := udp4("1.2.3.4", "5.6.7.8", 98, 98)
+@@ -147,6 +148,7 @@ func TestInjectOutboundPacketBufferCancellationWithFullQueue(t *testing.T) {
+ 	synctest.Test(t, func(t *testing.T) {
+ 		bus := eventbustest.NewBus(t)
+ 		_, w := newFakeTUN(t.Logf, bus, false)
++		setInjectionQueueDepth(w, 1)
+ 		t.Cleanup(func() { w.Close() })
+ 		data := udp4("1.2.3.4", "5.6.7.8", 98, 98)
+ 		var released atomic.Int32
+@@ -255,6 +257,7 @@ func BenchmarkInjectOutboundPacketBuffer(b *testing.B) {
+ 
+ func TestTryInjectOutbound(t *testing.T) {
+ 	w := startedWrapper(t, 1)
++	setInjectionQueueDepth(w, 1)
+ 	t.Cleanup(func() { w.Close() })
+ 	data := udp4("1.2.3.4", "5.6.7.8", 98, 98)
+ 	if err := w.TryInjectOutbound(data); err != nil {
+@@ -292,6 +295,7 @@ func TestInboundReplyWithFullInjectionQueue(t *testing.T) {
+ 	// (depth 1), and leaves it unread.
+ 	fillInjectionQueue := func(t *testing.T, w *Wrapper) {
+ 		t.Helper()
++		setInjectionQueueDepth(w, 1)
+ 		if err := w.TryInjectOutbound(udp4("1.2.3.4", "5.6.7.8", 98, 98)); err != nil {
+ 			t.Fatal(err)
+ 		}
+diff --git a/net/tstun/wrap_multiqueue_injection_test.go b/net/tstun/wrap_multiqueue_injection_test.go
+index 69416516311f6b433fa4ee7f862162e8284119de..68791d911095a6673f89d999703890115700521f 100644
+--- a/net/tstun/wrap_multiqueue_injection_test.go
++++ b/net/tstun/wrap_multiqueue_injection_test.go
+@@ -54,6 +54,7 @@ func newMultiQueueInjectionTestWrapper(t *testing.T) (*fakeTUN, *Wrapper) {
+ func TestMultiQueueOutboundInjectionProgress(t *testing.T) {
+ 	synctest.Test(t, func(t *testing.T) {
+ 		d, w := newMultiQueueInjectionTestWrapper(t)
++		setInjectionQueueDepth(w, 1)
+ 		queues := w.Queues()[:len(d.queues)]
+ 		data := udp4("100.64.1.2", "100.64.1.3", 1234, 5678)
+ 		var released atomic.Int32

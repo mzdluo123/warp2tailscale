@@ -258,10 +258,14 @@ func (b *brutalController) record(acked, lost int) {
 	slot.losses += int64(lost)
 }
 
-func (b *brutalController) Update(int, time.Duration) {}
-func (b *brutalController) HandleLossDetected()       { b.refresh() }
-func (b *brutalController) HandleRTOExpired()         { b.refresh() }
-func (b *brutalController) PostRecovery()             { b.refresh() }
+func (b *brutalController) Update(int, time.Duration, tcpip.MonotonicTime) {}
+func (b *brutalController) HandleLossDetected()                            { b.refresh() }
+func (b *brutalController) HandleRTOExpired()                              { b.refresh() }
+func (b *brutalController) PostRecovery()                                  { b.refresh() }
+
+// HandleWindowRestart is never reached: the sender skips the idle restart
+// for Brutal, whose window does not depend on recent ACK history.
+func (b *brutalController) HandleWindowRestart() {}
 
 func (b *brutalController) duration(n int) time.Duration {
 	if n == 0 {

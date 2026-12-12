@@ -29,7 +29,12 @@ func (r *dirRefs) StateSave(stateSinkObject state.Sink) {
 // +checklocksignore
 func (r *dirRefs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &r.refCount)
-	stateSourceObject.AfterLoad(func() { r.afterLoad(ctx) })
+	stateSourceObject.AfterLoadTo(r)
+}
+
+// +checklocksignore
+func (r *dirRefs) StateAfterLoad(ctx context.Context) {
+	r.afterLoad(ctx)
 }
 
 func (i *kcovInode) StateTypeName() string {
@@ -144,6 +149,8 @@ func (i *InternalData) StateFields() []string {
 	return []string{
 		"ProductName",
 		"EnableTPUProxyPaths",
+		"EnableNUMATopology",
+		"RDMASysfs",
 		"TestSysfsPathPrefix",
 	}
 }
@@ -153,18 +160,22 @@ func (i *InternalData) beforeSave() {}
 // +checklocksignore
 func (i *InternalData) StateSave(stateSinkObject state.Sink) {
 	i.beforeSave()
-	stateSinkObject.Save(0, &i.ProductName)
-	stateSinkObject.Save(1, &i.EnableTPUProxyPaths)
-	stateSinkObject.Save(2, &i.TestSysfsPathPrefix)
+	stateSinkObject.SaveString(0, &i.ProductName)
+	stateSinkObject.SaveBool(1, &i.EnableTPUProxyPaths)
+	stateSinkObject.SaveBool(2, &i.EnableNUMATopology)
+	stateSinkObject.Save(3, &i.RDMASysfs)
+	stateSinkObject.SaveString(4, &i.TestSysfsPathPrefix)
 }
 
 func (i *InternalData) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (i *InternalData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &i.ProductName)
-	stateSourceObject.Load(1, &i.EnableTPUProxyPaths)
-	stateSourceObject.Load(2, &i.TestSysfsPathPrefix)
+	stateSourceObject.LoadString(0, &i.ProductName)
+	stateSourceObject.LoadBool(1, &i.EnableTPUProxyPaths)
+	stateSourceObject.LoadBool(2, &i.EnableNUMATopology)
+	stateSourceObject.Load(3, &i.RDMASysfs)
+	stateSourceObject.LoadString(4, &i.TestSysfsPathPrefix)
 }
 
 func (fs *filesystem) StateTypeName() string {
@@ -176,7 +187,9 @@ func (fs *filesystem) StateFields() []string {
 		"Filesystem",
 		"devMinor",
 		"enableTPUProxyPaths",
+		"enableNUMATopology",
 		"testSysfsPathPrefix",
+		"productName",
 		"root",
 	}
 }
@@ -187,10 +200,12 @@ func (fs *filesystem) beforeSave() {}
 func (fs *filesystem) StateSave(stateSinkObject state.Sink) {
 	fs.beforeSave()
 	stateSinkObject.Save(0, &fs.Filesystem)
-	stateSinkObject.Save(1, &fs.devMinor)
-	stateSinkObject.Save(2, &fs.enableTPUProxyPaths)
-	stateSinkObject.Save(3, &fs.testSysfsPathPrefix)
-	stateSinkObject.Save(4, &fs.root)
+	stateSinkObject.SaveUint32(1, &fs.devMinor)
+	stateSinkObject.SaveBool(2, &fs.enableTPUProxyPaths)
+	stateSinkObject.SaveBool(3, &fs.enableNUMATopology)
+	stateSinkObject.SaveString(4, &fs.testSysfsPathPrefix)
+	stateSinkObject.SaveString(5, &fs.productName)
+	stateSinkObject.Save(6, &fs.root)
 }
 
 func (fs *filesystem) afterLoad(context.Context) {}
@@ -198,10 +213,12 @@ func (fs *filesystem) afterLoad(context.Context) {}
 // +checklocksignore
 func (fs *filesystem) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &fs.Filesystem)
-	stateSourceObject.Load(1, &fs.devMinor)
-	stateSourceObject.Load(2, &fs.enableTPUProxyPaths)
-	stateSourceObject.Load(3, &fs.testSysfsPathPrefix)
-	stateSourceObject.Load(4, &fs.root)
+	stateSourceObject.LoadUint32(1, &fs.devMinor)
+	stateSourceObject.LoadBool(2, &fs.enableTPUProxyPaths)
+	stateSourceObject.LoadBool(3, &fs.enableNUMATopology)
+	stateSourceObject.LoadString(4, &fs.testSysfsPathPrefix)
+	stateSourceObject.LoadString(5, &fs.productName)
+	stateSourceObject.Load(6, &fs.root)
 }
 
 func (d *dir) StateTypeName() string {
@@ -259,6 +276,46 @@ func (d *dir) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(10, &d.locks)
 }
 
+func (d *lazyDir) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.lazyDir"
+}
+
+func (d *lazyDir) StateFields() []string {
+	return []string{
+		"dir",
+		"fs",
+		"creds",
+		"cores",
+		"cpu",
+		"populated",
+	}
+}
+
+func (d *lazyDir) beforeSave() {}
+
+// +checklocksignore
+func (d *lazyDir) StateSave(stateSinkObject state.Sink) {
+	d.beforeSave()
+	stateSinkObject.Save(0, &d.dir)
+	stateSinkObject.Save(1, &d.fs)
+	stateSinkObject.Save(2, &d.creds)
+	stateSinkObject.SaveUint(3, &d.cores)
+	stateSinkObject.SaveInt(4, &d.cpu)
+	stateSinkObject.Save(5, &d.populated)
+}
+
+func (d *lazyDir) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (d *lazyDir) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &d.dir)
+	stateSourceObject.Load(1, &d.fs)
+	stateSourceObject.Load(2, &d.creds)
+	stateSourceObject.LoadUint(3, &d.cores)
+	stateSourceObject.LoadInt(4, &d.cpu)
+	stateSourceObject.Load(5, &d.populated)
+}
+
 func (d *cgroupDir) StateTypeName() string {
 	return "pkg/sentry/fsimpl/sys.cgroupDir"
 }
@@ -303,7 +360,7 @@ func (c *cpuFile) StateSave(stateSinkObject state.Sink) {
 	c.beforeSave()
 	stateSinkObject.Save(0, &c.implStatFS)
 	stateSinkObject.Save(1, &c.DynamicBytesFile)
-	stateSinkObject.Save(2, &c.maxCores)
+	stateSinkObject.SaveUint(2, &c.maxCores)
 }
 
 func (c *cpuFile) afterLoad(context.Context) {}
@@ -312,7 +369,7 @@ func (c *cpuFile) afterLoad(context.Context) {}
 func (c *cpuFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &c.implStatFS)
 	stateSourceObject.Load(1, &c.DynamicBytesFile)
-	stateSourceObject.Load(2, &c.maxCores)
+	stateSourceObject.LoadUint(2, &c.maxCores)
 }
 
 func (i *implStatFS) StateTypeName() string {
@@ -381,7 +438,7 @@ func (hf *hostFile) beforeSave() {}
 func (hf *hostFile) StateSave(stateSinkObject state.Sink) {
 	hf.beforeSave()
 	stateSinkObject.Save(0, &hf.DynamicBytesFile)
-	stateSinkObject.Save(1, &hf.hostPath)
+	stateSinkObject.SaveString(1, &hf.hostPath)
 }
 
 func (hf *hostFile) afterLoad(context.Context) {}
@@ -389,20 +446,50 @@ func (hf *hostFile) afterLoad(context.Context) {}
 // +checklocksignore
 func (hf *hostFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &hf.DynamicBytesFile)
-	stateSourceObject.Load(1, &hf.hostPath)
+	stateSourceObject.LoadString(1, &hf.hostPath)
+}
+
+func (ef *errorFile) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.errorFile"
+}
+
+func (ef *errorFile) StateFields() []string {
+	return []string{
+		"DynamicBytesFile",
+		"errno",
+	}
+}
+
+func (ef *errorFile) beforeSave() {}
+
+// +checklocksignore
+func (ef *errorFile) StateSave(stateSinkObject state.Sink) {
+	ef.beforeSave()
+	stateSinkObject.Save(0, &ef.DynamicBytesFile)
+	stateSinkObject.SaveInt32(1, &ef.errno)
+}
+
+func (ef *errorFile) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (ef *errorFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &ef.DynamicBytesFile)
+	stateSourceObject.LoadInt32(1, &ef.errno)
 }
 
 func init() {
-	state.Register((*dirRefs)(nil))
-	state.Register((*kcovInode)(nil))
-	state.Register((*kcovFD)(nil))
-	state.Register((*FilesystemType)(nil))
-	state.Register((*InternalData)(nil))
-	state.Register((*filesystem)(nil))
-	state.Register((*dir)(nil))
-	state.Register((*cgroupDir)(nil))
-	state.Register((*cpuFile)(nil))
-	state.Register((*implStatFS)(nil))
-	state.Register((*staticFile)(nil))
-	state.Register((*hostFile)(nil))
+	state.RegisterStruct((*dirRefs)(nil))
+	state.RegisterNoHooks((*kcovInode)(nil))
+	state.RegisterNoHooks((*kcovFD)(nil))
+	state.RegisterNoHooks((*FilesystemType)(nil))
+	state.RegisterNoHooks((*InternalData)(nil))
+	state.RegisterNoHooks((*filesystem)(nil))
+	state.RegisterNoHooks((*dir)(nil))
+	state.RegisterNoHooks((*lazyDir)(nil))
+	state.RegisterNoHooks((*cgroupDir)(nil))
+	state.RegisterNoHooks((*cpuFile)(nil))
+	state.RegisterNoHooks((*implStatFS)(nil))
+	state.RegisterNoHooks((*staticFile)(nil))
+	state.RegisterNoHooks((*hostFile)(nil))
+	state.RegisterNoHooks((*errorFile)(nil))
 }

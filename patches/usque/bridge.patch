@@ -1,0 +1,529 @@
+diff --git a/bridge/bridge.go b/bridge/bridge.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cd148ce22ed4ccbf3b02e0dd0d6881ecbebdf00
+--- /dev/null
++++ b/bridge/bridge.go
+@@ -0,0 +1,278 @@
++// Package bridge connects application flows to an in-process WARP tunnel.
++package bridge
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"log"
++	"net"
++	"net/netip"
++	"os"
++	"sync"
++	"time"
++
++	"github.com/Diniboy1123/usque/api"
++	"github.com/Diniboy1123/usque/bridge/destination"
++	"github.com/Diniboy1123/usque/config"
++	"github.com/Diniboy1123/usque/internal"
++	"golang.zx2c4.com/wireguard/tun/netstack"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipfragment"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++var ErrWarpDown = errors.New("WARP tunnel unavailable")
++
++type Backend interface {
++	ForwardPacket(src, dst netip.Addr, packet []byte, fragmented bool) bool
++	JoinClientFragments([]byte) []byte
++	Ready() bool
++	DialTCP(context.Context, netip.AddrPort) (net.Conn, error)
++	DialUDP(netip.AddrPort) (net.Conn, error)
++	Close() error
++}
++type generation struct {
++	clientFragments *ipfragment.Reassembler
++	firstClientJoin sync.Once
++	router          *netstack.Forwarder
++	network         *netstack.Net
++	ctx             context.Context
++	cancel          context.CancelFunc
++	interrupt       func()
++	dials           sync.WaitGroup
++	flows           map[*flow]struct{}
++}
++type backend struct {
++	mu      sync.Mutex
++	local   [2]netip.Addr
++	current *generation
++	ctx     context.Context
++	cancel  context.CancelFunc
++	done    chan struct{}
++}
++type flow struct {
++	net.Conn
++	b    *backend
++	g    *generation
++	once sync.Once
++	err  error
++}
++
++func (f *flow) Close() error {
++	f.once.Do(func() {
++		f.err = f.Conn.Close()
++		f.b.mu.Lock()
++		delete(f.g.flows, f)
++		f.b.mu.Unlock()
++	})
++	return f.err
++}
++func (f *flow) CloseWrite() error {
++	if w, ok := f.Conn.(interface{ CloseWrite() error }); ok {
++		return w.CloseWrite()
++	}
++	return errors.New("half-close requires TCP")
++}
++func (f *flow) TCPBufferSizes() (int64, int64) {
++	if c, ok := f.Conn.(interface{ TCPBufferSizes() (int64, int64) }); ok {
++		return c.TCPBufferSizes()
++	}
++	return 0, 0
++}
++func (f *flow) Done() <-chan struct{} { return f.g.ctx.Done() }
++
++func New(parent context.Context, path string) (Backend, error) {
++	return NewWithBuffers(parent, path, 0, 0)
++}
++func NewWithBuffers(parent context.Context, path string, send, receive int) (Backend, error) {
++	return NewRouted(parent, path, send, receive, 0, nil, nil)
++}
++
++// NewRouted enables generation-scoped IP forwarding when a return path is supplied.
++// The return path takes ownership of one reference to each delivered packet.
++func NewRouted(parent context.Context, path string, send, receive, queue int, clientRoutes func(context.Context) ([]netip.Prefix, error), deliver func(*stack.PacketBuffer) error) (Backend, error) {
++	if queue == 0 {
++		queue = 32
++	}
++	if queue < 1 || queue > 256 {
++		return nil, errors.New("invalid WARP packet queue")
++	}
++	for _, size := range []int{send, receive} {
++		if size != 0 && (size < 4096 || size > 64<<20) {
++			return nil, errors.New("invalid WARP TCP buffer size")
++		}
++	}
++	file, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer file.Close()
++	fi, err := file.Stat()
++	if err != nil {
++		return nil, err
++	}
++	if !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
++		return nil, errors.New("WARP credentials must be a regular file with mode 0600")
++	}
++	var cfg config.Config
++	if err = json.NewDecoder(file).Decode(&cfg); err != nil {
++		return nil, err
++	}
++	key, err := cfg.GetEcPrivateKey()
++	if err != nil {
++		return nil, err
++	}
++	peer, err := cfg.GetEcEndpointPublicKey()
++	if err != nil {
++		return nil, err
++	}
++	cert, err := internal.GenerateCert(key, &key.PublicKey)
++	if err != nil {
++		return nil, err
++	}
++	tlsConfig, err := api.PrepareTlsConfig(key, peer, cert, internal.ConnectSNI)
++	if err != nil {
++		return nil, err
++	}
++	v4, err := netip.ParseAddr(cfg.IPv4)
++	if err != nil || !v4.Is4() {
++		return nil, errors.New("invalid assigned IPv4")
++	}
++	v6, err := netip.ParseAddr(cfg.IPv6)
++	if err != nil || !v6.Is6() || v6.Is4In6() || v6.Zone() != "" {
++		return nil, errors.New("invalid assigned IPv6")
++	}
++	endpoint, err := netip.ParseAddr(cfg.EndpointV4)
++	if err != nil || !endpoint.Is4() {
++		return nil, errors.New("invalid MASQUE endpoint_v4")
++	}
++	ctx, cancel := context.WithCancel(parent)
++	b := &backend{local: [2]netip.Addr{v4, v6}, ctx: ctx, cancel: cancel, done: make(chan struct{})}
++	var pending *generation // callbacks run serially in MaintainTunnel
++	go func() {
++		defer close(b.done)
++		maintainTunnel(ctx, api.MaintainTunnelConfig{
++			TLSConfig:       tlsConfig,
++			Endpoint:        net.UDPAddrFromAddrPort(netip.AddrPortFrom(endpoint, 443)),
++			MTU:             1280,
++			KeepalivePeriod: 30 * time.Second,
++			AlwaysReconnect: true,
++			ReconnectDelay:  time.Second,
++			OpenDevice: func() (api.TunnelDevice, func(), error) {
++				dev, n, err := netstack.CreateNetTUNWithQueue([]netip.Addr{v4, v6}, nil, 1280, queue)
++				if err != nil {
++					return nil, nil, err
++				}
++				if err := n.SetTCPBufferSizes(send, receive); err != nil {
++					dev.Close()
++					return nil, nil, err
++				}
++				gctx, gcancel := context.WithCancel(ctx)
++				pending = &generation{network: n, ctx: gctx, cancel: gcancel, interrupt: dev.(interface{ InterruptPackets() }).InterruptPackets, flows: make(map[*flow]struct{})}
++				adapter := api.NewNetstackAdapter(dev)
++				if deliver != nil {
++					clients, err := clientRoutes(gctx)
++					if err != nil {
++						gcancel()
++						dev.Close()
++						return nil, nil, err
++					}
++					router, err := n.EnableForwarding(gctx, clients, deliver)
++					if err != nil {
++						gcancel()
++						dev.Close()
++						return nil, nil, err
++					}
++					pending.router = router
++					wan, client := ipfragment.New(), ipfragment.New()
++					pending.clientFragments = client
++					adapter = &routedDevice{TunnelDevice: adapter, local: b.local, network: n, wan: wan}
++					return adapter, func() { wan.Close(); client.Close(); dev.Close() }, nil
++				}
++				return adapter, func() { dev.Close() }, nil
++			}, OnStateChange: func(up bool) {
++				if up {
++					b.mu.Lock()
++					b.current = pending
++					b.mu.Unlock()
++					log.Print("MASQUE connected ready=true")
++				} else {
++					b.down()
++				}
++			}})
++	}()
++	return b, nil
++}
++func (b *backend) down() {
++	b.mu.Lock()
++	g := b.current
++	b.current = nil
++	if g == nil {
++		b.mu.Unlock()
++		return
++	}
++	g.cancel()
++	flows := make([]*flow, 0, len(g.flows))
++	for f := range g.flows {
++		flows = append(flows, f)
++	}
++	b.mu.Unlock()
++	g.interrupt()
++	for _, f := range flows {
++		f.Close()
++	}
++	g.dials.Wait()
++	log.Printf("MASQUE down ready=false closed=%d", len(flows))
++}
++func (b *backend) Ready() bool {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.current != nil && b.ctx.Err() == nil
++}
++func (b *backend) Close() error { b.cancel(); <-b.done; return nil }
++func (b *backend) DialTCP(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
++	return b.dial(ctx, dst, true)
++}
++func (b *backend) DialUDP(dst netip.AddrPort) (net.Conn, error) {
++	return b.dial(context.Background(), dst, false)
++}
++func (b *backend) dial(ctx context.Context, dst netip.AddrPort, tcp bool) (net.Conn, error) {
++	b.mu.Lock()
++	g := b.current
++	if g == nil || b.ctx.Err() != nil {
++		b.mu.Unlock()
++		return nil, ErrWarpDown
++	}
++	g.dials.Add(1)
++	b.mu.Unlock()
++	defer g.dials.Done()
++	if !destination.Allowed(dst) || dst.Addr() == b.local[0] || dst.Addr() == b.local[1] {
++		return nil, fmt.Errorf("unsupported destination %v", dst)
++	}
++	var c net.Conn
++	var err error
++	if tcp {
++		dctx, cancel := context.WithTimeout(ctx, 12*time.Second)
++		defer cancel()
++		stop := context.AfterFunc(g.ctx, cancel)
++		defer stop()
++		c, err = g.network.DialContextTCPAddrPort(dctx, dst)
++	} else {
++		c, err = g.network.DialUDPAddrPort(netip.AddrPort{}, dst)
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if g != b.current || g.ctx.Err() != nil {
++		if err == nil {
++			c.Close()
++		}
++		return nil, ErrWarpDown
++	}
++	if err != nil {
++		return nil, err
++	}
++	f := &flow{Conn: c, b: b, g: g}
++	g.flows[f] = struct{}{}
++	return f, nil
++}
+diff --git a/bridge/bridge_test.go b/bridge/bridge_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..afb0654e0abe364c523494761f6010d59d2cd231
+--- /dev/null
++++ b/bridge/bridge_test.go
+@@ -0,0 +1,51 @@
++package bridge
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"testing"
++	"time"
++
++	"golang.zx2c4.com/wireguard/tun/netstack"
++)
++
++func TestDisconnectDuringDial(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	b := &backend{ctx: ctx}
++	for i := 0; i < 3; i++ {
++		dev, n, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil, 1280)
++		if err != nil {
++			t.Fatal(err)
++		}
++		gctx, stop := context.WithCancel(ctx)
++		g := &generation{ctx: gctx, cancel: stop, network: n, interrupt: dev.(interface{ InterruptPackets() }).InterruptPackets, flows: map[*flow]struct{}{}}
++		b.current = g
++		// SOCKS5 UDP associations can use arbitrary allowed public ports.
++		dst := netip.MustParseAddrPort("1.1.1.1:5353")
++		u, err := b.DialUDP(dst)
++		if err != nil {
++			t.Fatal(err)
++		}
++		res := make(chan error, 1)
++		go func() { _, e := b.DialTCP(ctx, dst); res <- e }()
++		// Consumption of a SYN establishes that the dial passed the Ready check.
++		buf := make([]byte, 1280)
++		if _, err := dev.Read([][]byte{buf}, make([]int, 1), 0); err != nil {
++			t.Fatal(err)
++		}
++		b.down()
++		if err := <-res; !errors.Is(err, ErrWarpDown) {
++			t.Fatalf("pending dial: %v", err)
++		}
++		u.SetReadDeadline(time.Now().Add(time.Second))
++		if _, e := u.Read(buf); e == nil {
++			t.Fatal("old UDP flow alive")
++		}
++		if _, e := b.DialUDP(dst); !errors.Is(e, ErrWarpDown) {
++			t.Fatal(e)
++		}
++		dev.Close()
++	}
++}
+diff --git a/bridge/forward.go b/bridge/forward.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c44aee2dd763f481ea24952add43445a4048c354
+--- /dev/null
++++ b/bridge/forward.go
+@@ -0,0 +1,107 @@
++package bridge
++
++import (
++	"log"
++	"net/netip"
++	"sync"
++
++	"github.com/Diniboy1123/usque/api"
++	"github.com/Diniboy1123/usque/bridge/destination"
++	"golang.zx2c4.com/wireguard/tun/netstack"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipfragment"
++)
++
++// Only the two WARP interface addresses may enter or leave the WAN.
++type routedDevice struct {
++	api.TunnelDevice
++	wan                   *ipfragment.Reassembler
++	network               *netstack.Net
++	local                 [2]netip.Addr
++	firstOutboundFragment sync.Once
++	firstWANJoin          sync.Once
++}
++
++func (d *routedDevice) addressed(p []byte, source bool) bool {
++	if len(p) < 20 {
++		return false
++	}
++	switch p[0] >> 4 {
++	case 4:
++		offset := 16
++		if source {
++			offset = 12
++		}
++		return netip.AddrFrom4([4]byte(p[offset:offset+4])) == d.local[0]
++	case 6:
++		if len(p) < 40 {
++			return false
++		}
++		offset := 24
++		if source {
++			offset = 8
++		}
++		return netip.AddrFrom16([16]byte(p[offset:offset+16])) == d.local[1]
++	}
++	return false
++}
++func (d *routedDevice) WritePacket(p []byte) error {
++	if !d.addressed(p, false) {
++		return nil
++	}
++	if proto, frag := ipfragment.Protocol(p); frag && (proto == 17 || proto == 1 || proto == 58) {
++		if joined := d.wan.Join(p); joined != nil {
++			d.firstWANJoin.Do(func() { log.Printf("WARP received first reassembled IP datagram size=%d", len(joined)) })
++			d.network.InjectReassembledWAN(joined)
++		}
++		return nil
++	}
++	return d.TunnelDevice.WritePacket(p)
++}
++func (d *routedDevice) ReadPacket(p []byte) (int, error) {
++	for {
++		n, err := d.TunnelDevice.ReadPacket(p)
++		if err != nil {
++			return n, err
++		}
++		if d.addressed(p[:n], true) {
++			if _, frag := ipfragment.Protocol(p[:n]); frag {
++				d.firstOutboundFragment.Do(func() { log.Print("WARP sending fragmented IP datagram") })
++			}
++			return n, nil
++		}
++	}
++}
++
++func (b *backend) ForwardPacket(src, dst netip.Addr, p []byte, fragmented bool) bool {
++	if !destination.Allowed(netip.AddrPortFrom(dst, 1)) || dst == b.local[0] || dst == b.local[1] || src.BitLen() != dst.BitLen() {
++		return false
++	}
++	b.mu.Lock()
++	g := b.current
++	if g == nil || g.router == nil || g.ctx.Err() != nil {
++		b.mu.Unlock()
++		return false
++	}
++	g.dials.Add(1)
++	b.mu.Unlock()
++	defer g.dials.Done()
++	g.router.Inject(src.Is6(), p, fragmented)
++	return true
++}
++
++func (b *backend) JoinClientFragments(p []byte) []byte {
++	b.mu.Lock()
++	g := b.current
++	if g == nil || g.clientFragments == nil || g.ctx.Err() != nil {
++		b.mu.Unlock()
++		return nil
++	}
++	g.dials.Add(1)
++	b.mu.Unlock()
++	defer g.dials.Done()
++	joined := g.clientFragments.Join(p)
++	if joined != nil {
++		g.firstClientJoin.Do(func() { log.Printf("exit received first reassembled IP datagram size=%d", len(joined)) })
++	}
++	return joined
++}
+diff --git a/bridge/maintain.go b/bridge/maintain.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0dc85a4871e9a739548da5967787b85d02d8ed5e
+--- /dev/null
++++ b/bridge/maintain.go
+@@ -0,0 +1,7 @@
++//go:build !mvptest
++
++package bridge
++
++import "github.com/Diniboy1123/usque/api"
++
++var maintainTunnel = api.MaintainTunnel
+diff --git a/bridge/maintain_testbuild.go b/bridge/maintain_testbuild.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c8f48df4f5357d342a0c206285621eb157256dc
+--- /dev/null
++++ b/bridge/maintain_testbuild.go
+@@ -0,0 +1,56 @@
++//go:build mvptest && unix
++
++package bridge
++
++import (
++	"context"
++	"log"
++	"os"
++	"os/signal"
++	"syscall"
++
++	"github.com/Diniboy1123/usque/api"
++)
++
++// USR1 closes the live CONNECT-IP session. USR2 permits the next handshake.
++// This hook exists only in explicit acceptance builds.
++func maintainTunnel(ctx context.Context, cfg api.MaintainTunnelConfig) {
++	sig := make(chan os.Signal, 2)
++	signal.Notify(sig, syscall.SIGUSR1, syscall.SIGUSR2)
++	defer signal.Stop(sig)
++	for ctx.Err() == nil {
++		session, cancel := context.WithCancel(ctx)
++		done := make(chan struct{})
++		go func() { defer close(done); api.MaintainTunnel(session, cfg) }()
++	active:
++		for {
++			select {
++			case <-ctx.Done():
++				cancel()
++				<-done
++				return
++			case <-done:
++				cancel()
++				return
++			case s := <-sig:
++				if s == syscall.SIGUSR1 {
++					break active
++				}
++			}
++		}
++		cancel()
++		<-done
++		log.Print("test: MASQUE reconnect suspended")
++	paused:
++		for {
++			select {
++			case <-ctx.Done():
++				return
++			case s := <-sig:
++				if s == syscall.SIGUSR2 {
++					break paused
++				}
++			}
++		}
++	}
++}

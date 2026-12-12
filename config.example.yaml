@@ -11,10 +11,16 @@ tailscale:
   tcp_send_buffer_bytes: 0  # 131072 for the 384-stream WAN benchmark in docs/single-core.md
 egress:
   mode: warp  # warp / direct; omit the warp section in direct mode
+dns:
+  # Exit DNS and proxy name lookups, over persistent TCP through the egress, tried in order.
+  upstreams: ["1.1.1.1:53", "1.0.0.1:53", "[2606:4700:4700::1111]:53"]
+  cache_entries: 4096  # answers cached by TTL (max 1h); 0 uses 4096, -1 disables
 proxy:
   enabled: false
   listen: ":1080"
-  max_brutal_mbps: 1000  # 0 uses the global ceiling of 1,000,000 Mbps
+  max_brutal_mbps: 1000  # per requested rate; 0 uses the global ceiling of 1,000,000 Mbps
+  max_brutal_mbps_per_peer: 0  # sum of one device's distinct active rates; 0 uses max_brutal_mbps
+  max_brutal_groups_per_peer: 0  # distinct rates one device may hold open; 0 uses 4
   idle_timeout: 5m  # SOCKS5 UDP association; 0 uses 5m
 warp:
   config_path: ./state/warp/config.json
@@ -37,6 +43,7 @@ congestion:
 tcp:
   # rack_loss_detection: true  # client-facing TCP; single-stream direct profile in docs/single-core.md
   shutdown_grace_period: 2s
+  idle_timeout: 1h  # close a relayed TCP flow after no bytes in either direction; 0 uses 1h
   # Per TCP endpoint, in bytes, on the Tailscale stack and on the WARP stack when selected.
   # 0 keeps native defaults; explicit sizes range from 4096 to 67108864.
   send_buffer_bytes: 8388608

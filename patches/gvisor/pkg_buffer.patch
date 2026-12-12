@@ -1,0 +1,161 @@
+diff --git a/pkg/buffer/buffer.go b/pkg/buffer/buffer.go
+index 91c1ff430af7ac07d18c080d14691c5861346258..30fd44eb0fa0b722e1da9a099d416b56dbf749e8 100644
+--- a/pkg/buffer/buffer.go
++++ b/pkg/buffer/buffer.go
+@@ -41,13 +41,10 @@ func (b *Buffer) removeView(v *View) {
+ // should be used with caution to avoid unnecessary []byte allocations. When in
+ // doubt use NewWithView to maximize chunk reuse.
+ func MakeWithData(b []byte) Buffer {
+-	buf := Buffer{}
+ 	if len(b) == 0 {
+-		return buf
++		return Buffer{}
+ 	}
+-	v := NewViewWithData(b)
+-	buf.Append(v)
+-	return buf
++	return MakeWithView(NewViewWithData(b))
+ }
+ 
+ // MakeWithView creates a new Buffer initialized with given view. This function
+@@ -375,6 +372,18 @@ func (b *Buffer) PullUp(offset, length int) (View, bool) {
+ 	return pulled, true
+ }
+ 
++// PullUpSlice returns the same writable bytes as PullUp. Packet headers
++// usually fit entirely in the first unshared view.
++func (b *Buffer) PullUpSlice(offset, length int) ([]byte, bool) {
++	v := b.data.Front()
++	if length > 0 && offset >= 0 && v != nil && offset <= v.Size()-length && !v.sharesChunk() {
++		start := v.read + offset
++		return v.chunk.data[start : start+length], true
++	}
++	view, ok := b.PullUp(offset, length)
++	return view.AsSlice(), ok
++}
++
+ // Flatten returns a flattened copy of this data.
+ //
+ // This method should not be used in any performance-sensitive paths. It may
+diff --git a/pkg/buffer/chunk.go b/pkg/buffer/chunk.go
+index a58eed024ca904a33bc1c3fbb86b65a70fa5efc2..b619661836f159ec15eb7473189182abdc22b70d 100644
+--- a/pkg/buffer/chunk.go
++++ b/pkg/buffer/chunk.go
+@@ -79,15 +79,22 @@ type chunk struct {
+ }
+ 
+ func newChunk(size int) *chunk {
++	return newChunkWithData(size, nil)
++}
++
++// newChunkWithData initializes the prefix from data and zeros all spare capacity.
++func newChunkWithData(size int, data []byte) *chunk {
+ 	var c *chunk
+ 	if size > MaxChunkSize {
+ 		c = &chunk{
+ 			data: make([]byte, size),
+ 		}
++		copy(c.data, data)
+ 	} else {
+ 		pool := getChunkPool(size)
+ 		c = pool.Get().(*chunk)
+-		clear(c.data)
++		n := copy(c.data, data)
++		clear(c.data[n:])
+ 	}
+ 	c.InitRefs()
+ 	return c
+@@ -107,7 +114,5 @@ func (c *chunk) DecRef() {
+ }
+ 
+ func (c *chunk) Clone() *chunk {
+-	cpy := newChunk(len(c.data))
+-	copy(cpy.data, c.data)
+-	return cpy
++	return newChunkWithData(len(c.data), c.data)
+ }
+diff --git a/pkg/buffer/packet_fast_test.go b/pkg/buffer/packet_fast_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..35e5199649f1ec2bf35d0d4bd5b0017d3f9e34cf
+--- /dev/null
++++ b/pkg/buffer/packet_fast_test.go
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: Apache-2.0
++
++package buffer
++
++import (
++	"bytes"
++	"testing"
++)
++
++func TestPullUpSliceAcrossViewsAndClones(t *testing.T) {
++	b := MakeWithData([]byte("12abc"))
++	defer b.Release()
++	b.TrimFront(2)
++	tail := MakeWithData([]byte("def"))
++	b.Merge(&tail)
++
++	data, ok := b.PullUpSlice(1, 2)
++	if !ok || string(data) != "bc" {
++		t.Fatalf("first view = %q, %v", data, ok)
++	}
++	data[0] = 'B'
++	clone := b.Clone()
++	defer clone.Release()
++	for _, tc := range []struct {
++		start, length int
++		want          string
++	}{{0, 1, "a"}, {2, 2, "cd"}, {5, 1, "f"}} {
++		data, ok := clone.PullUpSlice(tc.start, tc.length)
++		if !ok || string(data) != tc.want {
++			t.Fatalf("range %d+%d = %q, %v", tc.start, tc.length, data, ok)
++		}
++		data[0] = 'X'
++	}
++	if got := string(b.Flatten()); got != "aBcdef" {
++		t.Fatalf("original after writes to clone = %q", got)
++	}
++	if _, ok := b.PullUpSlice(5, 2); ok {
++		t.Fatal("accepted range beyond end")
++	}
++	if data, ok := b.PullUpSlice(0, 0); !ok || data != nil {
++		t.Fatalf("empty range = %v, %v", data, ok)
++	}
++}
++
++func TestNewViewWithDataInitializesSpareCapacity(t *testing.T) {
++	for _, size := range []int{0, 63, 64, 65, 1200, MaxChunkSize + 1} {
++		src := bytes.Repeat([]byte{0xff}, size)
++		v := NewViewWithData(src)
++		if !bytes.Equal(v.AsSlice(), src) {
++			t.Fatalf("size %d: payload mismatch", size)
++		}
++		for _, b := range v.chunk.data[size:] {
++			if b != 0 {
++				t.Fatalf("size %d: stale data in spare capacity", size)
++			}
++		}
++		for i := range v.chunk.data {
++			v.chunk.data[i] = 0x55
++		}
++		v.Release()
++	}
++}
+diff --git a/pkg/buffer/view.go b/pkg/buffer/view.go
+index 6c8d17eff7c083f551bb4a8e12c0e52157d6fd4f..793ba3207a3c2fc8efd84e685a46d40c2def832c 100644
+--- a/pkg/buffer/view.go
++++ b/pkg/buffer/view.go
+@@ -76,10 +76,9 @@ func NewViewSize(size int) *View {
+ // When in doubt use NewWithView to maximize chunk reuse in production
+ // environments.
+ func NewViewWithData(data []byte) *View {
+-	c := newChunk(len(data))
++	c := newChunkWithData(len(data), data)
+ 	v := viewPool.Get().(*View)
+-	*v = View{chunk: c}
+-	v.Write(data)
++	*v = View{chunk: c, write: len(data)}
+ 	return v
+ }
+ 

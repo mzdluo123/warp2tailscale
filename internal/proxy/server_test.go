@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -181,7 +183,8 @@ func TestCONNECT(t *testing.T) {
 
 func TestHTTPForward(t *testing.T) {
 	release := make(chan struct{})
-	defer close(release)
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
 	f := serveTest(t, &Server{DialTCP: func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
 		if dst.String() != "1.1.1.1:80" {
 			return nil, fmt.Errorf("wrong target %s", dst)
@@ -220,8 +223,105 @@ func TestHTTPForward(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	expect(t, resp.Body, []byte("one"))
+	releaseOnce.Do(func() { close(release) })
+	expect(t, resp.Body, []byte("two"))
 	if got := <-f.changes; got != (setting{"127.0.0.1#speed=1562500", 1562500, 25}) {
 		t.Fatal(got)
+	}
+}
+
+func TestHTTPKeepAlive(t *testing.T) {
+	var dials atomic.Int32
+	var ready atomic.Bool
+	ready.Store(true)
+	upstreamClosed := make(chan struct{}, 1)
+	f := serveTest(t, &Server{
+		Ready: ready.Load,
+		DialTCP: func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+			dials.Add(1)
+			c, u := net.Pipe()
+			go func() {
+				defer func() {
+					u.Close()
+					select {
+					case upstreamClosed <- struct{}{}:
+					default:
+					}
+				}()
+				br := bufio.NewReader(u)
+				for {
+					req, err := http.ReadRequest(br)
+					if err != nil {
+						return
+					}
+					io.Copy(io.Discard, req.Body)
+					req.Body.Close()
+					body := req.URL.Path
+					fmt.Fprintf(u, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+				}
+			}()
+			return c, nil
+		},
+		MaxMbps: 1000,
+		Gain:    25,
+	})
+	c := f.connect(t)
+	br := bufio.NewReader(c)
+	auth := base64.StdEncoding.EncodeToString([]byte("speed:12.5"))
+
+	doReq := func(path, hdr string) *http.Response {
+		t.Helper()
+		fmt.Fprintf(c, "GET http://1.1.1.1%s HTTP/1.1\r\nHost: 1.1.1.1\r\n%s\r\n", path, hdr)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		return resp
+	}
+
+	// Two requests with identical credentials reuse both client and upstream connections
+	// without re-applying Brutal congestion control.
+	for _, path := range []string{"/first", "/second"} {
+		resp := doReq(path, "Proxy-Authorization: Basic "+auth+"\r\n")
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || resp.Close || string(body) != path {
+			t.Fatalf("%s: status=%d close=%v body=%q err=%v", path, resp.StatusCode, resp.Close, body, err)
+		}
+	}
+	f.expectSetting(t, setting{"127.0.0.1#speed=1562500", 1562500, 25})
+	if len(f.changes) != 0 {
+		t.Fatalf("unexpected redundant congestion control update: %+v", <-f.changes)
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream dial, got %d", got)
+	}
+
+	// Changing credentials on the same keep-alive connection updates congestion control
+	// while still reusing the upstream connection.
+	resp := doReq("/third", "")
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != 200 || string(body) != "/third" {
+		t.Fatalf("/third: status=%d body=%q err=%v", resp.StatusCode, body, err)
+	}
+	f.expectSetting(t, setting{key: "bbr"})
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream dial after auth switch, got %d", got)
+	}
+
+	// Once egress is no longer ready, pooled upstream connections must not be reused.
+	ready.Store(false)
+	resp = doReq("/fourth", "")
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("/fourth when not ready: status=%d, want 502", resp.StatusCode)
+	}
+	select {
+	case <-upstreamClosed:
+	case <-time.After(time.Second):
+		t.Fatal("pooled upstream connection was not closed when egress became unready")
 	}
 }
 func TestHTTPReject(t *testing.T) {

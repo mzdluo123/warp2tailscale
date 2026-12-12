@@ -50,10 +50,26 @@ index 41c7cf6913e8b803fc068c2f5bf9c8408f1e7237..369ca037f35fcdc96c59658414bc18f6
  
  // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.
 diff --git a/datagram_queue.go b/datagram_queue.go
-index bdf5dfd665cbd1b41f993e2c7f86dffc6c63d720..0b00c55ea323339eb0a39e39670c8eaed2962ca9 100644
+index bdf5dfd665cbd1b41f993e2c7f86dffc6c63d720..3c0c5c556b20601dcc4443e43af1371aaca908d3 100644
 --- a/datagram_queue.go
 +++ b/datagram_queue.go
-@@ -22,7 +22,7 @@ type datagramQueue struct {
+@@ -2,6 +2,8 @@ package quic
+ 
+ import (
+ 	"context"
++	"os"
++	"strconv"
+ 	"sync"
+ 
+ 	"github.com/quic-go/quic-go/internal/utils"
+@@ -17,12 +19,14 @@ const (
+ )
+ 
+ type datagramQueue struct {
++	rcvLimit int // received datagrams held before new ones are dropped
++
+ 	sendMx    sync.Mutex
+ 	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
  	sent      chan struct{} // used to notify Add that a datagram was dequeued
  
  	rcvMx    sync.Mutex
@@ -62,7 +78,41 @@ index bdf5dfd665cbd1b41f993e2c7f86dffc6c63d720..0b00c55ea323339eb0a39e39670c8eae
  	rcvd     chan struct{} // used to notify Receive that a new datagram was received
  
  	closeErr error
-@@ -102,14 +102,13 @@ func (h *datagramQueue) Pop() {
+@@ -34,14 +38,27 @@ type datagramQueue struct {
+ 	qlogger qlogwriter.Recorder
+ }
+ 
++// DatagramReceiveQueueEnv, when set to 1..65536 before a connection is
++// created, overrides maxDatagramRcvQueueLen for that connection. It uses the
++// same variable as the HTTP/3 per-stream queue, which reads it as well.
++const DatagramReceiveQueueEnv = "QUIC_GO_DATAGRAM_RECEIVE_QUEUE"
++
++func receiveQueueLen() int {
++	if n, err := strconv.Atoi(os.Getenv(DatagramReceiveQueueEnv)); err == nil && n > 0 && n <= 1<<16 {
++		return n
++	}
++	return maxDatagramRcvQueueLen
++}
++
+ func newDatagramQueue(hasData func(), logger utils.Logger, qlogger qlogwriter.Recorder) *datagramQueue {
+ 	return &datagramQueue{
+-		hasData: hasData,
+-		rcvd:    make(chan struct{}, 1),
+-		sent:    make(chan struct{}, 1),
+-		closed:  make(chan struct{}),
+-		logger:  logger,
+-		qlogger: qlogger,
++		rcvLimit: receiveQueueLen(),
++		hasData:  hasData,
++		rcvd:     make(chan struct{}, 1),
++		sent:     make(chan struct{}, 1),
++		closed:   make(chan struct{}),
++		logger:   logger,
++		qlogger:  qlogger,
+ 	}
+ }
+ 
+@@ -102,14 +119,13 @@ func (h *datagramQueue) Pop() {
  	}
  }
  
@@ -76,12 +126,12 @@ index bdf5dfd665cbd1b41f993e2c7f86dffc6c63d720..0b00c55ea323339eb0a39e39670c8eae
  	h.rcvMx.Lock()
 -	if len(h.rcvQueue) < maxDatagramRcvQueueLen {
 -		h.rcvQueue = append(h.rcvQueue, data)
-+	if h.rcvQueue.Len() < maxDatagramRcvQueueLen {
++	if h.rcvQueue.Len() < h.rcvLimit {
 +		h.rcvQueue.PushBack(f.Data)
  		queued = true
  		select {
  		case h.rcvd <- struct{}{}:
-@@ -139,9 +138,8 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
+@@ -139,9 +155,8 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
  	}
  	for {
  		h.rcvMx.Lock()
@@ -94,7 +144,7 @@ index bdf5dfd665cbd1b41f993e2c7f86dffc6c63d720..0b00c55ea323339eb0a39e39670c8eae
  			return data, nil
  		}
 diff --git a/datagram_queue_test.go b/datagram_queue_test.go
-index e72618637b4306f8310a5033e9c60f4524476f97..9dd2579e29d1ad8a4874564a290a5b5cebf002cf 100644
+index e72618637b4306f8310a5033e9c60f4524476f97..581c27043324c659eae9508a38eac3a3d4a8adc8 100644
 --- a/datagram_queue_test.go
 +++ b/datagram_queue_test.go
 @@ -6,6 +6,7 @@ import (
@@ -130,7 +180,7 @@ index e72618637b4306f8310a5033e9c60f4524476f97..9dd2579e29d1ad8a4874564a290a5b5c
  func TestDatagramQueueReceiveBlocking(t *testing.T) {
  	synctest.Test(t, func(t *testing.T) {
  		queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
-@@ -235,3 +254,86 @@ func TestDatagramQueueAddAfterClose(t *testing.T) {
+@@ -235,3 +254,100 @@ func TestDatagramQueueAddAfterClose(t *testing.T) {
  	require.ErrorIs(t, queue.Add(&wire.DatagramFrame{Data: []byte("foo")}), assert.AnError)
  	require.Nil(t, queue.Peek())
  }
@@ -215,5 +265,19 @@ index e72618637b4306f8310a5033e9c60f4524476f97..9dd2579e29d1ad8a4874564a290a5b5c
 +		if _, err := queue.Receive(ctx); err != nil {
 +			b.Fatal(err)
 +		}
++	}
++}
++
++func TestDatagramQueueReceiveLimitFromEnvironment(t *testing.T) {
++	t.Setenv(DatagramReceiveQueueEnv, "3")
++	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
++	for i := range 5 {
++		queue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte{byte(i)}})
++	}
++	require.Equal(t, 3, queue.rcvQueue.Len())
++
++	for _, invalid := range []string{"0", "-1", "65537", "many"} {
++		t.Setenv(DatagramReceiveQueueEnv, invalid)
++		require.Equal(t, maxDatagramRcvQueueLen, newDatagramQueue(func() {}, utils.DefaultLogger, nil).rcvLimit, invalid)
 +	}
 +}

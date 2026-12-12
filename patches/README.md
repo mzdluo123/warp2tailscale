@@ -13,12 +13,12 @@
 
 补丁按目录（即 Go 包）拆分，文件名为目录路径，`root.patch` 对应模块根目录。主要内容如下。
 
-- **gvisor**：`pkg_tcpip_transport_tcp` 是最大的一组，包含 BBR 三档、Brutal、RACK/SACK 交付采样、发包与缓冲设置及其测试；`network_*` 和 `ipfragment` 负责出口侧分片重组；`buffer`、`stack` 减少数据路径拷贝；`adapters_gonet` 暴露 TCP 指标和每连接拥塞控制。
+- **gvisor**：`pkg_tcpip_transport_tcp` 是最大的一组，包含 BBR 三档、Brutal、RACK/SACK 交付采样、发包与缓冲设置及其测试；`network_*` 和 `ipfragment` 负责出口侧分片重组；`buffer`、`stack` 减少数据路径拷贝，`stack` 还让链路侧 GRO 已校验的合并包保留校验状态；`adapters_gonet` 暴露 TCP 指标和每连接拥塞控制。
 - **tailscale**：`tsnet` 增加出口 TCP / UDP / DNS 处理入口（`Exit*` 字段）和测试；`wgengine_netstack`、`net_tstun` 实现出口报文接管和零拷贝注入；`magicsock`、`net_batching`、`netstack_gro` 是发包和 GSO 优化；`net_dns_resolver` 提供 PeerAPI DNS 转发钩子；`feature_conn25` 只调整上游测试，使其适应出口注入队列深度 32（上游为 1）。
-- **usque**：`bridge` 是进程内 WARP 后端，`bridge_destination` 是公网目的地址策略，`api` 调整 MASQUE 隧道维护。
-- **quic-go**：DATAGRAM 接收队列接管载荷，可选的 HTTP/3 32 槽环形队列，以及 `RequestStream.SendRequestHeaderIgnoringExtendedConnectSetting`。v0.66 起 HTTP/3 客户端要求服务端在 SETTINGS 中声明 Extended CONNECT，WARP 不声明，usque 经 connect-ip-go 的 `ignoreExtendedConnect` 走这个方法。
-- **wireguard**：`tun_netstack` 的转发和队列容量，`device` 的发包批处理。
-- **connect-ip-go**：CONNECT-IP 连接的数据报收发路径。
+- **usque**：`bridge` 是进程内 WARP 后端，`bridge_destination` 是公网目的地址策略，`api` 调整 MASQUE 隧道维护，并把已就绪的入站数据报成批写入 WARP 侧栈。
+- **quic-go**：DATAGRAM 接收队列接管载荷，两级接收队列深度可由 `QUIC_GO_DATAGRAM_RECEIVE_QUEUE` 设置，HTTP/3 流可一次取出已排队的多个数据报，可选的 HTTP/3 环形队列，以及 `RequestStream.SendRequestHeaderIgnoringExtendedConnectSetting`。v0.66 起 HTTP/3 客户端要求服务端在 SETTINGS 中声明 Extended CONNECT，WARP 不声明，usque 经 connect-ip-go 的 `ignoreExtendedConnect` 走这个方法。
+- **wireguard**：`tun_netstack` 的转发、队列容量和批量写入的 TCP GRO，`device` 的发包批处理。
+- **connect-ip-go**：CONNECT-IP 连接的数据报收发路径，以及成批读取已就绪数据报的 `ReadPacketSlices`。
 
 ## 修改依赖
 

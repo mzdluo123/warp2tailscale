@@ -75,6 +75,7 @@ type config struct {
 		ConfigPath       string `yaml:"config_path"`
 		Transport        string
 		PacketQueue      int  `yaml:"packet_queue_packets"`
+		ReceiveQueue     int  `yaml:"receive_queue_datagrams"`
 		HTTP3ReceiveRing bool `yaml:"http3_receive_ring"`
 		MTU              int
 		ReconnectDelay   time.Duration `yaml:"reconnect_delay"`
@@ -141,6 +142,16 @@ func (cfg config) dnsUpstreams() ([]netip.AddrPort, error) {
 	return out, nil
 }
 
+// defaultWarpReceiveQueue is the WARP datagram receive depth when
+// warp.receive_queue_datagrams is 0. Bursts from the MASQUE peer that arrive
+// while the reader is not scheduled wait here; a shallow queue dropped up to
+// 40% of inbound data in the 2-core benchmark in docs/single-core.md.
+const defaultWarpReceiveQueue = 1024
+
+func (cfg config) warpReceiveQueue() int {
+	return cmp.Or(cfg.Warp.ReceiveQueue, defaultWarpReceiveQueue)
+}
+
 // brutalRates separates line capacity from the requested payload target.
 // Existing proxy-only configurations can supply just max_brutal_mbps.
 // An explicit zero download limit opts out of that fallback.
@@ -163,6 +174,9 @@ func (cfg config) validate() error {
 		}
 		if cfg.Warp.PacketQueue < 0 || cfg.Warp.PacketQueue > 256 {
 			return errors.New("WARP packet queue must be 0..256")
+		}
+		if q := cfg.Warp.ReceiveQueue; q != 0 && (q < 32 || q > 65536) {
+			return errors.New("warp.receive_queue_datagrams must be 0 or 32..65536")
 		}
 	case egressDirect:
 	default:

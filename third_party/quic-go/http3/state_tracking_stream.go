@@ -4,13 +4,28 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"sync"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/internal/utils/ringbuffer"
 )
 
+// streamDatagramQueueLen is the default number of HTTP Datagrams queued per
+// stream before new ones are dropped.
 const streamDatagramQueueLen = 32
+
+// DatagramReceiveQueueEnv overrides streamDatagramQueueLen (1..65536) for
+// streams opened after it is set. A deeper queue absorbs bursts that arrive
+// while the reader is not scheduled, instead of dropping them.
+const DatagramReceiveQueueEnv = "QUIC_GO_DATAGRAM_RECEIVE_QUEUE"
+
+func datagramQueueLen(def int) int {
+	if n, err := strconv.Atoi(os.Getenv(DatagramReceiveQueueEnv)); err == nil && n > 0 && n <= 1<<16 {
+		return n
+	}
+	return def
+}
 
 // stateTrackingStream is an implementation of quic.Stream that delegates
 // to an underlying stream
@@ -27,6 +42,7 @@ type stateTrackingStream struct {
 	queue        [][]byte
 	useRing      bool
 	ring         *ringbuffer.RingBuffer[[]byte]
+	queueLen     int // datagrams queued before new ones are dropped
 
 	mx                sync.Mutex
 	sendStreamDone    bool
@@ -48,11 +64,19 @@ func newStateTrackingStream(s *quic.Stream, clearer streamClearer, sendDatagram 
 		clearer:      clearer,
 		sendDatagram: sendDatagram,
 		hasData:      make(chan struct{}, 1),
+		queueLen:     datagramQueueLen(streamDatagramQueueLen),
 	}
 
 	context.AfterFunc(s.Context(), t.closeSend)
 
 	return t
+}
+
+func (s *stateTrackingStream) limit() int {
+	if s.queueLen > 0 {
+		return s.queueLen
+	}
+	return streamDatagramQueueLen
 }
 
 func (s *stateTrackingStream) closeSend() {
@@ -182,14 +206,14 @@ func (s *stateTrackingStream) enqueueDatagram(data []byte) {
 	if s.useRing {
 		if s.ring == nil {
 			s.ring = new(ringbuffer.RingBuffer[[]byte])
-			s.ring.Init(streamDatagramQueueLen)
+			s.ring.Init(s.limit())
 		}
-		if s.ring.Len() == streamDatagramQueueLen {
+		if s.ring.Len() >= s.limit() {
 			return
 		}
 		s.ring.PushBack(data)
 	} else {
-		if len(s.queue) == streamDatagramQueueLen {
+		if len(s.queue) >= s.limit() {
 			return
 		}
 		s.queue = append(s.queue, data)
@@ -226,6 +250,49 @@ start:
 	case <-s.hasData:
 	}
 	goto start
+}
+
+// ReceiveDatagrams waits like ReceiveDatagram for one datagram, then also
+// returns datagrams that are already queued, up to len(dst), without waiting.
+// Draining a burst in one call saves a wakeup per datagram.
+func (s *stateTrackingStream) ReceiveDatagrams(ctx context.Context, dst [][]byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if err := context.Cause(ctx); err != nil {
+		return 0, err
+	}
+	for {
+		s.mx.Lock()
+		n := 0
+		if s.ring != nil {
+			for n < len(dst) && !s.ring.Empty() {
+				dst[n] = s.ring.PopFront()
+				n++
+			}
+		}
+		if m := min(len(dst)-n, len(s.queue)); m > 0 {
+			copy(dst[n:], s.queue[:m])
+			clear(s.queue[:m])
+			s.queue = s.queue[m:]
+			n += m
+		}
+		if n > 0 {
+			s.mx.Unlock()
+			return n, nil
+		}
+		if receiveErr := s.recvErr; receiveErr != nil {
+			s.mx.Unlock()
+			return 0, receiveErr
+		}
+		s.mx.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return 0, context.Cause(ctx)
+		case <-s.hasData:
+		}
+	}
 }
 
 func (s *stateTrackingStream) QUICStream() *quic.Stream {

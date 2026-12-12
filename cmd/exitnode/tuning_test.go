@@ -82,6 +82,9 @@ func TestRoutingAndPacingConfiguration(t *testing.T) {
 		{"undersized client send buffer", func(c *config) { c.Tailscale.TCPSendBuffer = 4095 }, false},
 		{"negative procs", func(c *config) { c.Runtime.MaxProcs = -1 }, false},
 		{"oversized WARP queue", func(c *config) { c.Warp.PacketQueue = 257 }, false},
+		{"WARP receive queue", func(c *config) { c.Warp.ReceiveQueue = 4096 }, true},
+		{"short WARP receive queue", func(c *config) { c.Warp.ReceiveQueue = 31 }, false},
+		{"oversized WARP receive queue", func(c *config) { c.Warp.ReceiveQueue = 65537 }, false},
 		{"oversized pacing burst", func(c *config) { c.Congestion.PacingBurst = 33 }, false},
 		{"oversized burst window", func(c *config) { c.Congestion.BurstWindow = 11 * time.Millisecond }, false},
 		{"negative pacing rate", func(c *config) { c.Congestion.RateLimit = -1 }, false},
@@ -239,5 +242,19 @@ proxy:
 	}
 	if u, d, _ := cfg.brutalRates(); u != 1000 || d != 80 {
 		t.Fatal(u, d)
+	}
+}
+
+func TestWarpReceiveQueueDefault(t *testing.T) {
+	cfg, err := load("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q := cfg.warpReceiveQueue(); q != defaultWarpReceiveQueue {
+		t.Fatalf("example config receive queue = %d", q)
+	}
+	cfg.Warp.ReceiveQueue = 64
+	if q := cfg.warpReceiveQueue(); q != 64 {
+		t.Fatalf("explicit receive queue = %d", q)
 	}
 }

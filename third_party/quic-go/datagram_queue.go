@@ -2,6 +2,8 @@ package quic
 
 import (
 	"context"
+	"os"
+	"strconv"
 	"sync"
 
 	"github.com/quic-go/quic-go/internal/utils"
@@ -17,6 +19,8 @@ const (
 )
 
 type datagramQueue struct {
+	rcvLimit int // received datagrams held before new ones are dropped
+
 	sendMx    sync.Mutex
 	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
 	sent      chan struct{} // used to notify Add that a datagram was dequeued
@@ -34,14 +38,27 @@ type datagramQueue struct {
 	qlogger qlogwriter.Recorder
 }
 
+// DatagramReceiveQueueEnv, when set to 1..65536 before a connection is
+// created, overrides maxDatagramRcvQueueLen for that connection. It uses the
+// same variable as the HTTP/3 per-stream queue, which reads it as well.
+const DatagramReceiveQueueEnv = "QUIC_GO_DATAGRAM_RECEIVE_QUEUE"
+
+func receiveQueueLen() int {
+	if n, err := strconv.Atoi(os.Getenv(DatagramReceiveQueueEnv)); err == nil && n > 0 && n <= 1<<16 {
+		return n
+	}
+	return maxDatagramRcvQueueLen
+}
+
 func newDatagramQueue(hasData func(), logger utils.Logger, qlogger qlogwriter.Recorder) *datagramQueue {
 	return &datagramQueue{
-		hasData: hasData,
-		rcvd:    make(chan struct{}, 1),
-		sent:    make(chan struct{}, 1),
-		closed:  make(chan struct{}),
-		logger:  logger,
-		qlogger: qlogger,
+		rcvLimit: receiveQueueLen(),
+		hasData:  hasData,
+		rcvd:     make(chan struct{}, 1),
+		sent:     make(chan struct{}, 1),
+		closed:   make(chan struct{}),
+		logger:   logger,
+		qlogger:  qlogger,
 	}
 }
 
@@ -107,7 +124,7 @@ func (h *datagramQueue) Pop() {
 func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	var queued bool
 	h.rcvMx.Lock()
-	if h.rcvQueue.Len() < maxDatagramRcvQueueLen {
+	if h.rcvQueue.Len() < h.rcvLimit {
 		h.rcvQueue.PushBack(f.Data)
 		queued = true
 		select {

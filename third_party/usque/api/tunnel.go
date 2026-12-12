@@ -103,6 +103,13 @@ func (n *NetstackAdapter) WritePacket(pkt []byte) error {
 	return err
 }
 
+// WritePackets writes a burst in one device call, so the netstack device can
+// coalesce TCP segments of one flow.
+func (n *NetstackAdapter) WritePackets(pkts [][]byte) error {
+	_, err := n.dev.Write(pkts, 0)
+	return err
+}
+
 // NewNetstackAdapter creates a new NetstackAdapter.
 func NewNetstackAdapter(dev tun.Device) TunnelDevice {
 	return &NetstackAdapter{
@@ -272,8 +279,16 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 
 		go func() {
 			defer pumps.Done()
+			// Take every datagram that is already queued, up to a batch, and
+			// hand the burst to the device at once. A device that accepts
+			// batches can coalesce TCP segments before its stack sees them.
+			batch, _ := device.(interface{ WritePackets([][]byte) error })
+			pkts := make([][]byte, 1, inboundBatch)
+			if batch != nil {
+				pkts = pkts[:inboundBatch]
+			}
 			for {
-				pkt, err := ipConn.ReadPacketSlice(true)
+				count, err := ipConn.ReadPacketSlices(true, pkts)
 				if err != nil {
 					if cfg.OpenDevice != nil || errors.As(err, new(*connectip.CloseError)) {
 						errChan <- fmt.Errorf("connection closed while reading from IP connection: %v", err)
@@ -283,8 +298,21 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 					continue
 				}
 				// Match ReadPacket's truncation after validating the full packet.
-				n := min(len(pkt), cfg.MTU)
-				if err := device.WritePacket(pkt[:n:n]); err != nil {
+				for i, pkt := range pkts[:count] {
+					n := min(len(pkt), cfg.MTU)
+					pkts[i] = pkt[:n:n]
+				}
+				if batch != nil && count > 1 {
+					err = batch.WritePackets(pkts[:count])
+				} else {
+					for _, pkt := range pkts[:count] {
+						if err = device.WritePacket(pkt); err != nil {
+							break
+						}
+					}
+				}
+				clear(pkts[:count])
+				if err != nil {
 					errChan <- fmt.Errorf("failed to write to TUN device: %v", err)
 					return
 				}
@@ -317,6 +345,10 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		waitReconnect(ctx, cfg.ReconnectDelay)
 	}
 }
+
+// inboundBatch bounds one burst from the IP connection to the device: enough
+// for a 64 KiB GRO segment of 1280-byte packets with room for other flows.
+const inboundBatch = 64
 
 func waitReconnect(ctx context.Context, d time.Duration) {
 	select {

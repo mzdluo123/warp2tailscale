@@ -402,3 +402,70 @@ func TestSendLargeDatagrams(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, icmp)
 }
+
+// batchStream drains its datagram channel without waiting, like the HTTP/3
+// stream's ReceiveDatagrams.
+type batchStream struct{ mockStream }
+
+func (b *batchStream) ReceiveDatagrams(ctx context.Context, dst [][]byte) (int, error) {
+	data, err := b.ReceiveDatagram(ctx)
+	if err != nil {
+		return 0, err
+	}
+	dst[0] = data
+	n := 1
+	for n < len(dst) {
+		select {
+		case data, ok := <-b.datagrams:
+			if !ok {
+				return n, nil
+			}
+			dst[n] = data
+			n++
+		default:
+			return n, nil
+		}
+	}
+	return n, nil
+}
+
+func TestReadPacketSlices(t *testing.T) {
+	first := append([]byte{0x40, 0}, ipv6Header...)
+	second := append([]byte{0}, ipv6Header...)
+	datagrams := make(chan []byte, 8)
+	datagrams <- append([]byte{1}, ipv6Header...) // unsupported Context ID, skipped
+	datagrams <- first
+	datagrams <- []byte{0, 0x60} // invalid IPv6 packet, skipped
+	datagrams <- second
+	c := &Conn{str: &batchStream{mockStream{datagrams: datagrams}}}
+
+	dst := make([][]byte, 8)
+	n, err := c.ReadPacketSlices(true, dst)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	require.Same(t, &first[2], &dst[0][0])
+	require.Same(t, &second[1], &dst[1][0])
+	require.Equal(t, ipv6Header, dst[1])
+	require.Nil(t, dst[2], "skipped slots must not retain datagrams")
+
+	// A burst without any valid packet does not return an empty batch.
+	datagrams <- []byte{0, 0x60}
+	datagrams <- append([]byte{0}, ipv6Header...)
+	n, err = c.ReadPacketSlices(true, dst[:1])
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.Equal(t, ipv6Header, dst[0])
+
+	datagrams <- []byte{0x40} // incomplete Context ID
+	_, err = c.ReadPacketSlices(true, dst)
+	require.ErrorContains(t, err, "connect-ip: malformed datagram")
+
+	// Streams without batching still deliver one packet per call.
+	single := make(chan []byte, 2)
+	single <- append([]byte{0}, ipv6Header...)
+	single <- append([]byte{0}, ipv6Header...)
+	c = &Conn{str: &mockStream{datagrams: single}}
+	n, err = c.ReadPacketSlices(true, dst)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+}

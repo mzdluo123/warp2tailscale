@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Diniboy1123/usque/bridge"
+	"github.com/quic-go/quic-go"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipfragment"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"tailscale.com/net/packet"
@@ -52,6 +53,10 @@ func configureEgress(ctx context.Context, cfg config, s *tsnet.Server, up <-chan
 		}, nil
 	}
 	if err := os.Setenv("QUIC_GO_HTTP3_DATAGRAM_RING", strconv.FormatBool(cfg.Warp.HTTP3ReceiveRing)); err != nil {
+		return egress{}, err
+	}
+	// Both the QUIC connection and its HTTP/3 stream read this when created.
+	if err := os.Setenv(quic.DatagramReceiveQueueEnv, strconv.Itoa(cfg.warpReceiveQueue())); err != nil {
 		return egress{}, err
 	}
 	clientRoutes := func(ctx context.Context) ([]netip.Prefix, error) {

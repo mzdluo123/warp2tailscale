@@ -78,11 +78,11 @@ type basicBrutalConn struct{ net.Conn }
 func (basicBrutalConn) SetBrutal(string, int64, int) error { return nil }
 
 func TestUnsupportedCopiesReleaseBudget(t *testing.T) {
-	for _, user := range []string{"speed-repair", "speed-redundant"} {
-		t.Run(user, func(t *testing.T) {
-			s := &Server{MaxMbps: 50, Quiet: true}
+	for _, mode := range []CopyMode{CopyRepair, CopyRedundant} {
+		t.Run(string(mode), func(t *testing.T) {
+			s := &Server{MaxMbps: 50, Quiet: true, CopyMode: mode}
 			f := &session{Server: s, peekConn: &peekConn{Conn: basicBrutalConn{}}}
-			if err := f.selectCongestionControl(t.Context(), user, "40"); err == nil {
+			if err := f.selectCongestionControl(t.Context(), "speed", "40"); err == nil {
 				t.Fatal("unsupported mode accepted")
 			}
 			if len(s.brutal.peers) != 0 {

@@ -25,6 +25,15 @@ const handshakeTimeout = 15 * time.Second
 
 type Dial func(context.Context, netip.AddrPort) (net.Conn, error)
 
+// CopyMode controls extra TCP payload copies for all proxy Brutal sessions.
+type CopyMode string
+
+const (
+	CopyNone      CopyMode = "none"
+	CopyRepair    CopyMode = "repair"
+	CopyRedundant CopyMode = "redundant"
+)
+
 // Server holds per-device Brutal accounting and must not be copied after first use.
 type Server struct {
 	DialTCP, DialUDP Dial
@@ -35,6 +44,7 @@ type Server struct {
 	ListenPacket func(string, string) (net.PacketConn, error)
 	PeerID       func(context.Context, netip.AddrPort) string
 	MaxMbps      float64 // per requested rate; 0 means 1,000,000
+	CopyMode     CopyMode
 	// MaxMbpsPerPeer caps the sum of one device's distinct active Brutal
 	// rates; 0 uses the effective MaxMbps. MaxBrutalGroupsPerPeer caps how many
 	// distinct rates it may hold; 0 uses DefaultMaxBrutalGroups.
@@ -134,12 +144,12 @@ func addrPort(a net.Addr) (netip.AddrPort, error) {
 	return netip.ParseAddrPort(a.String())
 }
 
-var speedFormat = regexp.MustCompile(`(?i)^([0-9]*\.[0-9]+|[0-9]+)(k(?:bps)?|m(?:bps)?|g(?:bps)?)?(?:@([0-9]*\.[0-9]0*|[0-9]+))?$`)
+var speedFormat = regexp.MustCompile(`(?i)^([0-9]*\.[0-9]+|[0-9]+)(k(?:bps)?|m(?:bps)?|g(?:bps)?)?$`)
 
-func parseSpeed(password string, limit float64, gain int) (int64, int, error) {
+func parseSpeed(password string, limit float64) (int64, error) {
 	m := speedFormat.FindStringSubmatch(password)
 	if m == nil {
-		return 0, 0, errors.New("invalid speed format")
+		return 0, errors.New("invalid speed format")
 	}
 	mbps, _ := strconv.ParseFloat(m[1], 64)
 	switch strings.ToLower(m[2]) {
@@ -152,29 +162,23 @@ func parseSpeed(password string, limit float64, gain int) (int64, int, error) {
 		limit = 1e6
 	}
 	if !(mbps >= 0.5 && mbps <= limit) {
-		return 0, 0, errors.New("speed outside configured range")
+		return 0, errors.New("speed outside configured range")
 	}
-	if m[3] != "" {
-		g, _ := strconv.ParseFloat(m[3], 64)
-		if !(g >= 0.5 && g <= 8 && math.Round(g*10) == g*10) {
-			return 0, 0, errors.New("gain must be 0.5..8.0 in tenths")
-		}
-		gain = int(math.Round(g * 10))
-	}
-	if gain == 0 {
-		gain = 20
-	}
-	return int64(math.Round(mbps * 125000)), gain, nil
+	return int64(math.Round(mbps * 125000)), nil
 }
+
 func (f *session) selectCongestionControl(ctx context.Context, user, password string) error {
 	f.releaseBrutal()
-	if (user != "speed" && user != "speed-redundant" && user != "speed-repair") || strings.EqualFold(password, "bbr") {
+	if user == "" && password == "" {
 		if ep, ok := f.Conn.(interface{ SetCongestionControl(string) error }); ok {
 			return ep.SetCongestionControl("bbr")
 		}
 		return nil
 	}
-	rate, gain, err := parseSpeed(password, f.MaxMbps, f.Gain)
+	if user != "speed" {
+		return errors.New("expected proxy username speed")
+	}
+	rate, err := parseSpeed(password, f.MaxMbps)
 	if err != nil {
 		return err
 	}
@@ -212,7 +216,16 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
 		return err
 	}
 	key := fmt.Sprintf("%s#speed=%d", peer, rate)
-	if user == "speed-repair" {
+	gain := f.Gain
+	if gain == 0 {
+		gain = 20
+	}
+	mode := f.CopyMode
+	if mode == "" {
+		mode = CopyNone
+	}
+	switch mode {
+	case CopyRepair:
 		conn, ok := f.Conn.(interface {
 			SetBrutalRepairCopies(string, int64, int) error
 		})
@@ -221,7 +234,7 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
 		} else {
 			err = conn.SetBrutalRepairCopies(key, rate, gain)
 		}
-	} else if user == "speed-redundant" {
+	case CopyRedundant:
 		copies, ok := f.Conn.(interface {
 			SetBrutalWithDataCopies(string, int64, int, bool) error
 		})
@@ -230,8 +243,10 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
 		} else {
 			err = copies.SetBrutalWithDataCopies(key, rate, gain, true)
 		}
-	} else {
+	case CopyNone:
 		err = ep.SetBrutal(key, rate, gain)
+	default:
+		err = errors.New("invalid Brutal copy mode")
 	}
 	if err != nil {
 		release()
@@ -239,7 +254,7 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
 	}
 	f.release = release
 	if !f.Quiet {
-		log.Printf("proxy=%s src=%s brutal_bytes_per_second=%d gain_tenths=%d data_copies=%t policy=%s", f.protocol, f.src, rate, gain, user != "speed", user)
+		log.Printf("proxy=%s src=%s brutal_bytes_per_second=%d gain_tenths=%d copy_mode=%s", f.protocol, f.src, rate, gain, mode)
 	}
 	return nil
 }

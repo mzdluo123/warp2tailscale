@@ -86,6 +86,7 @@ proxy:
   enabled: true
   listen: ":1080"
   max_brutal_mbps: 1000
+  brutal_copy_mode: none
   max_brutal_mbps_per_peer: 0
   idle_timeout: 5m
 ```
@@ -94,17 +95,27 @@ proxy:
 
 ```bash
 curl --proxy http://warp-bbr-exit-mvp:1080 https://example.com/
-curl --proxy http://warp-bbr-exit-mvp:1080 --proxy-user 'speed:500@2.5' http://example.com/
+curl --proxy http://warp-bbr-exit-mvp:1080 --proxy-user 'speed:500' http://example.com/
 curl --proxy socks5h://warp-bbr-exit-mvp:1080 --proxy-user 'speed:12.5' https://example.com/
 ```
 
-代理连接默认使用 BBR，与出口节点的全局 `congestion.type` 独立。免认证、使用其他用户名，或通过 `speed:bbr` 显式选择时，均使用 BBR（密码 `bbr` 忽略大小写）。通过 HTTP Basic 或 SOCKS5 提交 `speed:<rate>[@gain]` 可将本条客户端侧 TCP 连接切换到 Brutal。速率默认以十进制 Mbps 表示，可用 `k` / `kbps`、`m` / `mbps`、`g` / `gbps`（忽略大小写），例如 `500k`、`12.5`、`1Gbps`。可选后缀如 `@2.5` 指定窗口增益，范围 0.5–8.0，步长 0.1，默认继承 `congestion.brutal.cwnd_gain`（缺省 2.0）。速率下限 0.5 Mbps，上限为 `proxy.max_brutal_mbps`，设为 0 或省略时使用 1,000,000 Mbps。非法参数会收到 HTTP 400 或 SOCKS5 子协商失败。
+不填代理用户名和密码时，客户端侧 TCP 默认使用 BBR，与出口节点的全局 `congestion.type` 独立。要使用 Brutal，HTTP Basic 和 SOCKS5 都只填用户名 `speed`，密码填目标速率。例如 `speed:40` 表示 40 Mbps。速率默认以十进制 Mbps 表示，支持 `k` / `kbps`、`m` / `mbps`、`g` / `gbps`（忽略大小写），例如 `500k`、`12.5`、`1Gbps`。下限为 0.5 Mbps，上限为 `proxy.max_brutal_mbps`，设为 0 或省略时使用 1,000,000 Mbps。用户名或速率无效时，HTTP 返回 400，SOCKS5 用户名密码协商失败。
 
-对于能复现高丢包、长 RTT 和 Windows 乱序队列积压的下载，可在该条 HTTP 或 SOCKS5 连接显式使用用户名 `speed-redundant`，密码沿用 `速率@增益` 的格式。例如 `speed-redundant:40@2` 让发送端为每个 TCP 数据段提交两份相同载荷，包含重传。接收端使用原版 TCP。两份都消耗同一个 Brutal 发送预算，40 Mbps 目标在补偿前约有 20 Mbps 的有效载荷上限。低丢包或接收端能充分利用原速率时，使用普通 `speed` 更合适。[Windows 单连接实测与选用条件](docs/research/2026-12-04-loss-recovery/README.md)
+管理员在服务端 YAML 中统一设置代理 Brutal 连接的副本策略和窗口增益，修改后重启节点。
 
-若希望仅在 TCP 判定需要重传时才多花一份带宽，可在单条连接上使用 `speed-repair:40@2`。新数据首发一份，每次重传载荷时额外发送一份。普通 `speed`、`speed-repair` 与 `speed-redundant` 在同一客户端、同一目标速率下共用发送预算。实际收益随丢包分布变化，可在同一链路上与普通 `speed` 交替比较。[仅重传双发的 Windows 配对测试](docs/research/2026-12-04-loss-recovery/retransmit-only/README.md)
+| `proxy.brutal_copy_mode` | 首发份数 | 每次重传份数 |
+|---|---:|---:|
+| `none`（默认） | 1 | 1 |
+| `repair` | 1 | 2 |
+| `redundant` | 2 | 2 |
 
-发送端按字节区间记录已成功提交过副本的序号。DSACK 落在这些区间内时仍计入统计，RACK 只用其余 DSACK 推断是否需要放宽乱序等待。记录范围覆盖累计 ACK 后方最多 1 GiB 的序号空间，最多保存 512 个区间。普通 `speed` 和默认 BBR 继续沿用各自的发送与恢复设置。
+副本与原始数据共享速率预算。例如设置 `redundant` 后，`speed:40` 在丢包补偿前最多传输约 20 Mbps 的有效载荷。窗口增益沿用 `congestion.brutal.cwnd_gain`，默认 2.0，范围 0.5–8.0，步长 0.1。副本策略只对代理的 Brutal 连接生效。
+
+**旧客户端迁移**
+
+使用 `speed-repair` 或 `speed-redundant` 的客户端改用 `speed`，由管理员选择 `repair` 或 `redundant`。密码中去掉 `@增益`，例如 `40@2` 改为 `40`。原来使用 `speed:bbr` 或其他用户名选择 BBR 的客户端请清空用户名和密码。
+
+发送端按字节区间记录已成功提交过副本的序号。DSACK 落在这些区间内时仍计入统计，RACK 只用其余 DSACK 推断是否需要放宽乱序等待。记录范围覆盖累计 ACK 后方最多 1 GiB 的序号空间，最多保存 512 个区间。历史对照见[全程双发](docs/research/2026-12-04-loss-recovery/README.md)和[仅重传双发](docs/research/2026-12-04-loss-recovery/retransmit-only/README.md)。
 
 同一设备请求相同速率的 TCP 连接共享发送预算，设备身份查询失败时按客户端 IP 分组。不同速率各自成组，但同一设备所有活跃速率之和不能超过 `proxy.max_brutal_mbps_per_peer`（0 表示沿用 `max_brutal_mbps`），同时存在的不同速率数不超过 `proxy.max_brutal_groups_per_peer`（0 表示 4）。超出时 HTTP 返回 429，SOCKS5 子协商失败；加入已有速率组的连接不额外占用额度，连接关闭后额度释放。使用 SOCKS5 时客户端可同时提供两种认证方法，节点优先选择用户名密码以读取调速参数。可设置 `logging.quiet_flows: false` 查看流日志及 TCP 指标。
 

@@ -318,6 +318,21 @@ func (s *sender) detectTLPRecovery(ack seqnum.Value, rcvdSeg *segment) {
 	s.ep.stack.Stats().TCP.TLPRecovery.Increment()
 }
 
+// fragmentedFlight reports a dense set of disjoint SACK ranges. Require
+// at least eight ranges and at most 50 SACKed packets per range on average.
+// This is a proxy for scattered gaps, not a measurement of packet loss.
+//
+// +checklocks:rc.snd.ep.mu
+func (rc *rackControl) fragmentedFlight() bool {
+	const minRanges, maxPacketsPerRange = 8, 50
+	s := rc.snd
+	if s.SackedOut < minRanges {
+		return false
+	}
+	ranges := s.ep.scoreboard.ranges.Len()
+	return ranges >= minRanges && s.SackedOut <= ranges*maxPacketsPerRange
+}
+
 // updateRACKReorderWindow updates the reorder window.
 // See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
 //   - Step 4: Update RACK reordering window
@@ -391,6 +406,13 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	snd.rtt.Lock()
 	srtt := snd.rtt.TCPRTTState.SRTT
 	snd.rtt.Unlock()
+	// A DSACK for one redundant repair can otherwise delay all outstanding
+	// repairs by up to a full RTT. Restore the initial allowance on a
+	// fragmented flight. Later DSACKs can still grow it as gaps clear.
+	if rc.ReoWndIncr > 1 && rc.fragmentedFlight() {
+		rc.ReoWndIncr = 1
+		rc.ReoWndPersist = 0
+	}
 	rc.ReoWnd = time.Duration((int64(rc.minRTT) / 4) * int64(rc.ReoWndIncr))
 	if srtt < rc.ReoWnd {
 		rc.ReoWnd = srtt

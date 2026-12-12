@@ -38,10 +38,11 @@ type config struct {
 	Proxy struct {
 		Enabled     bool
 		Listen      string
-		MaxMbps     float64       `yaml:"max_brutal_mbps"`
-		PeerMbps    float64       `yaml:"max_brutal_mbps_per_peer"`
-		PeerGroups  int           `yaml:"max_brutal_groups_per_peer"`
-		IdleTimeout time.Duration `yaml:"idle_timeout"`
+		MaxMbps     float64        `yaml:"max_brutal_mbps"`
+		CopyMode    proxy.CopyMode `yaml:"brutal_copy_mode"`
+		PeerMbps    float64        `yaml:"max_brutal_mbps_per_peer"`
+		PeerGroups  int            `yaml:"max_brutal_groups_per_peer"`
+		IdleTimeout time.Duration  `yaml:"idle_timeout"`
 	}
 	Egress struct {
 		Mode string
@@ -179,6 +180,11 @@ func (cfg config) validate() error {
 	}
 	if g := cfg.Proxy.PeerGroups; g < 0 || g > 64 {
 		return errors.New("proxy.max_brutal_groups_per_peer must be 0..64")
+	}
+	switch cfg.Proxy.CopyMode {
+	case "", proxy.CopyNone, proxy.CopyRepair, proxy.CopyRedundant:
+	default:
+		return errors.New("proxy.brutal_copy_mode must be none, repair or redundant")
 	}
 	if cfg.Proxy.IdleTimeout < 0 {
 		return errors.New("proxy.idle_timeout must be nonnegative")
@@ -336,13 +342,16 @@ func run(ctx context.Context, cfg config) error {
 				}
 				return ""
 			},
-			MaxMbps:        cfg.Proxy.MaxMbps,
-			Gain:           gain,
-			IdleTimeout:    cfg.Proxy.IdleTimeout,
-			TCPIdleTimeout: cfg.TCP.IdleTimeout,
-			DNSOnly:        cfg.Policy.UDP == "dns-only",
-			BlockQUIC:      cfg.Policy.BlockQUIC443,
-			Quiet:          cfg.Logging.QuietFlows,
+			MaxMbps:                cfg.Proxy.MaxMbps,
+			MaxMbpsPerPeer:         cfg.Proxy.PeerMbps,
+			MaxBrutalGroupsPerPeer: cfg.Proxy.PeerGroups,
+			CopyMode:               cfg.Proxy.CopyMode,
+			Gain:                   gain,
+			IdleTimeout:            cfg.Proxy.IdleTimeout,
+			TCPIdleTimeout:         cfg.TCP.IdleTimeout,
+			DNSOnly:                cfg.Policy.UDP == "dns-only",
+			BlockQUIC:              cfg.Policy.BlockQUIC443,
+			Quiet:                  cfg.Logging.QuietFlows,
 		}
 		proxyDone = make(chan error, 1)
 		go func() { defer close(proxyDone); proxyDone <- server.Serve(flowCtx, ln) }()

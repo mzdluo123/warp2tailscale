@@ -249,7 +249,7 @@ func (cfg config) validate() error {
 	switch cfg.Congestion.Type {
 	case "brutal":
 		if !(target >= .5 && target <= 1e6) {
-			return errors.New("Brutal requires a target or line rate of 0.5..1000000 Mbps")
+			return errors.New("congestion.brutal requires a target or line rate of 0.5..1000000 Mbps")
 		}
 	case "bbr", "cubic", "reno":
 	default:

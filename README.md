@@ -17,7 +17,7 @@ Tailscale 客户端 ⇄ WireGuard ⇄ tsnet ── TCP/UDP 中继 ── 宿主�
 | Tailscale 出口 DNS | PeerAPI 检查客户端权限和查询名，再经 WARP 向 `dns.upstreams`（默认 `1.1.1.1`、`1.0.0.1`、`2606:4700:4700::1111` 的 53 端口）查询。 | 同样的 PeerAPI 校验，经宿主机连接 `dns.upstreams`。 |
 | 公网 IPv4 / IPv6 ICMP | 支持 echo 和流关联的 ICMP 错误，包括超时、不可达和 MTU 通知。 | 支持 echo。UDP socket 收到的不可达、Packet Too Big 等错误目前不会转成客户端侧 ICMP 报文。 |
 
-出口 DNS 和代理解析共用一个解析器：按顺序尝试 `dns.upstreams`，每个上游保持一条可流水线复用的 TCP 连接（RFC 7766），空闲 10 秒后关闭；未命中缓存的查询只需一个往返，不再每次握手。成功和否定应答（NXDOMAIN、NODATA，按 SOA 计算）按 TTL 缓存，最长 1 小时，`dns.cache_entries` 控制条数（0 为 4096，-1 关闭）。缓存按查询名的原始大小写、类型以及 RD、CD、DO 位区分，返回时按已缓存时长递减各记录 TTL。
+出口 DNS 和代理解析共用一个解析器：按顺序尝试 `dns.upstreams`，每个上游保持一条可流水线复用的 TCP 连接（RFC 7766），空闲 10 秒后关闭；未命中缓存的查询只需一个往返，不再每次握手。成功和否定应答（NXDOMAIN、NODATA，按 SOA 计算）按 TTL 缓存，最长 1 小时，`dns.cache_entries` 控制条数（0 为 4096，-1 关闭）。缓存按除事务 ID 外的完整查询报文区分（包括大小写、标志位和 EDNS 选项），超过 4096 字节的查询直接转发且不缓存，返回时按已缓存时长递减各记录 TTL。
 
 `policy.udp: all` 允许任意公网目的端口，默认拦截 UDP/443 上可识别的 QUIC 流量。`dns-only` 限制为 UDP/53。PeerAPI DNS 在两种模式下都使用 TCP。设置 `policy.icmp: true` 开启公网 echo。 直连在隔离网络中验证了双栈 1200 字节 UDP 回显。超过 Tailscale MTU 的 UDP 回包依赖客户端路径上的分片重组，2400 字节 IPv4 回显在 tsnet 客户端测试中超时。
 

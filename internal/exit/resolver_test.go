@@ -15,7 +15,7 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func query(t *testing.T, id uint16, name string, typ dnsmessage.Type) []byte {
+func query(t testing.TB, id uint16, name string, typ dnsmessage.Type) []byte {
 	t.Helper()
 	msg := dnsmessage.Message{
 		Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
@@ -32,7 +32,7 @@ func query(t *testing.T, id uint16, name string, typ dnsmessage.Type) []byte {
 // names return NXDOMAIN with an SOA; others return one A record (TTL 60).
 // Replies are written in reverse order of a pair to exercise ID matching.
 type fakeUpstream struct {
-	t       *testing.T
+	t       testing.TB
 	dials   atomic.Int32
 	queries atomic.Int32
 	oneShot bool // close after each reply, like a resolver dropping idle TCP
@@ -233,5 +233,69 @@ func TestCacheTTLIgnoresOPTAndTruncation(t *testing.T) {
 	b[2] |= 0x02
 	if _, ok := cacheTTL(b); ok {
 		t.Fatal("cached a truncated reply")
+	}
+}
+
+func BenchmarkResolverCacheHit(b *testing.B) {
+	u := &fakeUpstream{t: b}
+	r := NewResolver(u.dial, nil, 0)
+	defer r.Close()
+	q := query(b, 1, "www.example.org.", dnsmessage.TypeA)
+	ctx := b.Context()
+	if _, err := r.Exchange(ctx, q); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := r.Exchange(ctx, q); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+	if u.queries.Load() != 1 {
+		b.Fatal("unexpected cache miss")
+	}
+}
+
+func TestResolverCacheSeparatesEDNS(t *testing.T) {
+	u := &fakeUpstream{t: t}
+	r := NewResolver(u.dial, nil, 0)
+	defer r.Close()
+	var m dnsmessage.Message
+	if err := m.Unpack(query(t, 1, "a.test.", dnsmessage.TypeA)); err != nil {
+		t.Fatal(err)
+	}
+	var opt dnsmessage.ResourceHeader
+	if err := opt.SetEDNS0(1232, dnsmessage.RCodeSuccess, false); err != nil {
+		t.Fatal(err)
+	}
+	for i, size := range []int{0, 1232, 4096, 1232, 0} {
+		m.ID = uint16(i)
+		m.Additionals = nil
+		if size != 0 {
+			opt.Class = dnsmessage.Class(size)
+			m.Additionals = []dnsmessage.Resource{{Header: opt, Body: &dnsmessage.OPTResource{}}}
+		}
+		q, err := m.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := r.Exchange(t.Context(), q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got dnsmessage.Message
+		if err := got.Unpack(reply); err != nil {
+			t.Fatal(err)
+		}
+		if got.ID != m.ID || len(got.Additionals) != len(m.Additionals) || (size != 0 && got.Additionals[0].Header.Class != opt.Class) {
+			t.Fatalf("wrong cached reply for ID %d, EDNS size %d", m.ID, size)
+		}
+	}
+	if n := u.queries.Load(); n != 3 {
+		t.Fatalf("got %d upstream queries, want 3", n)
 	}
 }

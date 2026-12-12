@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/http"
 	"testing"
 )
@@ -69,5 +70,24 @@ func TestHTTPBrutalDeviceBudget(t *testing.T) {
 	<-f.changes
 	if got := connect("20"); got != 200 {
 		t.Fatalf("within total: %d", got)
+	}
+}
+
+type basicBrutalConn struct{ net.Conn }
+
+func (basicBrutalConn) SetBrutal(string, int64, int) error { return nil }
+
+func TestUnsupportedCopiesReleaseBudget(t *testing.T) {
+	for _, mode := range []CopyMode{CopyRepair, CopyRedundant} {
+		t.Run(string(mode), func(t *testing.T) {
+			s := &Server{MaxMbps: 50, Quiet: true, CopyMode: mode}
+			f := &session{Server: s, peekConn: &peekConn{Conn: basicBrutalConn{}}}
+			if err := f.selectCongestionControl(t.Context(), "speed", "40"); err == nil {
+				t.Fatal("unsupported mode accepted")
+			}
+			if len(s.brutal.peers) != 0 {
+				t.Fatal("failed selection retained device budget")
+			}
+		})
 	}
 }

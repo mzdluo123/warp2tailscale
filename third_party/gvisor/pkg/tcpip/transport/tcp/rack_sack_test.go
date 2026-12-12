@@ -246,3 +246,47 @@ func TestBBRSelectiveACKWithoutRACK(t *testing.T) {
 		t.Fatalf("final delivery: %d", b.delivered)
 	}
 }
+
+func TestRACKFragmentedFlight(t *testing.T) {
+	const mss = 1200
+	for _, tc := range []struct {
+		name                    string
+		ranges, packetsPerRange int
+		reset                   bool
+	}{
+		{"few gaps", 7, 1, false},
+		{"sparse gaps", 8, 51, false},
+		{"dense gaps", 8, 50, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, 0)}}
+			s.rc.init(s, 0)
+			s.rc.minRTT = 200 * time.Millisecond
+			s.rtt.SRTT = s.rc.minRTT
+			s.rc.Reord = true
+			s.rc.ReoWndIncr = 2
+			for range tc.ranges {
+				start := s.SndNxt.Add(mss)
+				s.SndNxt = start.Add(seqnum.Size(tc.packetsPerRange * mss))
+				s.ep.scoreboard.Insert(header.SACKBlock{Start: start, End: s.SndNxt})
+				s.SackedOut += tc.packetsPerRange
+			}
+			s.rc.setDSACKSeen(true)
+			s.rc.updateRACKReorderWindow()
+			want := 150 * time.Millisecond
+			if tc.reset {
+				want = 50 * time.Millisecond
+			}
+			if s.rc.ReoWnd != want {
+				t.Fatalf("reordering window = %v, want %v", s.rc.ReoWnd, want)
+			}
+			s.SndUna = s.SndNxt
+			s.retireSACK()
+			s.SackedOut = 0
+			s.rc.updateRACKReorderWindow()
+			if got := s.rc.ReoWnd; got != want+50*time.Millisecond {
+				t.Fatalf("window after gaps cleared = %v, want %v", got, want+50*time.Millisecond)
+			}
+		})
+	}
+}

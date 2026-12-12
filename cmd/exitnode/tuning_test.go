@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"warp2tailscale/internal/proxy"
 )
 
 func TestUDPGSOConfig(t *testing.T) {
@@ -136,8 +138,19 @@ func TestProxyConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if example.Proxy.Enabled || example.Proxy.Listen != ":1080" {
+	if example.Proxy.Enabled || example.Proxy.Listen != ":1080" || example.Proxy.CopyMode != "none" {
 		t.Fatal(example.Proxy)
+	}
+	for _, tc := range []struct {
+		mode proxy.CopyMode
+		ok   bool
+	}{{"", true}, {"none", true}, {"repair", true}, {"redundant", true}, {"speed-repair", false}, {"unknown", false}} {
+		cfg := example
+		cfg.Proxy.Enabled = true
+		cfg.Proxy.CopyMode = tc.mode
+		if err := cfg.validate(); (err == nil) != tc.ok {
+			t.Errorf("copy mode %q: %v", tc.mode, err)
+		}
 	}
 	for _, tc := range []struct {
 		listen string

@@ -2808,7 +2808,7 @@ index aa4f2d15f217dd1161a3377acdb217a608a7f3a7..711117db2e8487d1dc56ec23b1080436
  		lingerTimeout:              DefaultTCPLingerTimeout,
  		timeWaitTimeout:            DefaultTCPTimeWaitTimeout,
 diff --git a/pkg/tcpip/transport/tcp/rack.go b/pkg/tcpip/transport/tcp/rack.go
-index f452f8a8f15160a9e1626a3d9bf75c1532207139..eb1d48a10cb3771bc7c2b04b4e236a24f5db756e 100644
+index f452f8a8f15160a9e1626a3d9bf75c1532207139..2659a782b11604db5d4de2cb11edbece9ecbb4ca 100644
 --- a/pkg/tcpip/transport/tcp/rack.go
 +++ b/pkg/tcpip/transport/tcp/rack.go
 @@ -15,9 +15,11 @@
@@ -2823,7 +2823,29 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..eb1d48a10cb3771bc7c2b04b4e236a24
  	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
  )
  
-@@ -345,21 +347,22 @@ func (rc *rackControl) updateRACKReorderWindow() {
+@@ -316,6 +318,21 @@ func (s *sender) detectTLPRecovery(ack seqnum.Value, rcvdSeg *segment) {
+ 	s.ep.stack.Stats().TCP.TLPRecovery.Increment()
+ }
+ 
++// fragmentedFlight reports a dense set of disjoint SACK ranges. Require
++// at least eight ranges and at most 50 SACKed packets per range on average.
++// This is a proxy for scattered gaps, not a measurement of packet loss.
++//
++// +checklocks:rc.snd.ep.mu
++func (rc *rackControl) fragmentedFlight() bool {
++	const minRanges, maxPacketsPerRange = 8, 50
++	s := rc.snd
++	if s.SackedOut < minRanges {
++		return false
++	}
++	ranges := s.ep.scoreboard.ranges.Len()
++	return ranges >= minRanges && s.SackedOut <= ranges*maxPacketsPerRange
++}
++
+ // updateRACKReorderWindow updates the reorder window.
+ // See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
+ //   - Step 4: Update RACK reordering window
+@@ -345,21 +362,22 @@ func (rc *rackControl) updateRACKReorderWindow() {
  	//   RACK.rtt_seq = SND.NXT
  	//   RACK.reo_wnd_persist = 16
  	if dsackSeen {
@@ -2851,7 +2873,21 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..eb1d48a10cb3771bc7c2b04b4e236a24
  
  	// Reorder window is zero during loss recovery, or when the number of
  	// DUPACKs exceeds the classic DUPACKthreshold.
-@@ -407,8 +410,10 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
+@@ -388,6 +406,13 @@ func (rc *rackControl) updateRACKReorderWindow() {
+ 	snd.rtt.Lock()
+ 	srtt := snd.rtt.TCPRTTState.SRTT
+ 	snd.rtt.Unlock()
++	// A DSACK for one redundant repair can otherwise delay all outstanding
++	// repairs by up to a full RTT. Restore the initial allowance on a
++	// fragmented flight. Later DSACKs can still grow it as gaps clear.
++	if rc.ReoWndIncr > 1 && rc.fragmentedFlight() {
++		rc.ReoWndIncr = 1
++		rc.ReoWndPersist = 0
++	}
+ 	rc.ReoWnd = time.Duration((int64(rc.minRTT) / 4) * int64(rc.ReoWndIncr))
+ 	if srtt < rc.ReoWnd {
+ 		rc.ReoWnd = srtt
+@@ -407,8 +432,10 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
  	var timeout time.Duration
  	numLost := 0
  	clockResolution := rc.snd.ep.stack.ClockResolution()
@@ -2863,7 +2899,7 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..eb1d48a10cb3771bc7c2b04b4e236a24
  			continue
  		}
  
-@@ -425,6 +430,10 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
+@@ -425,6 +452,10 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
  			// zero during recovery.
  			timeRemaining := seg.xmitTime.Sub(rcvTime) + rc.RTT + rc.ReoWnd + clockResolution
  			if timeRemaining < 0 || (timeRemaining == 0 && clockResolution == 0) {
@@ -2874,7 +2910,7 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..eb1d48a10cb3771bc7c2b04b4e236a24
  				seg.lost = true
  				numLost++
  			} else {
-@@ -496,6 +505,8 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+@@ -496,6 +527,8 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
  	}
  
  	var dataSent bool
@@ -2883,7 +2919,7 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..eb1d48a10cb3771bc7c2b04b4e236a24
  	// Iterate the writeList and retransmit the segments which are marked
  	// as lost by RACK.
  	for seg := snd.writeList.Front(); seg != nil && seg.xmitCount > 0; seg = seg.Next() {
-@@ -507,8 +518,15 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+@@ -507,8 +540,15 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
  			continue
  		}
  
@@ -2901,7 +2937,7 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..eb1d48a10cb3771bc7c2b04b4e236a24
  			seg.lost = false
  			continue
  		}
-@@ -518,7 +536,8 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+@@ -518,7 +558,8 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
  			break
  		}
  
@@ -2913,10 +2949,10 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..eb1d48a10cb3771bc7c2b04b4e236a24
  		dataSent = true
 diff --git a/pkg/tcpip/transport/tcp/rack_sack_test.go b/pkg/tcpip/transport/tcp/rack_sack_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..9eebbafdbbabcc80fac1d1ea27c813ae06442e5f
+index 0000000000000000000000000000000000000000..f1fb5af825f89bceaab73ff913ffb6b707b0689a
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/rack_sack_test.go
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,292 @@
 +package tcp
 +
 +import (
@@ -3163,6 +3199,50 @@ index 0000000000000000000000000000000000000000..9eebbafdbbabcc80fac1d1ea27c813ae
 +	ack(3000, 0, 0)
 +	if b.delivered != 3000 {
 +		t.Fatalf("final delivery: %d", b.delivered)
++	}
++}
++
++func TestRACKFragmentedFlight(t *testing.T) {
++	const mss = 1200
++	for _, tc := range []struct {
++		name                    string
++		ranges, packetsPerRange int
++		reset                   bool
++	}{
++		{"few gaps", 7, 1, false},
++		{"sparse gaps", 8, 51, false},
++		{"dense gaps", 8, 50, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, 0)}}
++			s.rc.init(s, 0)
++			s.rc.minRTT = 200 * time.Millisecond
++			s.rtt.SRTT = s.rc.minRTT
++			s.rc.Reord = true
++			s.rc.ReoWndIncr = 2
++			for range tc.ranges {
++				start := s.SndNxt.Add(mss)
++				s.SndNxt = start.Add(seqnum.Size(tc.packetsPerRange * mss))
++				s.ep.scoreboard.Insert(header.SACKBlock{Start: start, End: s.SndNxt})
++				s.SackedOut += tc.packetsPerRange
++			}
++			s.rc.setDSACKSeen(true)
++			s.rc.updateRACKReorderWindow()
++			want := 150 * time.Millisecond
++			if tc.reset {
++				want = 50 * time.Millisecond
++			}
++			if s.rc.ReoWnd != want {
++				t.Fatalf("reordering window = %v, want %v", s.rc.ReoWnd, want)
++			}
++			s.SndUna = s.SndNxt
++			s.retireSACK()
++			s.SackedOut = 0
++			s.rc.updateRACKReorderWindow()
++			if got := s.rc.ReoWnd; got != want+50*time.Millisecond {
++				t.Fatalf("window after gaps cleared = %v, want %v", got, want+50*time.Millisecond)
++			}
++		})
 +	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/resend_timer_test.go b/pkg/tcpip/transport/tcp/resend_timer_test.go

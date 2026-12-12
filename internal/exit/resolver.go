@@ -70,15 +70,19 @@ func NewResolver(dial func(context.Context, netip.AddrPort) (net.Conn, error), u
 
 // Exchange answers one standard query. The reply carries the query's ID.
 func (r *Resolver) Exchange(ctx context.Context, q []byte) ([]byte, error) {
-	h, question, key, err := parseQuery(q)
-	if err != nil {
-		return nil, err
-	}
-	if r.cache != nil {
-		if answer := r.cache.get(key, r.now()); answer != nil {
-			binary.BigEndian.PutUint16(answer, h.ID)
+	// Only validated queries populate the cache. Match the entire wire query
+	// except the transaction ID, including name case, flags and EDNS options.
+	// Bound retained keys even for large, padded TCP queries.
+	cacheable := r.cache != nil && len(q) >= 12 && len(q) <= 4096
+	if cacheable {
+		if answer := r.cache.get(q[2:], r.now()); answer != nil {
+			copy(answer[:2], q[:2])
 			return answer, nil
 		}
+	}
+	h, question, err := parseQuery(q)
+	if err != nil {
+		return nil, err
 	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -103,8 +107,8 @@ func (r *Resolver) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 			err = checkAnswer(answer, h.ID, question)
 		}
 		if err == nil {
-			if r.cache != nil {
-				r.cache.put(key, answer, r.now())
+			if cacheable {
+				r.cache.put(string(q[2:]), answer, r.now())
 			}
 			return answer, nil
 		}
@@ -169,44 +173,21 @@ func PeerDNS(ctx context.Context, q []byte, dial func(context.Context, netip.Add
 	return r.Exchange(ctx, q)
 }
 
-func parseQuery(q []byte) (dnsmessage.Header, dnsmessage.Question, string, error) {
+func parseQuery(q []byte) (dnsmessage.Header, dnsmessage.Question, error) {
 	var zero dnsmessage.Question
 	if len(q) < 12 || len(q) > 65535 || binary.BigEndian.Uint16(q[4:6]) != 1 {
-		return dnsmessage.Header{}, zero, "", errors.New("expected one DNS question")
+		return dnsmessage.Header{}, zero, errors.New("expected one DNS question")
 	}
 	var p dnsmessage.Parser
 	h, err := p.Start(q)
 	if err != nil || h.Response || h.OpCode != 0 {
-		return h, zero, "", errors.New("invalid DNS query")
+		return h, zero, errors.New("invalid DNS query")
 	}
 	question, err := p.Question()
 	if err != nil {
-		return h, zero, "", err
+		return h, zero, err
 	}
-	// The DO bit changes which records an answer carries.
-	do := false
-	if err = p.SkipAllQuestions(); err == nil {
-		if err = p.SkipAllAnswers(); err == nil {
-			if err = p.SkipAllAuthorities(); err == nil {
-				for {
-					rh, err := p.AdditionalHeader()
-					if err != nil {
-						break
-					}
-					if rh.Type == dnsmessage.TypeOPT {
-						do = rh.DNSSECAllowed()
-					}
-					if p.SkipAdditional() != nil {
-						break
-					}
-				}
-			}
-		}
-	}
-	// Names are compared byte for byte so that a cached reply repeats the
-	// query's letter case (DNS 0x20).
-	key := fmt.Sprintf("%s|%d|%d|%t|%t|%t", question.Name.String(), question.Type, question.Class, h.RecursionDesired, h.CheckingDisabled, do)
-	return h, question, key, nil
+	return h, question, nil
 }
 
 func checkAnswer(answer []byte, id uint16, question dnsmessage.Question) error {
@@ -360,22 +341,27 @@ type dnsCacheEntry struct {
 	stored, expiry time.Time
 }
 
-func (c *dnsCache) get(key string, now time.Time) []byte {
+func (c *dnsCache) get(key []byte, now time.Time) []byte {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	el := c.entries[key]
+	el := c.entries[string(key)]
 	if el == nil {
+		c.mu.Unlock()
 		return nil
 	}
 	e := el.Value.(*dnsCacheEntry)
 	if !now.Before(e.expiry) {
 		c.order.Remove(el)
-		delete(c.entries, key)
+		delete(c.entries, e.key)
+		c.mu.Unlock()
 		return nil
 	}
 	c.order.MoveToFront(el)
+	c.mu.Unlock() // Entries are immutable, even after eviction or replacement.
 	msg := append([]byte(nil), e.msg...)
-	age := uint32(now.Sub(e.stored) / time.Second)
+	age := uint32(max(0, now.Sub(e.stored)/time.Second))
+	if age == 0 {
+		return msg
+	}
 	if walkRecords(msg, func(_ int, typ uint16, ttl []byte, _ []byte) {
 		if typ != uint16(dnsmessage.TypeOPT) {
 			binary.BigEndian.PutUint32(ttl, binary.BigEndian.Uint32(ttl)-min(age, binary.BigEndian.Uint32(ttl)))

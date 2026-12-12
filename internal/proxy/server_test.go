@@ -20,23 +20,22 @@ func TestSpeed(t *testing.T) {
 	for _, tc := range []struct {
 		input string
 		rate  int64
-		gain  int
 	}{
-		{".5@.5", 62500, 5}, {"500", 62500000, 23}, {"12.5", 1562500, 23}, {"500K", 62500, 23}, {"500KBPS@0.5", 62500, 5},
-		{"1m", 125000, 23}, {"2Mbps", 250000, 23}, {"0.001g", 125000, 23}, {"1GbPs@8.0", 125000000, 80}, {"500@2.5", 62500000, 25},
+		{".5", 62500}, {"500", 62500000}, {"12.5", 1562500}, {"500K", 62500}, {"500KBPS", 62500},
+		{"1m", 125000}, {"2Mbps", 250000}, {"0.001g", 125000}, {"1GbPs", 125000000},
 	} {
-		r, g, e := parseSpeed(tc.input, 1000, 23)
-		if e != nil || r != tc.rate || g != tc.gain {
-			t.Errorf("%q: %d %d %v", tc.input, r, g, e)
+		r, e := parseSpeed(tc.input, 1000)
+		if e != nil || r != tc.rate {
+			t.Errorf("%q: %d %v", tc.input, r, e)
 		}
 	}
-	for _, s := range []string{"", "0", "499k", "1.001g", "NaN", "Inf", "+1", "1e2", "12mb", "500@", "10@2.55", "10@0.4", "10@8.1", "10@2@2", " 12"} {
-		if _, _, err := parseSpeed(s, 1000, 0); err == nil {
+	for _, s := range []string{"", "0", "499k", "1.001g", "NaN", "Inf", "+1", "1e2", "12mb", "bbr", "40@2", "500@", "10@2.55", "10@0.4", "10@8.1", "10@2@2", " 12"} {
+		if _, err := parseSpeed(s, 1000); err == nil {
 			t.Errorf("accepted %q", s)
 		}
 	}
-	if r, g, e := parseSpeed("1000g", 0, 0); r != 125000000000 || g != 20 || e != nil {
-		t.Fatal(r, g, e)
+	if r, e := parseSpeed("1000g", 0); r != 125000000000 || e != nil {
+		t.Fatal(r, e)
 	}
 }
 
@@ -64,9 +63,9 @@ func (c recordingConn) SetBrutal(k string, r int64, g int) error {
 }
 func (c recordingConn) SetBrutalWithDataCopies(k string, r int64, g int, enabled bool) error {
 	if !enabled {
-		return errors.New("expected repair copies")
+		return errors.New("expected data copies")
 	}
-	return c.SetBrutal(k, r, g)
+	return c.SetBrutal(k+"/redundant", r, g)
 }
 
 func (c recordingConn) SetBrutalRepairCopies(k string, r int64, g int) error {
@@ -75,21 +74,21 @@ func (c recordingConn) SetBrutalRepairCopies(k string, r int64, g int) error {
 }
 
 func TestHTTPConnectWithRepairCopies(t *testing.T) {
-	f := serveTest(t, &Server{DialTCP: echoDial, MaxMbps: 50})
+	f := serveTest(t, &Server{DialTCP: echoDial, MaxMbps: 50, CopyMode: CopyRepair})
 	c := f.connect(t)
-	token := base64.StdEncoding.EncodeToString([]byte("speed-repair:40@2"))
+	token := base64.StdEncoding.EncodeToString([]byte("speed:40"))
 	fmt.Fprintf(c, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\nProxy-Authorization: Basic %s\r\n\r\n", token)
 	expect(t, c, []byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 	f.expectSetting(t, setting{"127.0.0.1#speed=5000000/repair", 5000000, 20})
 }
 
 func TestHTTPConnectWithDataCopies(t *testing.T) {
-	f := serveTest(t, &Server{DialTCP: echoDial, MaxMbps: 50})
+	f := serveTest(t, &Server{DialTCP: echoDial, MaxMbps: 50, CopyMode: CopyRedundant})
 	c := f.connect(t)
-	token := base64.StdEncoding.EncodeToString([]byte("speed-redundant:40@2"))
+	token := base64.StdEncoding.EncodeToString([]byte("speed:40"))
 	fmt.Fprintf(c, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\nProxy-Authorization: Basic %s\r\n\r\n", token)
 	expect(t, c, []byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-	f.expectSetting(t, setting{"127.0.0.1#speed=5000000", 5000000, 20})
+	f.expectSetting(t, setting{"127.0.0.1#speed=5000000/redundant", 5000000, 20})
 }
 
 func (l recordingListener) Accept() (net.Conn, error) {
@@ -212,9 +211,9 @@ func TestHTTPForward(t *testing.T) {
 			io.WriteString(u, "two")
 		}()
 		return c, nil
-	}, MaxMbps: 1000})
+	}, MaxMbps: 1000, Gain: 25})
 	c := f.connect(t)
-	fmt.Fprintf(c, "POST http://1.1.1.1/path?q=1 HTTP/1.1\r\nHost: elsewhere\r\nContent-Length: 3\r\nProxy-Authorization: Basic %s\r\nConnection: X-Hop, Keep-Alive\r\nX-Hop: hidden\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nTrailers: hidden\r\nProxy-Connection: keep-alive\r\n\r\nabc", base64.StdEncoding.EncodeToString([]byte("speed:12.5@2.5")))
+	fmt.Fprintf(c, "POST http://1.1.1.1/path?q=1 HTTP/1.1\r\nHost: elsewhere\r\nContent-Length: 3\r\nProxy-Authorization: Basic %s\r\nConnection: X-Hop, Keep-Alive\r\nX-Hop: hidden\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nTrailers: hidden\r\nProxy-Connection: keep-alive\r\n\r\nabc", base64.StdEncoding.EncodeToString([]byte("speed:12.5")))
 	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -233,9 +232,18 @@ func TestHTTPReject(t *testing.T) {
 	for _, tc := range []struct {
 		host, auth string
 		status     int
-	}{{"1.1.1.1", "speed:101", 400}, {"1.1.1.1", "speed:fast", 400}, {"127.0.0.1", "", 502}, {"127.0.0.1", "speed:BBR", 502}, {"[::1]", "other:any", 502}} {
+	}{
+		{"1.1.1.1", "speed:101", 400}, {"1.1.1.1", "speed:fast", 400},
+		{"1.1.1.1", "speed-repair:40", 400}, {"1.1.1.1", "speed-redundant:40", 400},
+		{"1.1.1.1", "speed:40@2", 400}, {"1.1.1.1", "speed:BBR", 400},
+		{"1.1.1.1", "other:any", 400}, {"127.0.0.1", "", 502}, {"[::1]", "", 502},
+	} {
 		c := f.connect(t)
-		fmt.Fprintf(c, "GET http://%s/ HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n", tc.host, tc.host, base64.StdEncoding.EncodeToString([]byte(tc.auth)))
+		auth := ""
+		if tc.auth != "" {
+			auth = "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(tc.auth)) + "\r\n"
+		}
+		fmt.Fprintf(c, "GET http://%s/ HTTP/1.1\r\nHost: %s\r\n%s\r\n", tc.host, tc.host, auth)
 		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
 		if err != nil {
 			t.Fatal(err)
@@ -251,8 +259,8 @@ func TestHTTPReject(t *testing.T) {
 	}
 }
 func TestSOCKS(t *testing.T) {
-	f := serveTest(t, &Server{DialTCP: echoDial, PeerID: func(context.Context, netip.AddrPort) string { return "device" }, MaxMbps: 500})
-	for _, auth := range []string{"", "other:bad", "speed:BbR", "speed:500", "speed:501"} {
+	f := serveTest(t, &Server{DialTCP: echoDial, PeerID: func(context.Context, netip.AddrPort) string { return "device" }, MaxMbps: 500, CopyMode: CopyRepair, Gain: 23})
+	for _, auth := range []string{"", "other:bad", "speed:BbR", "speed-repair:40", "speed-redundant:40", "speed:40@2", "speed:500", "speed:501"} {
 		c := f.connect(t)
 		if auth == "" {
 			c.Write([]byte{5, 1, 0})
@@ -264,7 +272,7 @@ func TestSOCKS(t *testing.T) {
 			msg := append([]byte{1, byte(len(user))}, user...)
 			msg = append(msg, byte(len(pass)))
 			c.Write(append(msg, pass...))
-			if auth == "speed:501" {
+			if auth != "speed:500" {
 				expect(t, c, []byte{1, 1})
 				continue
 			}
@@ -280,7 +288,7 @@ func TestSOCKS(t *testing.T) {
 		c.Close()
 		want := setting{key: "bbr"}
 		if auth == "speed:500" {
-			want = setting{"device#speed=62500000", 62500000, 20}
+			want = setting{"device#speed=62500000/repair", 62500000, 23}
 		}
 		f.expectSetting(t, want)
 	}

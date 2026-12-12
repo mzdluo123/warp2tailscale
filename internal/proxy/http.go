@@ -74,12 +74,17 @@ func (b *countedBody) Read(p []byte) (int, error) {
 }
 
 func (f *session) proxyAuthorization(ctx context.Context, header string) error {
+	if header == "" {
+		return f.selectCongestionControl(ctx, "", "")
+	}
 	scheme, token, _ := strings.Cut(header, " ")
-	var user, password string
-	if strings.EqualFold(scheme, "Basic") {
-		if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(token)); err == nil {
-			user, password, _ = strings.Cut(string(raw), ":")
-		}
+	if !strings.EqualFold(scheme, "Basic") {
+		return errors.New("expected Basic proxy credentials")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(token))
+	user, password, ok := strings.Cut(string(raw), ":")
+	if err != nil || !ok || user == "" {
+		return errors.New("invalid proxy credentials")
 	}
 	return f.selectCongestionControl(ctx, user, password)
 }

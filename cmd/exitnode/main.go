@@ -105,6 +105,7 @@ type config struct {
 
 func load(path string) (config, error) {
 	var cfg config
+	cfg.TCP.RACKLossDetection = true
 	cfg.Policy.BlockQUIC443 = true
 	cfg.Proxy.Listen = ":1080"
 	f, e := os.Open(path)

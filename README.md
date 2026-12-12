@@ -142,7 +142,7 @@ curl --proxy socks5h://warp-bbr-exit-mvp:1080 --proxy-user 'speed:12.5' https://
 | `runtime.max_procs` | Go 同时执行的逻辑处理器数，0 使用运行时默认值 | 1 |
 | `runtime.udp_gso` | `true` 允许 WireGuard 和 MASQUE 使用 UDP GSO，`false` 在本进程禁用。省略时沿用两个库的环境设置。重启后生效。 | `true` |
 | `tailscale.tcp_send_buffer_bytes` | 单独设置出口向客户端发送数据的每连接 TCP 缓冲。0 继承 `tcp.send_buffer_bytes`，可设为 4096–67108864 字节 | 0 |
-| `tcp.rack_loss_detection` | 在面向 Tailscale 客户端的 TCP 栈启用 RACK，使用发送时间和选择性确认识别丢包。省略时关闭。[单流测试配置与结果](docs/single-core.md#direct-出口的单条-tcp-下载) | `false` |
+| `tcp.rack_loss_detection` | 在面向 Tailscale 客户端的 TCP 栈启用 RACK，使用发送时间和选择性确认识别丢包。省略时默认开启，显式设为 `false` 关闭。[单流测试配置与结果](docs/single-core.md#direct-出口的单条-tcp-下载) | `true` |
 | `tcp.send_buffer_bytes` | 4096–67108864 字节，0 使用栈默认值 | 8388608（8 MiB） |
 | `tcp.receive_buffer_bytes` | 同上 | 4194304（4 MiB） |
 

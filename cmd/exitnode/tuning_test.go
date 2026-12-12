@@ -258,3 +258,36 @@ func TestWarpReceiveQueueDefault(t *testing.T) {
 		t.Fatalf("explicit receive queue = %d", q)
 	}
 }
+
+func TestTCPRACKDefault(t *testing.T) {
+	cfg, err := load("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.TCP.RACKLossDetection {
+		t.Fatal("expected rack_loss_detection enabled in example config")
+	}
+	dir := t.TempDir()
+	omitted := filepath.Join(dir, "omitted.yaml")
+	if err := os.WriteFile(omitted, []byte("congestion:\n  type: bbr\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = load(omitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.TCP.RACKLossDetection {
+		t.Fatal("expected rack_loss_detection to default to true when omitted")
+	}
+	disabled := filepath.Join(dir, "disabled.yaml")
+	if err := os.WriteFile(disabled, []byte("tcp:\n  rack_loss_detection: false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = load(disabled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TCP.RACKLossDetection {
+		t.Fatal("expected explicit rack_loss_detection: false to disable RACK")
+	}
+}

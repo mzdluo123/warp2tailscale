@@ -46,7 +46,7 @@ congestion:
   pacing_burst_window: 1ms  # optional time cap in addition to the packet cap
   max_pacing_bytes_per_second: 0  # per TCP sender; 0 uses BBR estimation
 tcp:
-  # rack_loss_detection: true  # client-facing TCP; single-stream direct profile in docs/single-core.md
+  rack_loss_detection: true  # client-facing TCP; enabled by default, set false to disable
   shutdown_grace_period: 2s
   idle_timeout: 1h  # close a relayed TCP flow after no bytes in either direction; 0 uses 1h
   # Per TCP endpoint, in bytes, on the Tailscale stack and on the WARP stack when selected.

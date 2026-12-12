@@ -35,7 +35,9 @@ warp:
 congestion:
   type: bbr  # bbr / cubic / reno / brutal
   # brutal:
-  #   target_mbps_per_peer: 500  # shared across all TCP downloads to one device
+  #   server_upload_mbps: 1000  # shared by all Brutal downloads on this server
+  #   client_download_mbps: 80  # per device, including retransmissions and tunnel headers
+  #   target_mbps_per_peer: 80  # optional exit payload target, defaults to client then server rate
   #   cwnd_gain: 2.0
   bbrProfile: standard  # conservative / standard / aggressive
   initial_cwnd_packets: 32

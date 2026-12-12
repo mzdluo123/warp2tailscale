@@ -1073,7 +1073,8 @@ func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq, 
 		hdrSize += header.IPv6ExperimentHdrLength
 	}
 	pkt.ReserveHeaderBytes(hdrSize)
-	return e.sendTCP(e.route, tcpFields{
+	payload := pkt.Data().Size()
+	err := e.sendTCP(e.route, tcpFields{
 		id:     e.TransportEndpointInfo.ID,
 		ttl:    calculateTTL(e.route, e.ipv4TTL, e.ipv6HopLimit),
 		tos:    e.sendTOS,
@@ -1086,6 +1087,22 @@ func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq, 
 		df:        e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe,
 		expOptVal: expOptVal,
 	}, pkt, e.gso)
+	// Charge at the common send point so retransmissions, deliberate
+	// copies, short packets and ACKs all consume their own wire budget.
+	if err == nil && e.snd != nil {
+		if b, ok := e.snd.cc.(*brutalController); ok && b.limits != nil {
+			ip := header.IPv4MinimumSize
+			if e.route.NetProto() == header.IPv6ProtocolNumber {
+				ip = header.IPv6MinimumSize
+				if expOptVal != 0 {
+					ip += header.IPv6ExperimentHdrLength
+				}
+			}
+			wire := brutalWireBytes(payload, int(e.gso.MSS), ip+header.TCPMinimumSize+len(options))
+			b.limits.charge(e.stack.Clock().NowMonotonic(), b.client, wire)
+		}
+	}
+	return err
 }
 
 // +checklocks:e.mu

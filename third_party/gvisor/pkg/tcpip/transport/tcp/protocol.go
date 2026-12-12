@@ -88,6 +88,7 @@ const (
 
 // +stateify savable
 type protocol struct {
+	brutalLimits *brutalLimits
 	brutalGroups map[string]*brutalGroup
 	brutalRate   int64
 	brutalGain   int

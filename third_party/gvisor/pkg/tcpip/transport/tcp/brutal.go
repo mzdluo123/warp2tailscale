@@ -69,6 +69,8 @@ type brutalController struct {
 	dataCopies    uint64
 	s             *sender
 	key           string
+	limits        *brutalLimits
+	client        *brutalLine
 	group         *brutalGroup
 	target, rate  int64
 	gain          int
@@ -95,6 +97,10 @@ func (b *brutalController) join(key string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	b.key = key
+	b.limits = p.brutalLimits
+	if b.limits != nil {
+		b.client = b.limits.join(key)
+	}
 	b.quiet = p.bbrSettings.Quiet
 	b.target, b.gain = p.brutalRate, p.brutalGain
 	if b.target == 0 {
@@ -124,6 +130,10 @@ func (b *brutalController) leave() {
 		delete(p.brutalGroups, b.key)
 	}
 	p.mu.Unlock()
+	if b.limits != nil {
+		b.limits.leave(b.key, b.client, b.s.ep.stack.Clock())
+		b.limits, b.client = nil, nil
+	}
 	b.group = nil
 }
 
@@ -372,8 +382,12 @@ func (b *brutalController) sendBudget(now tcpip.MonotonicTime, bytes, quantum in
 		b.reserve(now, bytes, quantum)
 		g.mu.Unlock()
 	}
-	if delay := b.start.Sub(now); delay > 0 {
-		if !b.s.pacingTimer.enabled() || b.start.Before(b.s.pacingTimer.target) {
+	delay := b.start.Sub(now)
+	if b.limits != nil {
+		delay = max(delay, b.limits.delay(now, b.client))
+	}
+	if delay > 0 {
+		if !b.s.pacingTimer.enabled() || now.Add(delay).Before(b.s.pacingTimer.target) {
 			b.s.pacingTimer.enable(delay)
 		}
 		return 0

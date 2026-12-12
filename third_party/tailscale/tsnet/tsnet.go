@@ -248,6 +248,7 @@ type Server struct {
 	ExitBBRProfile                          string // Empty selects standard for every client-facing BBR sender.
 	ExitBBRInitialCwnd, ExitBBRPacingBurst  int
 	ExitBBRBurstWindow                      time.Duration
+	ExitBrutalUpload, ExitBrutalDownload    int64 // Shared upload and per-device download IP bytes/s.
 	ExitBrutalRate                          int64 // Per-peer payload bytes/s.
 	ExitBrutalGain                          int   // Congestion window multiplier in tenths.
 	ExitBBRRateLimit                        int64
@@ -1000,6 +1001,11 @@ func (s *Server) start() (reterr error) {
 		}
 		ns.ExitPacket = s.ExitPacket
 		sys.Tun.Get().NormalizeExitPacket = s.NormalizeExitPacket
+		if s.ExitBrutalUpload != 0 || s.ExitBrutalDownload != 0 {
+			if err := ns.ConfigureBrutalLines(s.ExitBrutalUpload, s.ExitBrutalDownload); err != nil {
+				return err
+			}
+		}
 		if s.ExitTCPCC == "brutal" {
 			if err := ns.ConfigureBrutal(s.ExitBrutalRate, s.ExitBrutalGain); err != nil {
 				return err

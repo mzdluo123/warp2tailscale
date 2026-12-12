@@ -1351,6 +1351,11 @@ func (ns *Impl) ConfigureExitWithBBR(cc string, send, receive int, settings tcp.
 	return nil
 }
 
+// ConfigureBrutalLines limits all Brutal groups on the client-facing stack.
+func (ns *Impl) ConfigureBrutalLines(upload, download int64) error {
+	return tcp.ConfigureBrutalLines(ns.ipstack, upload, download)
+}
+
 // ConfigureBrutal enables per-peer sender groups before Start.
 func (ns *Impl) ConfigureBrutal(rate int64, gain int) error {
 	if err := tcp.ConfigureBrutal(ns.ipstack, rate, gain); err != nil {

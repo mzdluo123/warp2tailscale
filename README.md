@@ -131,7 +131,9 @@ curl --proxy socks5h://warp-bbr-exit-mvp:1080 --proxy-user 'speed:12.5' https://
 | `congestion.pacing_burst_packets` | 每次发包最多 1–32 个 MSS，0 使用栈默认值 1 | 24 |
 | `congestion.pacing_burst_window` | 0–10 ms，以当前速率限制每一批可提前发送的数据量，0 仅使用包数限制 | 1ms |
 | `congestion.max_pacing_bytes_per_second` | 每条客户端方向 TCP 的 pacing 速率上限，0 由 BBR 估算 | 0 |
-| `congestion.brutal.target_mbps_per_peer` | 启用 Brutal 时必填；每台 Tailnet 对端设备的总目标有效吞吐，十进制 Mbit/s（0.5–1,000,000） | — |
+| `congestion.brutal.server_upload_mbps` | 本实例所有 Brutal 下载共享的服务器上行容量，0 关闭 | 0 |
+| `congestion.brutal.client_download_mbps` | 每台设备所有 Brutal 下载共享的下行容量，显式 0 关闭 | 见下文 |
+| `congestion.brutal.target_mbps_per_peer` | 全局 Brutal 的每设备目标有效吞吐，未填时依次使用设备下行和服务器上行，三者至少指定一个正值 | — |
 | `congestion.brutal.cwnd_gain` | 窗口增益，0.5–8.0，步长 0.1 | 2.0 |
 | `warp.http3_receive_ring` | 启用 32 槽 HTTP/3 数据报接收环形队列。两种队列的容量均为 32，重启生效。 | `false` |
 | `warp.packet_queue_packets` | WARP 出口队列容量，1–256 包，0 使用默认值 32 | 32 |
@@ -153,7 +155,28 @@ BBR 三档采用 Hysteria 2 的增益和启动退出轮数。表中窗口增益�
 
 三档都使用 gVisor 的 TCP 交付样本。应用暂时没有更多数据可发时，BBR 保留已有带宽峰值，低速样本也不计入启动退出轮数。恢复持续发送后，估计仍能随链路降速。空闲超过重传超时（RTO）后再发送时，TCP 仍会将重启窗口限制在配置的初始窗口以内。双方协商 SACK 后，关闭 RACK 的连接也会立即计入乱序交付的字节。`conservative` 跨 ACK 聚集区间核对带宽估计，在低增益探测阶段等待在途量回落，也会在启动重传达到半个初始窗口时检查并修正一次过高的发送速率。`aggressive` 在启动时就允许成批到达的 ACK 增大目标窗口。两种新档位的额外窗口最多为一个带宽时延积。`standard` 沿用原有的窗口和发包增益。打开逐流日志后可从 `cc=bbr` 记录的 `profile` 字段核对生效的档位。
 
-设置 `congestion.type: brutal` 并启用示例中的 `brutal` 配置块后重启。目标速率按 Tailscale 稳定节点 ID 分组，同一设备的 IPv4 和 IPv6 下载共用预算；身份暂时不可解析的连接进入本实例共享的匿名组。组内连接取消发送预约时，其他连接保留原定的发送时刻，新预约可以复用退回的空档。不同设备各有一份预算，同时活跃时总目标可以超过出口上行容量。请按可持续带宽设定目标。发送速率根据近期丢包补偿，接收窗口、路径容量以及出口 CPU 仍限制有效吞吐。例如 500 Mbit/s、180 ms RTT 的单连接需要约 11.25 MB 在途有效数据。将 `logging.quiet_flows` 设为 `false` 后，可查看对端 ID、组成员、组已发字节、确认比例、窗口、重传和发送速率。回退时设为 `type: bbr`、`bbrProfile: standard` 并重启。
+### 按实际线路带宽配置 Brutal
+
+例如服务器上行 1000 Mbps、每台设备下行 80 Mbps，将以下字段合入现有配置并重启。代理使用 `speed:80`，无需手动扣除重传和隧道开销。未提供凭据的代理 TCP 连接仍使用 BBR。
+
+```yaml
+proxy:
+  enabled: true
+  brutal_copy_mode: none
+congestion:
+  type: bbr
+  brutal:
+    server_upload_mbps: 1000
+    client_download_mbps: 80
+tcp:
+  rack_loss_detection: true
+```
+
+两个上限独立生效，单位为十进制 Mbps，非零值范围 0.5–1,000,000。同一设备的不同 `speed` 组和 Brutal 出口连接共用下行额度。两台设备最多各用 80 Mbps，若服务器上行设为 120 Mbps，两台合计还受 120 Mbps 限制，分配比例不固定。代理的 `max_brutal_mbps` 和 `max_brutal_mbps_per_peer` 仍检查申请额度。省略设备下行且启用代理时，依次取这两项中的每设备上限、单次申请上限，均为 0 时不限。已有配置如需保留原来的有效载荷调速行为，可显式设置 `client_download_mbps: 0`。
+
+发送端按分段后的包长计入 TCP/IP、WireGuard 填充和封装、UDP 及外层 IPv6 头，IPv4 直连会略保守。重传和副本逐次计费。该机制控制客户端方向 Brutal 的平均发送速率，允许毫秒级突发，不能保证网卡瞬时速率。BBR、其他流量、DERP 中继额外开销和链路层开销不在预算内。
+
+设置 `congestion.type: brutal` 并启用示例中的 `brutal` 配置块后重启。目标速率按 Tailscale 稳定节点 ID 分组，同一设备的 IPv4 和 IPv6 下载共用预算；身份暂时不可解析的连接进入本实例共享的匿名组。组内连接取消发送预约时，其他连接保留原定的发送时刻，新预约可以复用退回的空档。未设置服务器上行限制时，不同设备的总目标可以超过出口上行容量。发送速率根据近期丢包补偿，接收窗口、路径容量以及出口 CPU 仍限制有效吞吐。例如 500 Mbit/s、180 ms RTT 的单连接需要约 11.25 MB 在途有效数据。将 `logging.quiet_flows` 设为 `false` 后，可查看对端 ID、组成员、组已发字节、确认比例、窗口、重传和发送速率。回退时设为 `type: bbr`、`bbrProfile: standard` 并重启。
 
 用户态控制器依据 TCP Brutal v2.0.1 的公开算法独立实现，与当前 WARP 和 direct 出口共用客户端侧 TCP 栈。上游 Linux 模块及其工具按 GPL-3.0 分发。[上游固定版本](https://github.com/HyNetworks/tcp-brutal/tree/d2397ff8bca04a29fd2de01cf7d2d4b825224de8) · [本地跨太平洋链路模拟和复测方法](docs/tcp-brutal.md)
 

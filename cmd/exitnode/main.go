@@ -82,8 +82,10 @@ type config struct {
 	}
 	Congestion struct {
 		Brutal struct {
-			Target float64  `yaml:"target_mbps_per_peer"`
-			Gain   *float64 `yaml:"cwnd_gain"`
+			ServerUpload   float64  `yaml:"server_upload_mbps"`
+			ClientDownload *float64 `yaml:"client_download_mbps"`
+			Target         float64  `yaml:"target_mbps_per_peer"`
+			Gain           *float64 `yaml:"cwnd_gain"`
 		}
 		Type        string
 		Profile     string        `yaml:"bbrProfile"`
@@ -137,6 +139,20 @@ func (cfg config) dnsUpstreams() ([]netip.AddrPort, error) {
 		out = append(out, ap)
 	}
 	return out, nil
+}
+
+// brutalRates separates line capacity from the requested payload target.
+// Existing proxy-only configurations can supply just max_brutal_mbps.
+// An explicit zero download limit opts out of that fallback.
+func (cfg config) brutalRates() (upload, download, target float64) {
+	b := cfg.Congestion.Brutal
+	upload = b.ServerUpload
+	if b.ClientDownload != nil {
+		download = *b.ClientDownload
+	} else if cfg.Proxy.Enabled {
+		download = cmp.Or(cfg.Proxy.PeerMbps, cfg.Proxy.MaxMbps)
+	}
+	return upload, download, cmp.Or(b.Target, download, upload)
 }
 
 func (cfg config) validate() error {
@@ -215,6 +231,13 @@ func (cfg config) validate() error {
 			return fmt.Errorf("TCP buffer must be 0 or 4096..67108864 bytes (got %d)", size)
 		}
 	}
+	upload, download, target := cfg.brutalRates()
+	if upload != 0 && !(upload >= .5 && upload <= 1e6) {
+		return errors.New("congestion.brutal.server_upload_mbps must be 0 or 0.5..1000000")
+	}
+	if download != 0 && !(download >= .5 && download <= 1e6) {
+		return errors.New("congestion.brutal.client_download_mbps must be 0 or 0.5..1000000")
+	}
 	if cfg.Congestion.Type == "brutal" || cfg.Proxy.Enabled {
 		if g := cfg.Congestion.Brutal.Gain; g != nil && (!(*g >= .5 && *g <= 8) || math.Round(*g*10) != *g*10) {
 			return errors.New("brutal.cwnd_gain must be 0.5..8.0 in tenths")
@@ -225,9 +248,8 @@ func (cfg config) validate() error {
 	}
 	switch cfg.Congestion.Type {
 	case "brutal":
-		b := cfg.Congestion.Brutal
-		if !(b.Target >= .5 && b.Target <= 1e6) {
-			return errors.New("brutal.target_mbps_per_peer must be 0.5..1000000")
+		if !(target >= .5 && target <= 1e6) {
+			return errors.New("congestion.brutal requires a target or line rate of 0.5..1000000 Mbps")
 		}
 	case "bbr", "cubic", "reno":
 	default:
@@ -259,6 +281,7 @@ func run(ctx context.Context, cfg config) error {
 	if g := cfg.Congestion.Brutal.Gain; g != nil {
 		gain = int(math.Round(*g * 10))
 	}
+	upload, download, target := cfg.brutalRates()
 	s := &tsnet.Server{
 		Hostname:             cfg.Tailscale.Hostname,
 		Port:                 cfg.Tailscale.Port,
@@ -266,7 +289,9 @@ func run(ctx context.Context, cfg config) error {
 		AuthKey:              os.Getenv("TS_AUTHKEY"),
 		ExitTCPCC:            cfg.Congestion.Type,
 		ExitTCPRACK:          cfg.TCP.RACKLossDetection,
-		ExitBrutalRate:       int64(math.Round(cfg.Congestion.Brutal.Target * 125000)),
+		ExitBrutalUpload:     int64(math.Round(upload * 125000)),
+		ExitBrutalDownload:   int64(math.Round(download * 125000)),
+		ExitBrutalRate:       int64(math.Round(target * 125000)),
 		ExitBrutalGain:       gain,
 		ExitBBRProfile:       cfg.Congestion.Profile,
 		ExitBBRQuiet:         cfg.Logging.QuietFlows,

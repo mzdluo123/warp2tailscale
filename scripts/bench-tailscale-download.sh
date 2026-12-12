@@ -8,6 +8,12 @@
 # W2_MIN_MBPS gates mean application goodput after warmup.
 # W2_MIN_INTERVAL_MBPS gates the slowest measured interval (up to 10 seconds).
 # W2_MAX_PROCS and W2_RECEIVE_BYTES configure the full exit process.
+# W2_NETEM=off skips netem for kernels without it (no added delay or loss,
+# DERP limits via nftables); W2_NFT_LOSS_PERMILLE then drops forwarded UDP at
+# random in both directions. W2_WARMUP sets the seconds before measuring.
+# W2_ORIGIN_TXQUEUE sets the simulated gateway's TUN queue (default 500).
+# W2_CPUPROFILE writes an exit CPU profile (exitbench builds of w2-exit),
+# timed by W2_CPUPROFILE_DELAY and W2_CPUPROFILE_SECONDS.
 set -euo pipefail
 if (( $# < 5 || $# > 7 )); then
   echo "Usage: $0 EXITBENCH_BINARY TAILSCALE_BINARY_DIR SERVER_CPU SEND_BYTES STREAMS [SEED [SECONDS]]" >&2
@@ -21,7 +27,10 @@ if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
     W2_DOWN_LOSS_PERCENT="${W2_DOWN_LOSS_PERCENT:-}" W2_UP_LOSS_PERCENT="${W2_UP_LOSS_PERCENT:-}" \
     W2_MAX_PROCS="${W2_MAX_PROCS:-1}" W2_MIN_MBPS="${W2_MIN_MBPS:-0}" \
     W2_MIN_INTERVAL_MBPS="${W2_MIN_INTERVAL_MBPS:-0}" \
-    W2_RECEIVE_BYTES="${W2_RECEIVE_BYTES:-4194304}" W2_WARP_BIN_DIR="${W2_WARP_BIN_DIR:-}" bash "$0" "$@"
+    W2_RECEIVE_BYTES="${W2_RECEIVE_BYTES:-4194304}" W2_WARP_BIN_DIR="${W2_WARP_BIN_DIR:-}" \
+    W2_NETEM="${W2_NETEM:-on}" W2_NFT_LOSS_PERMILLE="${W2_NFT_LOSS_PERMILLE:-}" W2_WARMUP="${W2_WARMUP:-18}" \
+    W2_ORIGIN_TXQUEUE="${W2_ORIGIN_TXQUEUE:-500}" W2_CPUPROFILE="${W2_CPUPROFILE:-}" \
+    W2_CPUPROFILE_DELAY="${W2_CPUPROFILE_DELAY:-}" W2_CPUPROFILE_SECONDS="${W2_CPUPROFILE_SECONDS:-}" bash "$0" "$@"
 fi
 if [[ $(ip -o link show | wc -l) -ne 1 ]] || ! ip link show lo >/dev/null; then
   echo "Expected a fresh network namespace with loopback only" >&2
@@ -35,7 +44,7 @@ flows=$5
 seed=${6:-49}
 seconds=${7:-30}
 [[ -x $server_bin && -x $client_bin/tailscaled && -x $client_bin/tailscale ]]
-[[ $cpu =~ ^[0-9]+(-[0-9]+)?$ && $buffer =~ ^[0-9]+$ && $flows =~ ^[0-9]+$ && $seed =~ ^[0-9]+$ && $seconds =~ ^[0-9]+$ ]]
+[[ $cpu =~ ^[0-9]+([-,][0-9]+)*$ && $buffer =~ ^[0-9]+$ && $flows =~ ^[0-9]+$ && $seed =~ ^[0-9]+$ && $seconds =~ ^[0-9]+$ ]]
 (( buffer >= 4096 && buffer <= 67108864 && flows >= 1 && flows <= 512 && seconds >= 10 && seconds <= 180 ))
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy TS_DEBUG_DISABLE_UDP_GSO
 export NO_PROXY='*' TS_NO_LOGS_NO_SUPPORT=true
@@ -80,15 +89,25 @@ client=(ip netns exec client)
 # Segment on each host before packets reach the router's loss sampler.
 ethtool -K wan tx-udp-segmentation off
 "${client[@]}" ethtool -K wan tx-udp-segmentation off
-for dev in east west; do
-  loss=${W2_DOWN_LOSS_PERCENT:-${W2_LOSS_PERCENT:-5}}
-  if [[ $dev == west ]]; then loss=${W2_UP_LOSS_PERCENT:-${W2_LOSS_PERCENT:-5}}; fi
-  "${router[@]}" ethtool -K "$dev" gro off
-  "${router[@]}" tc qdisc add dev "$dev" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-  "${router[@]}" tc qdisc add dev "$dev" parent 1:3 handle 30: netem delay "${W2_ONE_WAY_MS:-90}ms" loss random "${loss}%" rate 1gbit limit 24000 seed "$seed"
-  "${router[@]}" tc filter add dev "$dev" parent 1: protocol ip prio 1 u32 match ip protocol 17 0xff flowid 1:3
-  seed=$((seed+1))
-done
+netem=1
+[[ ${W2_NETEM:-on} == off ]] && netem=0
+# Without netem, filter in nftables. "fwd" is an nftables keyword.
+nft_chain() { "${router[@]}" nft -f - <<<"table inet $1 { chain $2 { type filter hook forward priority 0; }; }"; }
+if (( netem )); then
+  for dev in east west; do
+    loss=${W2_DOWN_LOSS_PERCENT:-${W2_LOSS_PERCENT:-5}}
+    if [[ $dev == west ]]; then loss=${W2_UP_LOSS_PERCENT:-${W2_LOSS_PERCENT:-5}}; fi
+    "${router[@]}" ethtool -K "$dev" gro off
+    "${router[@]}" tc qdisc add dev "$dev" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+    "${router[@]}" tc qdisc add dev "$dev" parent 1:3 handle 30: netem delay "${W2_ONE_WAY_MS:-90}ms" loss random "${loss}%" rate 1gbit limit 24000 seed "$seed"
+    "${router[@]}" tc filter add dev "$dev" parent 1: protocol ip prio 1 u32 match ip protocol 17 0xff flowid 1:3
+    seed=$((seed+1))
+  done
+elif [[ -n ${W2_NFT_LOSS_PERMILLE:-} ]]; then
+  [[ $W2_NFT_LOSS_PERMILLE =~ ^[0-9]+$ ]] && (( W2_NFT_LOSS_PERMILLE <= 1000 )) || exit 2
+  nft_chain wanloss randomdrop
+  "${router[@]}" nft add rule inet wanloss randomdrop meta l4proto udp numgen random mod 1000 lt "$W2_NFT_LOSS_PERMILLE" drop
+fi
 
 target=""
 if [[ -n ${W2_WARP_BIN_DIR:-} ]]; then
@@ -108,17 +127,17 @@ if [[ -n ${W2_WARP_BIN_DIR:-} ]]; then
   ip -n gateway link set lo up
   "${gateway[@]}" ip tuntap add mode tun dev origin0
   ip -n gateway addr add 11.0.0.1/32 dev origin0
-  ip -n gateway link set origin0 mtu 1280 up
+  ip -n gateway link set origin0 mtu 1280 txqueuelen "${W2_ORIGIN_TXQUEUE:-500}" up
   ip -n gateway route add 172.16.0.2/32 dev origin0
   # Public-shaped origin addresses exist only inside these namespaces.
-  ip -n gateway -6 addr add 2001:4860:ffff::1/128 dev origin0 nodad
-  ip -n gateway -6 route add fd00::2/128 dev origin0
+  [[ ! -d /proc/sys/net/ipv6 ]] || ip -n gateway -6 addr add 2001:4860:ffff::1/128 dev origin0 nodad
+  [[ ! -d /proc/sys/net/ipv6 ]] || ip -n gateway -6 route add fd00::2/128 dev origin0
   if [[ $mode == direct ]]; then
     sysctl -qw net.ipv4.ping_group_range="0 0"  # exit process runs as root in this namespace
     ip route add 11.0.0.1/32 via 10.8.0.2
-    ip -6 addr add fd08::1/64 dev warp0 nodad
-    ip -n gateway -6 addr add fd08::2/64 dev outer0 nodad
-    ip -6 route add 2001:4860:ffff::1/128 via fd08::2
+    [[ ! -d /proc/sys/net/ipv6 ]] || ip -6 addr add fd08::1/64 dev warp0 nodad
+    [[ ! -d /proc/sys/net/ipv6 ]] || ip -n gateway -6 addr add fd08::2/64 dev outer0 nodad
+    [[ ! -d /proc/sys/net/ipv6 ]] || ip -6 route add 2001:4860:ffff::1/128 via fd08::2
   fi
   for role in client gateway; do
     openssl ecparam -name prime256v1 -genkey -noout -out "$work/$role.key"
@@ -152,7 +171,7 @@ CONFIG
   [[ ${W2_MAX_PROCS:-1} =~ ^[1-9][0-9]*$ ]] || exit 2
   sed -i "s/^  max_procs: .*/  max_procs: ${W2_MAX_PROCS:-1}/" "$work/exit.yaml"
   sed -i "s/^  mode: .*/  mode: $mode/" "$work/exit.yaml"
-  TS_CONTROL_URL="$(cat "$work/control")" GOMAXPROCS=1 taskset -c "$cpu" "$W2_WARP_BIN_DIR/w2-exit" -config "$work/exit.yaml" -tcp-receive-buffer "$receive" >"$work/server.log" 2>&1 &
+  TS_CONTROL_URL="$(cat "$work/control")" GOMAXPROCS=${W2_MAX_PROCS:-1} taskset -c "$cpu" "$W2_WARP_BIN_DIR/w2-exit" -config "$work/exit.yaml" -tcp-receive-buffer "$receive" >"$work/server.log" 2>&1 &
   server_pid=$!
   target=11.0.0.1
 else
@@ -174,22 +193,34 @@ ts=("${client[@]}" "$client_bin/tailscale" --socket="$work/sock")
 "${ts[@]}" ping --until-direct=true --c=20 --timeout=1s "${info[1]}" | tee "$work/ping"
 grep -q 'via 192.0.2.1:' "$work/ping"
 if [[ -z $target ]]; then
-  "${router[@]}" tc filter add dev east parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip sport "${info[2]}" 0xffff action drop
+  if (( netem )); then
+    "${router[@]}" tc filter add dev east parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip sport "${info[2]}" 0xffff action drop
+  else
+    nft_chain derp relay
+    "${router[@]}" nft add rule inet derp relay iifname west tcp sport "${info[2]}" drop
+  fi
 else
   # Keep test coordination reachable after installing the default exit route.
   # Allow DERP discovery, bounding any relayed download to 0.064 Mbit/s.
   # ARP validation must also resolve the directly connected WAN gateway via wan.
   ip -n client rule add priority 4999 to 198.51.100.1/32 lookup main
   ip -n client rule add priority 5000 to 192.0.2.1/32 lookup main
-  "${router[@]}" tc qdisc add dev east parent 1:2 handle 20: tbf rate 64kbit burst 4kb latency 200ms
-  "${router[@]}" tc filter add dev east parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip sport "${info[2]}" 0xffff flowid 1:2
+  if (( netem )); then
+    "${router[@]}" tc qdisc add dev east parent 1:2 handle 20: tbf rate 64kbit burst 4kb latency 200ms
+    "${router[@]}" tc filter add dev east parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip sport "${info[2]}" 0xffff flowid 1:2
+  else
+    nft_chain derp relay
+    "${router[@]}" nft add rule inet derp relay iifname west tcp sport "${info[2]}" limit rate over 8 kbytes/second drop
+  fi
   "${ts[@]}" set --exit-node="${info[1]}"
   "${client[@]}" ip route get "$target" | grep 'dev tailscale0'
   if [[ $mode == warp ]]; then
     for ((i=0; i<100; i++)); do grep -q 'MASQUE connected ready=true' "$work/server.log" && break; sleep .1; done
     grep 'MASQUE connected ready=true' "$work/server.log"
   fi
-  for origin in 11.0.0.1 '[2001:4860:ffff::1]'; do
+  origins=(11.0.0.1)
+  [[ ! -d /proc/sys/net/ipv6 ]] || origins+=('[2001:4860:ffff::1]')
+  for origin in "${origins[@]}"; do
     [[ $("${client[@]}" curl -gsSf --retry 2 --max-time 15 "http://$origin:8080/probe") == warpbench-origin ]]
   done
   grep 'advertised exit routes' "$work/server.log"
@@ -223,6 +254,7 @@ minimum_interval = minimum_mbps("W2_MIN_INTERVAL_MBPS")
 received = [0] * int(count)
 errors = []
 def download(i):
+    buf = memoryview(bytearray(1 << 20))
     try:
         conn = http.client.HTTPConnection(peer, 8080, timeout=90)
         while True:
@@ -231,9 +263,9 @@ def download(i):
             if response.status != 200:
                 raise RuntimeError(f"HTTP {response.status}")
             length = 0
-            while chunk := response.read(32768):
-                length += len(chunk)
-                received[i] += len(chunk)
+            while n := response.readinto(buf):
+                length += n
+                received[i] += n
             if length != 256 << 20:
                 raise RuntimeError(f"incomplete response ({length} bytes)")
     except Exception as exc:
@@ -248,7 +280,7 @@ for i in range(len(received)):
     threading.Thread(target=download, args=(i,), daemon=True).start()
     if warp_origin:
         time.sleep(.02)  # avoid synchronizing hundreds of upstream TCP handshakes
-time.sleep(18)
+time.sleep(int(os.environ.get("W2_WARMUP", "18")))
 before = received.copy()
 start = time.monotonic()
 cpu_start = cpu_seconds()
@@ -297,5 +329,9 @@ if [[ -n $target ]]; then
   ip -n gateway -s link show origin0
   "${gateway[@]}" nstat -az TcpOutSegs TcpRetransSegs UdpRcvbufErrors
 fi
-for dev in east west; do "${router[@]}" tc -s qdisc show dev "$dev"; done
+if (( netem )); then
+  for dev in east west; do "${router[@]}" tc -s qdisc show dev "$dev"; done
+else
+  "${router[@]}" nft list ruleset
+fi
 exit "$result"

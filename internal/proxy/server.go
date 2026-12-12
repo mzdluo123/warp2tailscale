@@ -217,17 +217,19 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
 			SetBrutalRepairCopies(string, int64, int) error
 		})
 		if !ok {
-			return errors.New("TCP endpoint cannot set Brutal repair copies")
+			err = errors.New("TCP endpoint cannot set Brutal repair copies")
+		} else {
+			err = conn.SetBrutalRepairCopies(key, rate, gain)
 		}
-		err = conn.SetBrutalRepairCopies(key, rate, gain)
 	} else if user == "speed-redundant" {
 		copies, ok := f.Conn.(interface {
 			SetBrutalWithDataCopies(string, int64, int, bool) error
 		})
 		if !ok {
-			return errors.New("TCP endpoint cannot set Brutal data copies")
+			err = errors.New("TCP endpoint cannot set Brutal data copies")
+		} else {
+			err = copies.SetBrutalWithDataCopies(key, rate, gain, true)
 		}
-		err = copies.SetBrutalWithDataCopies(key, rate, gain, true)
 	} else {
 		err = ep.SetBrutal(key, rate, gain)
 	}

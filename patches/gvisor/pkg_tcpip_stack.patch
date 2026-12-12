@@ -43,6 +43,21 @@ index 8d22c3f183bb6d95e0827b607b63442150bc70c6..fc9fd638dd73e3e2abca11d20caaa591
  			// Do not create a new connection in response to a reply packet as only
  			// the first packet of a connection should create a conntrack entry but
  			// a reply is never the first packet sent for a connection.
+diff --git a/pkg/tcpip/stack/nic.go b/pkg/tcpip/stack/nic.go
+index 38e88dd4c6653154398a3a1c223e39462d586467..cb766ff6ae873f1fbde09acc09c29a1fba89643d 100644
+--- a/pkg/tcpip/stack/nic.go
++++ b/pkg/tcpip/stack/nic.go
+@@ -901,7 +901,9 @@ func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Pa
+ 		return
+ 	}
+ 
+-	pkt.RXChecksumValidated = n.NetworkLinkEndpoint.Capabilities()&CapabilityRXChecksumOffload != 0
++	// A packet that a link-side GRO already validated keeps that state: its
++	// coalesced headers carry the new length but the original checksums.
++	pkt.RXChecksumValidated = pkt.RXChecksumValidated || n.NetworkLinkEndpoint.Capabilities()&CapabilityRXChecksumOffload != 0
+ 
+ 	if n.deliverLinkPackets {
+ 		n.DeliverLinkPacket(protocol, pkt)
 diff --git a/pkg/tcpip/stack/packet_buffer.go b/pkg/tcpip/stack/packet_buffer.go
 index 8396968a1395301171fc9531d6c4997c9fc0f01b..1ebaa05d4833914e86df382ece148a402da13a1d 100644
 --- a/pkg/tcpip/stack/packet_buffer.go

@@ -57,6 +57,36 @@ func (d *routedDevice) WritePacket(p []byte) error {
 	}
 	return d.TunnelDevice.WritePacket(p)
 }
+
+// WritePackets applies WritePacket's address and fragment handling to each
+// packet and passes the rest on as one batch when the device accepts batches.
+func (d *routedDevice) WritePackets(pkts [][]byte) error {
+	kept := 0
+	for _, p := range pkts {
+		if !d.addressed(p, false) {
+			continue
+		}
+		if proto, frag := ipfragment.Protocol(p); frag && (proto == 17 || proto == 1 || proto == 58) {
+			if err := d.WritePacket(p); err != nil {
+				return err
+			}
+			continue
+		}
+		pkts[kept] = p
+		kept++
+	}
+	b, ok := d.TunnelDevice.(interface{ WritePackets([][]byte) error })
+	if ok && kept > 1 {
+		return b.WritePackets(pkts[:kept])
+	}
+	for _, p := range pkts[:kept] {
+		if err := d.TunnelDevice.WritePacket(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (d *routedDevice) ReadPacket(p []byte) (int, error) {
 	for {
 		n, err := d.TunnelDevice.ReadPacket(p)

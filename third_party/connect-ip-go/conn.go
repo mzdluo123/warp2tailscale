@@ -317,6 +317,59 @@ start:
 	return data[n:len(data):len(data)], nil
 }
 
+// ReadPacketSlices is ReadPacketSlice for a burst: it waits for one datagram,
+// then also takes datagrams that are already queued, up to len(dst). Each
+// returned packet passed the same checks as ReadPacketSlice; invalid ones are
+// dropped. It returns at least one packet unless err is set.
+func (c *Conn) ReadPacketSlices(allowAny bool, dst [][]byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	b, ok := c.str.(interface {
+		ReceiveDatagrams(context.Context, [][]byte) (int, error)
+	})
+	if !ok {
+		p, err := c.ReadPacketSlice(allowAny)
+		if err != nil {
+			return 0, err
+		}
+		dst[0] = p
+		return 1, nil
+	}
+	for {
+		n, err := b.ReceiveDatagrams(context.Background(), dst)
+		if err != nil {
+			select {
+			case <-c.closeChan:
+				return 0, c.closeErr
+			default:
+				return 0, err
+			}
+		}
+		kept := 0
+		for _, data := range dst[:n] {
+			contextID, m, err := quicvarint.Parse(data)
+			if err != nil {
+				clear(dst[:n])
+				return 0, fmt.Errorf("connect-ip: malformed datagram: %w", err)
+			}
+			if contextID != 0 {
+				continue // only IP payloads are proxied
+			}
+			if err := c.handleIncomingProxiedPacket(data[m:], allowAny); err != nil {
+				log.Printf("dropping proxied packet: %s", err)
+				continue
+			}
+			dst[kept] = data[m:len(data):len(data)]
+			kept++
+		}
+		clear(dst[kept:n])
+		if kept > 0 {
+			return kept, nil
+		}
+	}
+}
+
 func (c *Conn) handleIncomingProxiedPacket(data []byte, allowAny bool) error {
 	if len(data) == 0 {
 		return errors.New("connect-ip: empty packet")

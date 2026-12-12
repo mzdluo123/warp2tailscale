@@ -2083,16 +2083,17 @@ index 0000000000000000000000000000000000000000..3260e402c4b9cd7f2ee53d9c95dbe171
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal_line.go b/pkg/tcpip/transport/tcp/brutal_line.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..850d2c4486a4713d525ae499a283db912175f9ac
+index 0000000000000000000000000000000000000000..d100ba4158bdcd51ebe56e72b8fa0ac6465e0b1a
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/brutal_line.go
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,152 @@
 +package tcp
 +
 +import (
 +	"fmt"
 +	"strings"
 +	"sync"
++	"sync/atomic"
 +	"time"
 +
 +	"gvisor.dev/gvisor/pkg/tcpip"
@@ -2111,7 +2112,8 @@ index 0000000000000000000000000000000000000000..850d2c4486a4713d525ae499a283db91
 +	}
 +	var limits *brutalLimits
 +	if upload != 0 || download != 0 {
-+		limits = &brutalLimits{upload: brutalLine{rate: upload}, download: download, clients: make(map[string]*brutalLine)}
++		limits = &brutalLimits{download: download, clients: make(map[string]*brutalLine)}
++		limits.upload.rate = upload
 +	}
 +	p := protocolFromStack(st)
 +	p.mu.Lock()
@@ -2124,6 +2126,10 @@ index 0000000000000000000000000000000000000000..850d2c4486a4713d525ae499a283db91
 +
 +// Separate from the payload pacing groups: every proxy rate and exit flow
 +// for one device shares its download clock. All devices share the upload clock.
++//
++// Every send charges and every pacing decision reads these clocks, from all
++// processor goroutines at once, so the clocks are atomic. mu only guards the
++// client map and membership counts.
 +type brutalLimits struct {
 +	mu       sync.Mutex
 +	upload   brutalLine
@@ -2132,9 +2138,17 @@ index 0000000000000000000000000000000000000000..850d2c4486a4713d525ae499a283db91
 +}
 +
 +type brutalLine struct {
-+	rate    int64
-+	next    tcpip.MonotonicTime
-+	members int
++	rate int64 // immutable after creation
++	// next is the line's earliest send time, as nanoseconds since the zero
++	// MonotonicTime.
++	next    atomic.Int64
++	members int // guarded by brutalLimits.mu
++}
++
++func monotonicNanos(t tcpip.MonotonicTime) int64 { return int64(t.Sub(tcpip.MonotonicTime{})) }
++
++func (l *brutalLine) nextSend() tcpip.MonotonicTime {
++	return tcpip.MonotonicTime{}.Add(time.Duration(l.next.Load()))
 +}
 +
 +func (l *brutalLimits) join(key string) *brutalLine {
@@ -2166,11 +2180,11 @@ index 0000000000000000000000000000000000000000..850d2c4486a4713d525ae499a283db91
 +		return
 +	}
 +	// A reconnect must not erase a short flow's outstanding pacing debt.
-+	if delay := c.next.Add(brutalLineBurst).Sub(clock.NowMonotonic()); delay > 0 {
++	if delay := c.nextSend().Add(brutalLineBurst).Sub(clock.NowMonotonic()); delay > 0 {
 +		clock.AfterFunc(delay, func() {
 +			l.mu.Lock()
 +			defer l.mu.Unlock()
-+			if l.clients[peer] == c && c.members == 0 && !c.next.Add(brutalLineBurst).After(clock.NowMonotonic()) {
++			if l.clients[peer] == c && c.members == 0 && !c.nextSend().Add(brutalLineBurst).After(clock.NowMonotonic()) {
 +				delete(l.clients, peer)
 +			}
 +		})
@@ -2180,34 +2194,37 @@ index 0000000000000000000000000000000000000000..850d2c4486a4713d525ae499a283db91
 +}
 +
 +func (l *brutalLimits) delay(now tcpip.MonotonicTime, client *brutalLine) time.Duration {
-+	l.mu.Lock()
-+	defer l.mu.Unlock()
-+	d := l.upload.next.Sub(now)
++	t := monotonicNanos(now)
++	d := l.upload.next.Load() - t
 +	if client != nil {
-+		d = max(d, client.next.Sub(now))
++		d = max(d, client.next.Load()-t)
 +	}
-+	return d
++	return time.Duration(d)
 +}
 +
 +// Charge successful sends independently of ACK compensation. Control packets
 +// and immediate loss probes can borrow against the next paced data batch.
++// The two lines are charged independently; neither needs the other's state.
 +func (l *brutalLimits) charge(now tcpip.MonotonicTime, client *brutalLine, bytes int) {
-+	l.mu.Lock()
-+	defer l.mu.Unlock()
++	t := monotonicNanos(now)
 +	if l.upload.rate > 0 {
-+		l.upload.charge(now, bytes)
++		l.upload.charge(t, bytes)
 +	}
 +	if client != nil {
-+		client.charge(now, bytes)
++		client.charge(t, bytes)
 +	}
 +}
 +
-+func (l *brutalLine) charge(now tcpip.MonotonicTime, bytes int) {
++func (l *brutalLine) charge(now int64, bytes int) {
++	cost := (int64(bytes)*int64(time.Second) + l.rate - 1) / l.rate
 +	// Bound accumulated credit across all flows, including after idle time.
-+	if floor := now.Add(-brutalLineBurst); l.next.Before(floor) {
-+		l.next = floor
++	floor := now - int64(brutalLineBurst)
++	for {
++		old := l.next.Load()
++		if l.next.CompareAndSwap(old, max(old, floor)+cost) {
++			return
++		}
 +	}
-+	l.next = l.next.Add(time.Duration((int64(bytes)*int64(time.Second) + l.rate - 1) / l.rate))
 +}
 +
 +// brutalWireBytes prices a direct WireGuard path. The outer address family
@@ -2224,13 +2241,14 @@ index 0000000000000000000000000000000000000000..850d2c4486a4713d525ae499a283db91
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal_line_test.go b/pkg/tcpip/transport/tcp/brutal_line_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..647379a37d5ac9dfe109fddf618fadc13aa77546
+index 0000000000000000000000000000000000000000..be4fb8794960d841fc4978c9fe4ce9c920c566e6
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/brutal_line_test.go
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,167 @@
 +package tcp
 +
 +import (
++	"sync"
 +	"testing"
 +	"time"
 +
@@ -2335,6 +2353,63 @@ index 0000000000000000000000000000000000000000..647379a37d5ac9dfe109fddf618fadc1
 +	}
 +	if err := ConfigureBrutalLines(st, 0, 0); err != nil || protocolFromStack(st).brutalLimits != nil {
 +		t.Fatal("failed to disable limits")
++	}
++}
++
++// Every Brutal send charges the shared upload line and the device line, and
++// every pacing decision reads both, from all processor goroutines at once.
++func BenchmarkBrutalLineChargeParallel(b *testing.B) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	if err := ConfigureBrutalLines(st, 125000000, 12500000); err != nil {
++		b.Fatal(err)
++	}
++	l := protocolFromStack(st).brutalLimits
++	now := clock.NowMonotonic()
++	b.RunParallel(func(pb *testing.PB) {
++		c := l.join("peer")
++		for pb.Next() {
++			if l.delay(now, c) < -time.Hour {
++				b.Fatal("impossible delay")
++			}
++			l.charge(now, c, 1360)
++		}
++	})
++}
++
++// Concurrent charges must not lose bytes: the line's clock advances by
++// exactly the sum of all charges once it is past the burst floor.
++func TestBrutalLineConcurrentCharges(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	// 1 byte per microsecond keeps every charge an exact duration.
++	if err := ConfigureBrutalLines(st, 1000000, 1000000); err != nil {
++		t.Fatal(err)
++	}
++	l := protocolFromStack(st).brutalLimits
++	c := l.join("peer")
++	clock.Advance(time.Second)
++	now := clock.NowMonotonic()
++	const workers, charges = 8, 1000
++	var wg sync.WaitGroup
++	for range workers {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for range charges {
++				l.charge(now, c, 100)
++			}
++		}()
++	}
++	wg.Wait()
++	want := workers*charges*100*time.Microsecond - brutalLineBurst
++	if got := l.delay(now, c); got != want {
++		t.Fatalf("delay after concurrent charges = %v, want %v", got, want)
++	}
++	if got := l.upload.nextSend().Sub(now); got != want {
++		t.Fatalf("upload clock = %v, want %v", got, want)
 +	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal_test.go b/pkg/tcpip/transport/tcp/brutal_test.go

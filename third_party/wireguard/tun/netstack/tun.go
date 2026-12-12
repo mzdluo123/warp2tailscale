@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/stack/gro"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -169,6 +171,20 @@ func (tun *netTun) readPacket(dst []byte, connectIP bool) (int, error) {
 }
 
 func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
+	// A batch goes through TCP GRO: consecutive segments of one flow reach
+	// the stack as one segment, so it parses, demultiplexes and acknowledges
+	// the burst once. Batches come from packets that were already queued;
+	// nothing waits to fill one.
+	var g *groInjector
+	if len(buf) > 1 {
+		g = groInjectors.Get().(*groInjector)
+		g.gro.Dispatcher = inboundDispatcher{tun.ep}
+		defer func() {
+			g.gro.Flush()
+			g.gro.Dispatcher = nil
+			groInjectors.Put(g)
+		}()
+	}
 	for _, buf := range buf {
 		packet := buf[offset:]
 		if len(packet) == 0 {
@@ -176,19 +192,43 @@ func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
 		}
 
 		pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
+		var proto tcpip.NetworkProtocolNumber
 		switch packet[0] >> 4 {
 		case 4:
-			tun.ep.InjectInbound(header.IPv4ProtocolNumber, pkb)
+			proto = header.IPv4ProtocolNumber
 		case 6:
-			tun.ep.InjectInbound(header.IPv6ProtocolNumber, pkb)
+			proto = header.IPv6ProtocolNumber
 		default:
 			pkb.DecRef()
 			return 0, syscall.EAFNOSUPPORT
+		}
+		if g != nil {
+			pkb.NetworkProtocolNumber = proto
+			g.gro.Enqueue(pkb)
+		} else {
+			tun.ep.InjectInbound(proto, pkb)
 		}
 		pkb.DecRef()
 	}
 	return len(buf), nil
 }
+
+type groInjector struct{ gro gro.GRO }
+
+var groInjectors = sync.Pool{New: func() any {
+	g := new(groInjector)
+	g.gro.Init(true)
+	return g
+}}
+
+// inboundDispatcher delivers coalesced packets the way InjectInbound does.
+type inboundDispatcher struct{ ep *channel.Endpoint }
+
+func (d inboundDispatcher) DeliverNetworkPacket(proto tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	d.ep.InjectInbound(proto, pkt)
+}
+
+func (inboundDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
 
 func (tun *netTun) InterruptPackets() { tun.stopRead() }
 func (tun *netTun) Close() error {

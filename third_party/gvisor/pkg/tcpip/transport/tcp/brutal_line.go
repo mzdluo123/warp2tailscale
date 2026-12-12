@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -22,7 +23,8 @@ func ConfigureBrutalLines(st *stack.Stack, upload, download int64) error {
 	}
 	var limits *brutalLimits
 	if upload != 0 || download != 0 {
-		limits = &brutalLimits{upload: brutalLine{rate: upload}, download: download, clients: make(map[string]*brutalLine)}
+		limits = &brutalLimits{download: download, clients: make(map[string]*brutalLine)}
+		limits.upload.rate = upload
 	}
 	p := protocolFromStack(st)
 	p.mu.Lock()
@@ -35,6 +37,10 @@ const brutalLineBurst = 2 * time.Millisecond
 
 // Separate from the payload pacing groups: every proxy rate and exit flow
 // for one device shares its download clock. All devices share the upload clock.
+//
+// Every send charges and every pacing decision reads these clocks, from all
+// processor goroutines at once, so the clocks are atomic. mu only guards the
+// client map and membership counts.
 type brutalLimits struct {
 	mu       sync.Mutex
 	upload   brutalLine
@@ -43,9 +49,17 @@ type brutalLimits struct {
 }
 
 type brutalLine struct {
-	rate    int64
-	next    tcpip.MonotonicTime
-	members int
+	rate int64 // immutable after creation
+	// next is the line's earliest send time, as nanoseconds since the zero
+	// MonotonicTime.
+	next    atomic.Int64
+	members int // guarded by brutalLimits.mu
+}
+
+func monotonicNanos(t tcpip.MonotonicTime) int64 { return int64(t.Sub(tcpip.MonotonicTime{})) }
+
+func (l *brutalLine) nextSend() tcpip.MonotonicTime {
+	return tcpip.MonotonicTime{}.Add(time.Duration(l.next.Load()))
 }
 
 func (l *brutalLimits) join(key string) *brutalLine {
@@ -77,11 +91,11 @@ func (l *brutalLimits) leave(key string, c *brutalLine, clock tcpip.Clock) {
 		return
 	}
 	// A reconnect must not erase a short flow's outstanding pacing debt.
-	if delay := c.next.Add(brutalLineBurst).Sub(clock.NowMonotonic()); delay > 0 {
+	if delay := c.nextSend().Add(brutalLineBurst).Sub(clock.NowMonotonic()); delay > 0 {
 		clock.AfterFunc(delay, func() {
 			l.mu.Lock()
 			defer l.mu.Unlock()
-			if l.clients[peer] == c && c.members == 0 && !c.next.Add(brutalLineBurst).After(clock.NowMonotonic()) {
+			if l.clients[peer] == c && c.members == 0 && !c.nextSend().Add(brutalLineBurst).After(clock.NowMonotonic()) {
 				delete(l.clients, peer)
 			}
 		})
@@ -91,34 +105,37 @@ func (l *brutalLimits) leave(key string, c *brutalLine, clock tcpip.Clock) {
 }
 
 func (l *brutalLimits) delay(now tcpip.MonotonicTime, client *brutalLine) time.Duration {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	d := l.upload.next.Sub(now)
+	t := monotonicNanos(now)
+	d := l.upload.next.Load() - t
 	if client != nil {
-		d = max(d, client.next.Sub(now))
+		d = max(d, client.next.Load()-t)
 	}
-	return d
+	return time.Duration(d)
 }
 
 // Charge successful sends independently of ACK compensation. Control packets
 // and immediate loss probes can borrow against the next paced data batch.
+// The two lines are charged independently; neither needs the other's state.
 func (l *brutalLimits) charge(now tcpip.MonotonicTime, client *brutalLine, bytes int) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	t := monotonicNanos(now)
 	if l.upload.rate > 0 {
-		l.upload.charge(now, bytes)
+		l.upload.charge(t, bytes)
 	}
 	if client != nil {
-		client.charge(now, bytes)
+		client.charge(t, bytes)
 	}
 }
 
-func (l *brutalLine) charge(now tcpip.MonotonicTime, bytes int) {
+func (l *brutalLine) charge(now int64, bytes int) {
+	cost := (int64(bytes)*int64(time.Second) + l.rate - 1) / l.rate
 	// Bound accumulated credit across all flows, including after idle time.
-	if floor := now.Add(-brutalLineBurst); l.next.Before(floor) {
-		l.next = floor
+	floor := now - int64(brutalLineBurst)
+	for {
+		old := l.next.Load()
+		if l.next.CompareAndSwap(old, max(old, floor)+cost) {
+			return
+		}
 	}
-	l.next = l.next.Add(time.Duration((int64(bytes)*int64(time.Second) + l.rate - 1) / l.rate))
 }
 
 // brutalWireBytes prices a direct WireGuard path. The outer address family

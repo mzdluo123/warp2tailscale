@@ -1,5 +1,5 @@
 diff --git a/api/tunnel.go b/api/tunnel.go
-index 879772ce686049a1d501d832964bd5d6656ca4d6..6d2968886ae2958bc55e363048d7b2967ca68f2c 100644
+index 879772ce686049a1d501d832964bd5d6656ca4d6..e2039f148677720e199ea6b61ec67e78f8edd576 100644
 --- a/api/tunnel.go
 +++ b/api/tunnel.go
 @@ -74,6 +74,9 @@ type NetstackAdapter struct {
@@ -12,7 +12,21 @@ index 879772ce686049a1d501d832964bd5d6656ca4d6..6d2968886ae2958bc55e363048d7b296
  	packetBufsPtr := n.tunnelBufPool.Get().(*[][]byte)
  	sizesPtr := n.tunnelSizesPool.Get().(*[]int)
  
-@@ -153,6 +156,9 @@ type MaintainTunnelConfig struct {
+@@ -100,6 +103,13 @@ func (n *NetstackAdapter) WritePacket(pkt []byte) error {
+ 	return err
+ }
+ 
++// WritePackets writes a burst in one device call, so the netstack device can
++// coalesce TCP segments of one flow.
++func (n *NetstackAdapter) WritePackets(pkts [][]byte) error {
++	_, err := n.dev.Write(pkts, 0)
++	return err
++}
++
+ // NewNetstackAdapter creates a new NetstackAdapter.
+ func NewNetstackAdapter(dev tun.Device) TunnelDevice {
+ 	return &NetstackAdapter{
+@@ -153,6 +163,9 @@ type MaintainTunnelConfig struct {
  	MTU               int
  	ReconnectDelay    time.Duration
  	AlwaysReconnect   bool
@@ -22,7 +36,7 @@ index 879772ce686049a1d501d832964bd5d6656ca4d6..6d2968886ae2958bc55e363048d7b296
  }
  
  // MaintainTunnel continuously connects to the MASQUE server, then starts two
-@@ -166,7 +172,7 @@ type MaintainTunnelConfig struct {
+@@ -166,7 +179,7 @@ type MaintainTunnelConfig struct {
  func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
  	packetBufferPool := NewNetBuffer(cfg.MTU)
  
@@ -31,7 +45,7 @@ index 879772ce686049a1d501d832964bd5d6656ca4d6..6d2968886ae2958bc55e363048d7b296
  		if !cfg.AlwaysReconnect {
  			log.Println("Tunnel idle. Waiting for outbound activity before reconnecting...")
  			buf := packetBufferPool.Get()
-@@ -174,7 +180,7 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+@@ -174,7 +187,7 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
  			if err != nil {
  				packetBufferPool.Put(buf)
  				log.Printf("Failed to read from TUN device while waiting for activity: %v", err)
@@ -40,7 +54,7 @@ index 879772ce686049a1d501d832964bd5d6656ca4d6..6d2968886ae2958bc55e363048d7b296
  				continue
  			}
  			packetBufferPool.Put(buf)
-@@ -190,8 +196,14 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+@@ -190,8 +203,14 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
  			cfg.Endpoint,
  		)
  		if err != nil {
@@ -56,7 +70,7 @@ index 879772ce686049a1d501d832964bd5d6656ca4d6..6d2968886ae2958bc55e363048d7b296
  			continue
  		}
  		if rsp.StatusCode != 200 {
-@@ -203,38 +215,52 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+@@ -203,38 +222,52 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
  			if tr != nil {
  				tr.Close()
  			}
@@ -118,16 +132,24 @@ index 879772ce686049a1d501d832964bd5d6656ca4d6..6d2968886ae2958bc55e363048d7b296
  							errChan <- fmt.Errorf("connection closed while writing ICMP to TUN device: %v", err)
  							return
  						}
-@@ -245,26 +271,37 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+@@ -245,26 +278,58 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
  		}()
  
  		go func() {
 -			buf := packetBufferPool.Get()
 -			defer packetBufferPool.Put(buf)
 +			defer pumps.Done()
++			// Take every datagram that is already queued, up to a batch, and
++			// hand the burst to the device at once. A device that accepts
++			// batches can coalesce TCP segments before its stack sees them.
++			batch, _ := device.(interface{ WritePackets([][]byte) error })
++			pkts := make([][]byte, 1, inboundBatch)
++			if batch != nil {
++				pkts = pkts[:inboundBatch]
++			}
  			for {
 -				n, err := ipConn.ReadPacket(buf, true)
-+				pkt, err := ipConn.ReadPacketSlice(true)
++				count, err := ipConn.ReadPacketSlices(true, pkts)
  				if err != nil {
 -					if errors.As(err, new(*connectip.CloseError)) {
 +					if cfg.OpenDevice != nil || errors.As(err, new(*connectip.CloseError)) {
@@ -139,8 +161,21 @@ index 879772ce686049a1d501d832964bd5d6656ca4d6..6d2968886ae2958bc55e363048d7b296
  				}
 -				if err := cfg.Device.WritePacket(buf[:n]); err != nil {
 +				// Match ReadPacket's truncation after validating the full packet.
-+				n := min(len(pkt), cfg.MTU)
-+				if err := device.WritePacket(pkt[:n:n]); err != nil {
++				for i, pkt := range pkts[:count] {
++					n := min(len(pkt), cfg.MTU)
++					pkts[i] = pkt[:n:n]
++				}
++				if batch != nil && count > 1 {
++					err = batch.WritePackets(pkts[:count])
++				} else {
++					for _, pkt := range pkts[:count] {
++						if err = device.WritePacket(pkt); err != nil {
++							break
++						}
++					}
++				}
++				clear(pkts[:count])
++				if err != nil {
  					errChan <- fmt.Errorf("failed to write to TUN device: %v", err)
  					return
  				}
@@ -162,7 +197,7 @@ index 879772ce686049a1d501d832964bd5d6656ca4d6..6d2968886ae2958bc55e363048d7b296
  		log.Printf("Tunnel connection lost: %v. Reconnecting...", err)
  		ipConn.Close()
  		if udpConn != nil {
-@@ -273,6 +310,17 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+@@ -273,6 +338,21 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
  		if tr != nil {
  			tr.Close()
  		}
@@ -174,6 +209,10 @@ index 879772ce686049a1d501d832964bd5d6656ca4d6..6d2968886ae2958bc55e363048d7b296
 +		waitReconnect(ctx, cfg.ReconnectDelay)
 +	}
 +}
++
++// inboundBatch bounds one burst from the IP connection to the device: enough
++// for a 64 KiB GRO segment of 1280-byte packets with room for other flows.
++const inboundBatch = 64
 +
 +func waitReconnect(ctx context.Context, d time.Duration) {
 +	select {

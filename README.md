@@ -135,7 +135,8 @@ curl --proxy socks5h://warp-bbr-exit-mvp:1080 --proxy-user 'speed:12.5' https://
 | `congestion.brutal.client_download_mbps` | 每台设备所有 Brutal 下载共享的下行容量，显式 0 关闭 | 见下文 |
 | `congestion.brutal.target_mbps_per_peer` | 全局 Brutal 的每设备目标有效吞吐，未填时依次使用设备下行和服务器上行，三者至少指定一个正值 | — |
 | `congestion.brutal.cwnd_gain` | 窗口增益，0.5–8.0，步长 0.1 | 2.0 |
-| `warp.http3_receive_ring` | 启用 32 槽 HTTP/3 数据报接收环形队列。两种队列的容量均为 32，重启生效。 | `false` |
+| `warp.receive_queue_datagrams` | QUIC 连接和 HTTP/3 流各自暂存的入站数据报数，32–65536，0 使用 1024。读取方来不及调度时，突发在此等待而不是被丢弃。[2 核测试](docs/single-core.md#2-核-1-gbps-的-warp-接收路径) | 0 |
+| `warp.http3_receive_ring` | HTTP/3 流用环形队列保存待收数据报，容量同上，重启生效。 | `false` |
 | `warp.packet_queue_packets` | WARP 出口队列容量，1–256 包，0 使用默认值 32 | 32 |
 | `policy.block_quic_443` | 公网出口识别并丢弃发往 UDP/443 的 QUIC；省略时默认开启。 | `true` |
 | `runtime.max_procs` | Go 同时执行的逻辑处理器数，0 使用运行时默认值 | 1 |
@@ -263,7 +264,7 @@ go test tailscale.com/wgengine/netstack/gro -run '^$' -bench '^BenchmarkTCPRecei
 
 在同一台 Linux 出口服务器上交替运行优化前后的版本，1200 字节 TCP 载荷的中位耗时从 438 ns 降到 170 ns，每包堆分配从 1 次降到 0 次。评估实际出口服务时，还需同时记录完整下载期间的服务 CPU 时间、下载字节数和负载下的 RTT。
 
-WARP 接收路径使用基于 quic-go v0.66.0 的本地版本。QUIC 接收队列接管解析器已复制的 DATAGRAM 载荷，开启 `warp.http3_receive_ring` 时，HTTP/3 流在收到首个数据报时分配 32 槽环形队列。可单独测量这两段的每包耗时和分配量。
+WARP 接收路径使用基于 quic-go v0.66.0 的本地版本。QUIC 接收队列接管解析器已复制的 DATAGRAM 载荷，开启 `warp.http3_receive_ring` 时，HTTP/3 流在收到首个数据报时分配环形队列。转发 goroutine 每次取出所有已就绪的数据报（最多 64 个）一起写入 WARP 侧 gVisor 栈，同一流的连续 TCP 段先经 GRO 合并。可单独测量这两段的每包耗时和分配量。
 
 ```sh
 (cd third_party/quic-go && go test -run '^$' -cpu 1 -benchmem \

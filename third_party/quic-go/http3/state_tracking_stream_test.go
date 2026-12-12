@@ -410,3 +410,55 @@ func TestDatagramRingSelection(t *testing.T) {
 		require.Equal(t, tc.want, str.ring != nil)
 	}
 }
+
+func TestReceiveDatagramsDrainsQueuedBurst(t *testing.T) {
+	for _, ring := range []bool{false, true} {
+		s := &stateTrackingStream{hasData: make(chan struct{}, 1), useRing: ring}
+		for i := range 5 {
+			s.enqueueDatagram([]byte{byte(i)})
+		}
+		dst := make([][]byte, 3)
+		n, err := s.ReceiveDatagrams(t.Context(), dst)
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		require.Equal(t, [][]byte{{0}, {1}, {2}}, dst)
+		// The rest is returned without waiting for more to arrive.
+		n, err = s.ReceiveDatagrams(t.Context(), dst)
+		require.NoError(t, err)
+		require.Equal(t, 2, n)
+		require.Equal(t, [][]byte{{3}, {4}}, dst[:n])
+
+		// An empty queue blocks until the next datagram.
+		done := make(chan int)
+		go func() {
+			n, err := s.ReceiveDatagrams(t.Context(), dst)
+			assert.NoError(t, err)
+			done <- n
+		}()
+		select {
+		case <-done:
+			t.Fatal("returned without a datagram")
+		case <-time.After(20 * time.Millisecond):
+		}
+		s.enqueueDatagram([]byte{9})
+		require.Equal(t, 1, <-done)
+		require.Equal(t, []byte{9}, dst[0])
+
+		s.closeReceive(io.EOF)
+		_, err = s.ReceiveDatagrams(t.Context(), dst)
+		require.ErrorIs(t, err, io.EOF)
+	}
+}
+
+func TestStreamDatagramQueueLengthFromEnvironment(t *testing.T) {
+	client, _ := newStreamPair(t)
+	t.Setenv(DatagramReceiveQueueEnv, "40")
+	s := newStateTrackingStream(client, nil, nil)
+	for i := range 50 {
+		s.enqueueDatagram([]byte{byte(i)})
+	}
+	require.Len(t, s.queue, 40)
+
+	t.Setenv(DatagramReceiveQueueEnv, "")
+	require.Equal(t, streamDatagramQueueLen, newStateTrackingStream(client, nil, nil).limit())
+}

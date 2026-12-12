@@ -223,18 +223,40 @@ index 76ae8a5b8f845023cc44c551e83f5cc33e029c25..953883904a4eef11ae67f5b0e132eec5
  	return c
  }
 diff --git a/http3/state_tracking_stream.go b/http3/state_tracking_stream.go
-index 67075d610d46834ef47fe16514cc22a9da531558..7632b01dfc44fa10777f2f20c32f6801d11c7516 100644
+index 67075d610d46834ef47fe16514cc22a9da531558..f1a2e1402b604cf8b40933fdad51de51589ce3bd 100644
 --- a/http3/state_tracking_stream.go
 +++ b/http3/state_tracking_stream.go
-@@ -7,6 +7,7 @@ import (
+@@ -4,13 +4,29 @@ import (
+ 	"context"
+ 	"errors"
+ 	"os"
++	"strconv"
  	"sync"
  
  	"github.com/quic-go/quic-go"
 +	"github.com/quic-go/quic-go/internal/utils/ringbuffer"
  )
  
++// streamDatagramQueueLen is the default number of HTTP Datagrams queued per
++// stream before new ones are dropped.
  const streamDatagramQueueLen = 32
-@@ -21,9 +22,11 @@ const streamDatagramQueueLen = 32
+ 
++// DatagramReceiveQueueEnv overrides streamDatagramQueueLen (1..65536) for
++// streams opened after it is set. A deeper queue absorbs bursts that arrive
++// while the reader is not scheduled, instead of dropping them.
++const DatagramReceiveQueueEnv = "QUIC_GO_DATAGRAM_RECEIVE_QUEUE"
++
++func datagramQueueLen(def int) int {
++	if n, err := strconv.Atoi(os.Getenv(DatagramReceiveQueueEnv)); err == nil && n > 0 && n <= 1<<16 {
++		return n
++	}
++	return def
++}
++
+ // stateTrackingStream is an implementation of quic.Stream that delegates
+ // to an underlying stream
+ // it takes care of proxying send and receive errors onto an implementation of
+@@ -21,9 +37,12 @@ const streamDatagramQueueLen = 32
  type stateTrackingStream struct {
  	*quic.Stream
  
@@ -245,10 +267,11 @@ index 67075d610d46834ef47fe16514cc22a9da531558..7632b01dfc44fa10777f2f20c32f6801
 +	queue        [][]byte
 +	useRing      bool
 +	ring         *ringbuffer.RingBuffer[[]byte]
++	queueLen     int // datagrams queued before new ones are dropped
  
  	mx                sync.Mutex
  	sendStreamDone    bool
-@@ -39,7 +42,7 @@ type streamClearer interface {
+@@ -39,12 +58,13 @@ type streamClearer interface {
  	clearStream(quic.StreamID)
  }
  
@@ -257,7 +280,27 @@ index 67075d610d46834ef47fe16514cc22a9da531558..7632b01dfc44fa10777f2f20c32f6801
  	t := &stateTrackingStream{
  		Stream:       s,
  		clearer:      clearer,
-@@ -120,11 +123,11 @@ func (s *stateTrackingStream) Read(b []byte) (int, error) {
+ 		sendDatagram: sendDatagram,
+ 		hasData:      make(chan struct{}, 1),
++		queueLen:     datagramQueueLen(streamDatagramQueueLen),
+ 	}
+ 
+ 	context.AfterFunc(s.Context(), t.closeSend)
+@@ -52,6 +72,13 @@ func newStateTrackingStream(s *quic.Stream, clearer streamClearer, sendDatagram
+ 	return t
+ }
+ 
++func (s *stateTrackingStream) limit() int {
++	if s.queueLen > 0 {
++		return s.queueLen
++	}
++	return streamDatagramQueueLen
++}
++
+ func (s *stateTrackingStream) closeSend() {
+ 	s.mx.Lock()
+ 	defer s.mx.Unlock()
+@@ -120,11 +147,11 @@ func (s *stateTrackingStream) Read(b []byte) (int, error) {
  	return n, err
  }
  
@@ -271,7 +314,7 @@ index 67075d610d46834ef47fe16514cc22a9da531558..7632b01dfc44fa10777f2f20c32f6801
  }
  
  func (s *stateTrackingStream) signalHasDatagram() {
-@@ -138,8 +141,11 @@ func (s *stateTrackingStream) signalHasDatagram() {
+@@ -138,8 +165,11 @@ func (s *stateTrackingStream) signalHasDatagram() {
  func (s *stateTrackingStream) RejectDatagrams() {
  	s.mx.Lock()
  	s.datagramsRejected = true
@@ -284,7 +327,7 @@ index 67075d610d46834ef47fe16514cc22a9da531558..7632b01dfc44fa10777f2f20c32f6801
  	s.mx.Unlock()
  
  	if rcvdDatagram {
-@@ -173,10 +179,21 @@ func (s *stateTrackingStream) enqueueDatagram(data []byte) {
+@@ -173,10 +203,21 @@ func (s *stateTrackingStream) enqueueDatagram(data []byte) {
  	if s.recvErr != nil {
  		return
  	}
@@ -293,14 +336,14 @@ index 67075d610d46834ef47fe16514cc22a9da531558..7632b01dfc44fa10777f2f20c32f6801
 +	if s.useRing {
 +		if s.ring == nil {
 +			s.ring = new(ringbuffer.RingBuffer[[]byte])
-+			s.ring.Init(streamDatagramQueueLen)
++			s.ring.Init(s.limit())
 +		}
-+		if s.ring.Len() == streamDatagramQueueLen {
++		if s.ring.Len() >= s.limit() {
 +			return
 +		}
 +		s.ring.PushBack(data)
 +	} else {
-+		if len(s.queue) == streamDatagramQueueLen {
++		if len(s.queue) >= s.limit() {
 +			return
 +		}
 +		s.queue = append(s.queue, data)
@@ -309,7 +352,7 @@ index 67075d610d46834ef47fe16514cc22a9da531558..7632b01dfc44fa10777f2f20c32f6801
  	s.signalHasDatagram()
  }
  
-@@ -186,6 +203,11 @@ func (s *stateTrackingStream) ReceiveDatagram(ctx context.Context) ([]byte, erro
+@@ -186,6 +227,11 @@ func (s *stateTrackingStream) ReceiveDatagram(ctx context.Context) ([]byte, erro
  	}
  start:
  	s.mx.Lock()
@@ -321,8 +364,58 @@ index 67075d610d46834ef47fe16514cc22a9da531558..7632b01dfc44fa10777f2f20c32f6801
  	if len(s.queue) > 0 {
  		data := s.queue[0]
  		s.queue = s.queue[1:]
+@@ -206,6 +252,49 @@ start:
+ 	goto start
+ }
+ 
++// ReceiveDatagrams waits like ReceiveDatagram for one datagram, then also
++// returns datagrams that are already queued, up to len(dst), without waiting.
++// Draining a burst in one call saves a wakeup per datagram.
++func (s *stateTrackingStream) ReceiveDatagrams(ctx context.Context, dst [][]byte) (int, error) {
++	if len(dst) == 0 {
++		return 0, nil
++	}
++	if err := context.Cause(ctx); err != nil {
++		return 0, err
++	}
++	for {
++		s.mx.Lock()
++		n := 0
++		if s.ring != nil {
++			for n < len(dst) && !s.ring.Empty() {
++				dst[n] = s.ring.PopFront()
++				n++
++			}
++		}
++		if m := min(len(dst)-n, len(s.queue)); m > 0 {
++			copy(dst[n:], s.queue[:m])
++			clear(s.queue[:m])
++			s.queue = s.queue[m:]
++			n += m
++		}
++		if n > 0 {
++			s.mx.Unlock()
++			return n, nil
++		}
++		if receiveErr := s.recvErr; receiveErr != nil {
++			s.mx.Unlock()
++			return 0, receiveErr
++		}
++		s.mx.Unlock()
++
++		select {
++		case <-ctx.Done():
++			return 0, context.Cause(ctx)
++		case <-s.hasData:
++		}
++	}
++}
++
+ func (s *stateTrackingStream) QUICStream() *quic.Stream {
+ 	return s.Stream
+ }
 diff --git a/http3/state_tracking_stream_test.go b/http3/state_tracking_stream_test.go
-index bc7f4fea9adce624fbb5a29d86db6c3054407117..7b7fb7b50e65e57ea1b044865b76d17adcf1e449 100644
+index bc7f4fea9adce624fbb5a29d86db6c3054407117..65f87d2e5a261c33d3e1cc6021e6e7d174746835 100644
 --- a/http3/state_tracking_stream_test.go
 +++ b/http3/state_tracking_stream_test.go
 @@ -52,7 +52,7 @@ func checkDatagramReceiveError(t *testing.T, str *stateTrackingStream, expectedE
@@ -489,7 +582,7 @@ index bc7f4fea9adce624fbb5a29d86db6c3054407117..7b7fb7b50e65e57ea1b044865b76d17a
  	type result struct {
  		data []byte
  		err  error
-@@ -328,14 +341,72 @@ func TestDatagramSending(t *testing.T) {
+@@ -328,14 +341,124 @@ func TestDatagramSending(t *testing.T) {
  	errors := []error{nil, nil, assert.AnError}
  	client, _ := newStreamPair(t)
  
@@ -567,9 +660,61 @@ index bc7f4fea9adce624fbb5a29d86db6c3054407117..7b7fb7b50e65e57ea1b044865b76d17a
 +		str.enqueueDatagram([]byte("datagram"))
 +		require.Equal(t, tc.want, str.ring != nil)
 +	}
++}
++
++func TestReceiveDatagramsDrainsQueuedBurst(t *testing.T) {
++	for _, ring := range []bool{false, true} {
++		s := &stateTrackingStream{hasData: make(chan struct{}, 1), useRing: ring}
++		for i := range 5 {
++			s.enqueueDatagram([]byte{byte(i)})
++		}
++		dst := make([][]byte, 3)
++		n, err := s.ReceiveDatagrams(t.Context(), dst)
++		require.NoError(t, err)
++		require.Equal(t, 3, n)
++		require.Equal(t, [][]byte{{0}, {1}, {2}}, dst)
++		// The rest is returned without waiting for more to arrive.
++		n, err = s.ReceiveDatagrams(t.Context(), dst)
++		require.NoError(t, err)
++		require.Equal(t, 2, n)
++		require.Equal(t, [][]byte{{3}, {4}}, dst[:n])
++
++		// An empty queue blocks until the next datagram.
++		done := make(chan int)
++		go func() {
++			n, err := s.ReceiveDatagrams(t.Context(), dst)
++			assert.NoError(t, err)
++			done <- n
++		}()
++		select {
++		case <-done:
++			t.Fatal("returned without a datagram")
++		case <-time.After(20 * time.Millisecond):
++		}
++		s.enqueueDatagram([]byte{9})
++		require.Equal(t, 1, <-done)
++		require.Equal(t, []byte{9}, dst[0])
++
++		s.closeReceive(io.EOF)
++		_, err = s.ReceiveDatagrams(t.Context(), dst)
++		require.ErrorIs(t, err, io.EOF)
++	}
++}
++
++func TestStreamDatagramQueueLengthFromEnvironment(t *testing.T) {
++	client, _ := newStreamPair(t)
++	t.Setenv(DatagramReceiveQueueEnv, "40")
++	s := newStateTrackingStream(client, nil, nil)
++	for i := range 50 {
++		s.enqueueDatagram([]byte{byte(i)})
++	}
++	require.Len(t, s.queue, 40)
++
++	t.Setenv(DatagramReceiveQueueEnv, "")
++	require.Equal(t, streamDatagramQueueLen, newStateTrackingStream(client, nil, nil).limit())
  }
 diff --git a/http3/stream.go b/http3/stream.go
-index 8120b25505e3df03a0989f7d5ab57d89f9161515..a531a80829dff586e4872e759641dc5b78f6e7c7 100644
+index 8120b25505e3df03a0989f7d5ab57d89f9161515..10fe720c77f38ae275e872224dca289d60efc172 100644
 --- a/http3/stream.go
 +++ b/http3/stream.go
 @@ -27,7 +27,7 @@ type datagramStream interface {
@@ -600,7 +745,34 @@ index 8120b25505e3df03a0989f7d5ab57d89f9161515..a531a80829dff586e4872e759641dc5b
  }
  
  func (s *Stream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
-@@ -459,6 +465,8 @@ type RequestStream struct {
+@@ -437,6 +443,26 @@ func (s *Stream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+ 	return b, maybeReplaceError(err)
+ }
+ 
++// ReceiveDatagrams receives at least one HTTP Datagram like ReceiveDatagram,
++// then returns any further datagrams that are already queued, up to len(dst).
++func (s *Stream) ReceiveDatagrams(ctx context.Context, dst [][]byte) (int, error) {
++	if b, ok := s.datagramStream.(interface {
++		ReceiveDatagrams(context.Context, [][]byte) (int, error)
++	}); ok {
++		n, err := b.ReceiveDatagrams(ctx, dst)
++		return n, maybeReplaceError(err)
++	}
++	if len(dst) == 0 {
++		return 0, nil
++	}
++	b, err := s.ReceiveDatagram(ctx)
++	if err != nil {
++		return 0, err
++	}
++	dst[0] = b
++	return 1, nil
++}
++
+ // A RequestStream is a low-level abstraction representing an HTTP/3 request stream.
+ // It decouples sending of the HTTP request from reading the HTTP response, allowing
+ // the application to optimistically use the stream (and, for example, send datagrams)
+@@ -459,6 +485,8 @@ type RequestStream struct {
  	requestedGzip bool
  	isConnect     bool
  	isHead        bool
@@ -609,7 +781,7 @@ index 8120b25505e3df03a0989f7d5ab57d89f9161515..a531a80829dff586e4872e759641dc5b
  }
  
  func newRequestStream(
-@@ -567,6 +575,12 @@ func (s *RequestStream) SendDatagram(b []byte) error {
+@@ -567,6 +595,12 @@ func (s *RequestStream) SendDatagram(b []byte) error {
  	return s.str.SendDatagram(b)
  }
  
@@ -622,7 +794,20 @@ index 8120b25505e3df03a0989f7d5ab57d89f9161515..a531a80829dff586e4872e759641dc5b
  // ReceiveDatagram receives HTTP Datagrams (RFC 9297).
  //
  // It is only possible if HTTP Datagram support was enabled using [Transport.EnableDatagrams].
-@@ -593,12 +607,24 @@ func (s *RequestStream) SendRequestHeader(req *http.Request) error {
+@@ -574,6 +608,12 @@ func (s *RequestStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+ 	return s.str.ReceiveDatagram(ctx)
+ }
+ 
++// ReceiveDatagrams is like ReceiveDatagram, but also returns datagrams that
++// are already queued, up to len(dst).
++func (s *RequestStream) ReceiveDatagrams(ctx context.Context, dst [][]byte) (int, error) {
++	return s.str.ReceiveDatagrams(ctx, dst)
++}
++
+ // SendRequestHeader sends the HTTP request.
+ //
+ // It can only be used for requests that don't have a request body.
+@@ -593,12 +633,24 @@ func (s *RequestStream) SendRequestHeader(req *http.Request) error {
  	return s.sendRequestHeader(req)
  }
  

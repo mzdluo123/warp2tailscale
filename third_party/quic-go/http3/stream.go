@@ -443,6 +443,26 @@ func (s *Stream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return b, maybeReplaceError(err)
 }
 
+// ReceiveDatagrams receives at least one HTTP Datagram like ReceiveDatagram,
+// then returns any further datagrams that are already queued, up to len(dst).
+func (s *Stream) ReceiveDatagrams(ctx context.Context, dst [][]byte) (int, error) {
+	if b, ok := s.datagramStream.(interface {
+		ReceiveDatagrams(context.Context, [][]byte) (int, error)
+	}); ok {
+		n, err := b.ReceiveDatagrams(ctx, dst)
+		return n, maybeReplaceError(err)
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	b, err := s.ReceiveDatagram(ctx)
+	if err != nil {
+		return 0, err
+	}
+	dst[0] = b
+	return 1, nil
+}
+
 // A RequestStream is a low-level abstraction representing an HTTP/3 request stream.
 // It decouples sending of the HTTP request from reading the HTTP response, allowing
 // the application to optimistically use the stream (and, for example, send datagrams)
@@ -586,6 +606,12 @@ func (s *RequestStream) SendDatagramWithPrefix(prefix, b []byte) error {
 // It is only possible if HTTP Datagram support was enabled using [Transport.EnableDatagrams].
 func (s *RequestStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return s.str.ReceiveDatagram(ctx)
+}
+
+// ReceiveDatagrams is like ReceiveDatagram, but also returns datagrams that
+// are already queued, up to len(dst).
+func (s *RequestStream) ReceiveDatagrams(ctx context.Context, dst [][]byte) (int, error) {
+	return s.str.ReceiveDatagrams(ctx, dst)
 }
 
 // SendRequestHeader sends the HTTP request.

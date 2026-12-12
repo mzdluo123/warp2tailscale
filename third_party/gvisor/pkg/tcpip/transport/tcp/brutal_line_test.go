@@ -1,6 +1,7 @@
 package tcp
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -105,5 +106,62 @@ func TestBrutalIndependentLineLimits(t *testing.T) {
 	}
 	if err := ConfigureBrutalLines(st, 0, 0); err != nil || protocolFromStack(st).brutalLimits != nil {
 		t.Fatal("failed to disable limits")
+	}
+}
+
+// Every Brutal send charges the shared upload line and the device line, and
+// every pacing decision reads both, from all processor goroutines at once.
+func BenchmarkBrutalLineChargeParallel(b *testing.B) {
+	clock := faketime.NewManualClock()
+	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
+	defer st.Close()
+	if err := ConfigureBrutalLines(st, 125000000, 12500000); err != nil {
+		b.Fatal(err)
+	}
+	l := protocolFromStack(st).brutalLimits
+	now := clock.NowMonotonic()
+	b.RunParallel(func(pb *testing.PB) {
+		c := l.join("peer")
+		for pb.Next() {
+			if l.delay(now, c) < -time.Hour {
+				b.Fatal("impossible delay")
+			}
+			l.charge(now, c, 1360)
+		}
+	})
+}
+
+// Concurrent charges must not lose bytes: the line's clock advances by
+// exactly the sum of all charges once it is past the burst floor.
+func TestBrutalLineConcurrentCharges(t *testing.T) {
+	clock := faketime.NewManualClock()
+	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
+	defer st.Close()
+	// 1 byte per microsecond keeps every charge an exact duration.
+	if err := ConfigureBrutalLines(st, 1000000, 1000000); err != nil {
+		t.Fatal(err)
+	}
+	l := protocolFromStack(st).brutalLimits
+	c := l.join("peer")
+	clock.Advance(time.Second)
+	now := clock.NowMonotonic()
+	const workers, charges = 8, 1000
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range charges {
+				l.charge(now, c, 100)
+			}
+		}()
+	}
+	wg.Wait()
+	want := workers*charges*100*time.Microsecond - brutalLineBurst
+	if got := l.delay(now, c); got != want {
+		t.Fatalf("delay after concurrent charges = %v, want %v", got, want)
+	}
+	if got := l.upload.nextSend().Sub(now); got != want {
+		t.Fatalf("upload clock = %v, want %v", got, want)
 	}
 }

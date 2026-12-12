@@ -337,3 +337,17 @@ func BenchmarkParseEnqueueReceiveDatagram(b *testing.B) {
 		}
 	}
 }
+
+func TestDatagramQueueReceiveLimitFromEnvironment(t *testing.T) {
+	t.Setenv(DatagramReceiveQueueEnv, "3")
+	queue := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
+	for i := range 5 {
+		queue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte{byte(i)}})
+	}
+	require.Equal(t, 3, queue.rcvQueue.Len())
+
+	for _, invalid := range []string{"0", "-1", "65537", "many"} {
+		t.Setenv(DatagramReceiveQueueEnv, invalid)
+		require.Equal(t, maxDatagramRcvQueueLen, newDatagramQueue(func() {}, utils.DefaultLogger, nil).rcvLimit, invalid)
+	}
+}

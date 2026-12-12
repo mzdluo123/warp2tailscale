@@ -359,3 +359,43 @@ scripts/bench-tailscale-download.sh "$bench/control" /path/to/tailscale-bin 12 1
 最终版在种子 53、16 MiB 发送缓冲下关闭双向注入丢包，保留 180 ms RTT 和其他单流参数。120 秒平均 137.17 Mbit/s，最慢 10 秒 135.08 Mbit/s，出口 CPU 17.4%。同一配置在双向各丢包 5% 时平均 56.55 Mbit/s。
 
 完整模拟 WARP 路径另外验证了 Brutal 多流转发。组目标 520 Mbit/s，96 条连接，Go 并行度 6，180 ms RTT，双向各丢包 1%，种子 49，发送 / 接收缓冲为 1 MiB / 256 KiB。最终版测量 60 秒，平均 **522.81 Mbit/s**，最慢 10 秒为 521.92 Mbit/s，96/96 条连接收到正文，负载 RTT P95 为 182 ms。脚本通过了均值 500 Mbit/s 和最慢窗口 480 Mbit/s 两项门槛。
+
+## 2 核 1 Gbps 的 WARP 接收路径
+
+2026-12-12 在 4 个逻辑 CPU 的云主机（Intel Xeon，Linux 6.18，Go 1.27.5）上测量。该内核没有 netem、prio、u32 和 IPv6，脚本以 `W2_NETEM=off` 运行：不加延迟，DERP 限速改用 nftables，需要丢包时用 `W2_NFT_LOSS_PERMILLE` 在模拟路由器上随机丢弃转发的 UDP。客户端是从未修改的 `tailscale.com@v1.106.4` 源码编译的 Linux 版，经内核 TUN 收取 16 条 HTTP 下载。出口固定在 CPU 2–3 并设 `runtime.max_procs: 2`，客户端、模拟网关和源站固定在 CPU 0–1。每轮预热 8 秒、测量 30 秒，CPU 只统计出口进程。模拟网关的 TUN 发送队列设为 10000，否则网关自身读取不及时会丢包；真实路径没有这一环。
+
+### 丢包发生在出口的数据报接收队列
+
+基线（`b4afecb`）在没有注入任何丢包的 WARP 路径上，源站 TCP 重传了 32% 的段。临时计数显示，一轮 30 秒内 HTTP/3 流的 32 槽队列丢弃 56.6 万个数据报，QUIC 连接的 128 槽队列丢弃 1.8 万个。出口 CPU 只有 127%，没有任何一个 goroutine 跑满。数据报一次到达一批，读取方要经过两次 goroutine 交接才被调度，队列在这段时间内溢出。
+
+现在两级队列的深度由 `warp.receive_queue_datagrams` 设置，默认 1024。转发 goroutine 每次取出所有已就绪的数据报（最多 64 个），一起写入 WARP 侧 gVisor 栈，同一流的连续 TCP 段先经 GRO 合并。gVisor 的 NIC 原先按链路能力重置 `RXChecksumValidated`，GRO 合并后长度已变、校验和未重算的包因此被判为畸形；现在已校验的包保留这一状态。Tailscale 侧链路本来就声明校验和卸载，不受影响。
+
+### 结果
+
+| 出口 CPU | 模式 | 版本 | Mbit/s | 出口 CPU | ms/MiB | 源站重传 | 负载 ICMP P95（回复数/120） |
+|---|---|---|---:|---:|---:|---:|---|
+| 1 核 | WARP | 基线 | 524.50 | 92.6% | 14.81 | 39.6% | 3.7 ms（88） |
+| 1 核 | WARP | 本版 | **748.78** | 88.7% | **9.94** | 0.005% | 9.0 ms（118） |
+| 2 核 | WARP | 基线 | 554.99 | 129.3% | 19.54 | 31.8%，1 条流无交付 | 4.5 ms（92） |
+| 2 核 | WARP | 本版 | 710.18 | 120.8% | 14.27 | 0.03% | 11.4 ms（118） |
+| 2 核 | direct | 基线 | 999.59 | 114.3% | 9.59 | 0.25% | — |
+| 2 核 | direct | 本版 | **1005.98** | 114.1% | 9.51 | 0.22% | — |
+
+1 核行把客户端和网关放在 CPU 0–2，出口独占 CPU 3。2 核 WARP 一轮中 CPU 0–1 已达 86–87%，测量受客户端和模拟网关限制；出口仍有空闲。客户端（约 80%）、模拟网关（约 60%）和下载程序（约 33%）在 1 Gbps 时合计需要约 240% CPU，这台主机无法同时提供 2 核出口和足以跑满它的负载端。direct 两版都在 1 Gbit/s 左右，出口只用了 114%。
+
+**2 核 WARP 的余量。** 本版单核为 9.94 ms/MiB，1 Gbit/s（119.2 MiB/s）约需 118% CPU。2 核、741 Mbit/s 的 CPU 采样中，按 goroutine 入口划分，最重的是 WireGuard 顺序发送（16.1% 单核，包含 veth 对端在发送调用里完成的转发和收包）、TCP 处理器（13.0%，按连接并行）、QUIC 读循环（11.3%）、QUIC 连接循环（13.4%）和 WARP 入站转发（9.1%）。按 1 Gbit/s 线性外推，最重的串行阶段约为单核的 22%。
+
+**负载延迟。** 队列加深后，负载 ICMP P95 从 4–6 ms 增至 9–11 ms；基线丢失 23%–27% 的 ping。1 核、GRO 开启时比较队列深度：32 为 648.06 Mbit/s、P95 6.1 ms、只收到 80 个回复，256 为 741.27 Mbit/s、9.8 ms，1024 为 729.77 Mbit/s、9.1 ms。256 时 QUIC 连接队列仍丢弃 128 个数据报，默认值取 1024。CPU 饱和且外部丢包较重时（见上文 384 连接试验）更深的队列也会推迟拥塞信号，可用该选项调回较小的值。
+
+**注入丢包。** 双向各 0.1% 时，1 核 WARP 从 523.70 升至 712.13 Mbit/s，2 核 direct 为 1020.22 Mbit/s。双向各 1% 时，2 核 WARP 从 309.24 升至 319.03 Mbit/s，最慢 10 秒从 232.35 升至 318.74 Mbit/s，源站重传从 23.8% 降到 0.04%。同条件下 direct 为 353.70 Mbit/s，开启 `tcp.rack_loss_detection` 为 430.88 Mbit/s，出口 CPU 均未饱和：这一档受客户端方向 TCP 的丢包恢复限制，与 WARP 接收路径无关。
+
+```sh
+bench=$(mktemp -d)
+go test -tags exitbench -c -o "$bench/control" tailscale.com/tsnet
+go build -tags exitbench -o "$bench/w2-exit" ./cmd/exitnode   # exitbench enables W2_CPUPROFILE
+go build -tags exitbench -o "$bench/w2-peer" ./scripts/warpbench
+W2_WARP_BIN_DIR="$bench" W2_EGRESS=warp W2_MAX_PROCS=2 W2_NETEM=off W2_WARMUP=8 W2_ORIGIN_TXQUEUE=10000 \
+  taskset -c 0,1 scripts/bench-tailscale-download.sh "$bench/control" /path/to/tailscale-bin 2,3 8388608 16 49 30
+```
+
+`W2_CPUPROFILE=/path/exit.pprof` 在预热后采集出口的 CPU 剖析。没有 IPv6 的主机需在配置中设 `policy.icmp: false` 才能运行 direct。公网 WARP 的实际上限还取决于 Cloudflare 侧，需要在真实出口上复测。

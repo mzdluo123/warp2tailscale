@@ -1,5 +1,5 @@
 diff --git a/wgengine/netstack/netstack.go b/wgengine/netstack/netstack.go
-index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451ba04d6110 100644
+index de27614100847fb60d04f823a4fb8e173086a3eb..b289e9e43b36e331ea57404c8f6be873737c5419 100644
 --- a/wgengine/netstack/netstack.go
 +++ b/wgengine/netstack/netstack.go
 @@ -174,6 +174,9 @@ func init() {
@@ -70,7 +70,7 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
  	udpFwd := udp.NewForwarder(ns.ipstack, ns.acceptUDPNoICMP)
  	ns.ipstack.SetTransportProtocolHandler(tcp.ProtocolNumber, ns.wrapTCPProtocolHandler(tcpFwd.HandlePacket))
  	ns.ipstack.SetTransportProtocolHandler(udp.ProtocolNumber, ns.wrapUDPProtocolHandler(udpFwd.HandlePacket))
-@@ -1293,6 +1322,58 @@ func (ns *Impl) peerAPIPortAtomic(ip netip.Addr) *atomic.Uint32 {
+@@ -1293,6 +1322,63 @@ func (ns *Impl) peerAPIPortAtomic(ip netip.Addr) *atomic.Uint32 {
  
  var viaRange = tsaddr.TailscaleViaRange()
  
@@ -103,6 +103,11 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
 +	return nil
 +}
 +
++// ConfigureBrutalLines limits all Brutal groups on the client-facing stack.
++func (ns *Impl) ConfigureBrutalLines(upload, download int64) error {
++	return tcp.ConfigureBrutalLines(ns.ipstack, upload, download)
++}
++
 +// ConfigureBrutal enables per-peer sender groups before Start.
 +func (ns *Impl) ConfigureBrutal(rate int64, gain int) error {
 +	if err := tcp.ConfigureBrutal(ns.ipstack, rate, gain); err != nil {
@@ -129,7 +134,7 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
  // shouldProcessInbound reports whether an inbound packet (a packet from a
  // WireGuard peer) should be handled by netstack.
  func (ns *Impl) shouldProcessInbound(p *packet.Parsed, t *tstun.Wrapper) bool {
-@@ -1491,7 +1572,18 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO)
+@@ -1491,7 +1577,18 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO)
  		return filter.DropSilently, gro
  	}
  
@@ -148,7 +153,7 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
  		// Let the host network stack (if any) deal with it.
  		return filter.Accept, gro
  	}
-@@ -1657,6 +1749,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1657,6 +1754,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  		dialIP = tsaddr.UnmapVia(dialIP)
  	}
  
@@ -156,7 +161,7 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
  	defer func() {
  		if !isTailscaleIP {
  			// if this is a subnet IP, we added this in before the TCP handshake
-@@ -1665,6 +1758,11 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1665,6 +1763,11 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  		}
  	}()
  
@@ -168,7 +173,7 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
  	if isVia && !ns.shouldForwardToVia(viaIP) {
  		// Refuse host-scoped 4via6 targets with a RST
  		metricViaHostScopedDrop.Add(1)
-@@ -1688,6 +1786,21 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1688,6 +1791,21 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  			return nil
  		}
  		r.Complete(false)
@@ -190,7 +195,7 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
  		for _, opt := range opts {
  			ep.SetSockOpt(opt)
  		}
-@@ -1734,6 +1847,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1734,6 +1852,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  		// gonet.TCPConn.RemoteAddr. The byte copies in both
  		// directions to/from the gonet.TCPConn in forwardTCP will
  		// block until the TCP handshake is complete.
@@ -198,7 +203,7 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
  		return gonet.NewTCPConn(&wq, ep)
  	}
  
-@@ -1750,7 +1864,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1750,7 +1869,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  		return
  	}
  
@@ -207,7 +212,7 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
  		handler, opts := ns.lb.TCPHandlerForDst(clientRemoteAddrPort, dstAddrPort)
  		if handler != nil {
  			c := getConnOrReset(opts...) // will send a RST if it fails
-@@ -1774,9 +1888,18 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
+@@ -1774,9 +1893,18 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
  				return
  			}
  			handler(c)
@@ -226,7 +231,7 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
  	switch {
  	case hittingServiceIP && ns.isLoopbackPort(reqDetails.LocalPort):
  		if dialIP == serviceIPv6 {
-@@ -2032,6 +2155,37 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
+@@ -2032,6 +2160,37 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
  	if debugNetstack() {
  		ns.logf("[v2] UDP ForwarderRequest: %v", stringifyTEI(sess))
  	}
@@ -264,7 +269,7 @@ index de27614100847fb60d04f823a4fb8e173086a3eb..9e3798ac8e870b68bc62025914ad451b
  	var wq waiter.Queue
  	ep, err := r.CreateEndpoint(&wq)
  	if err != nil {
-@@ -2080,6 +2234,10 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
+@@ -2080,6 +2239,10 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
  		}
  	}
  

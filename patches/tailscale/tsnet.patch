@@ -586,7 +586,7 @@ index 0000000000000000000000000000000000000000..6b3a55a06897a4f29119d7438dc2ebb3
 +	}
 +}
 diff --git a/tsnet/tsnet.go b/tsnet/tsnet.go
-index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b7cefd48cba4fc91e05eb7186c8a55c1dd246099 100644
+index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b3fee9293bfd8cd2723dfd772a171f1555869487 100644
 --- a/tsnet/tsnet.go
 +++ b/tsnet/tsnet.go
 @@ -183,6 +183,8 @@
@@ -606,7 +606,7 @@ index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b7cefd48cba4fc91e05eb7186c8a55c1
  	"tailscale.com/net/proxymux"
  	"tailscale.com/net/socks5"
  	"tailscale.com/net/tsdial"
-@@ -233,6 +236,24 @@
+@@ -233,6 +236,25 @@
  //
  // Its exported fields may be changed until the first method call.
  type Server struct {
@@ -622,6 +622,7 @@ index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b7cefd48cba4fc91e05eb7186c8a55c1
 +	ExitBBRProfile                          string // Empty selects standard for every client-facing BBR sender.
 +	ExitBBRInitialCwnd, ExitBBRPacingBurst  int
 +	ExitBBRBurstWindow                      time.Duration
++	ExitBrutalUpload, ExitBrutalDownload    int64 // Shared upload and per-device download IP bytes/s.
 +	ExitBrutalRate                          int64 // Per-peer payload bytes/s.
 +	ExitBrutalGain                          int   // Congestion window multiplier in tenths.
 +	ExitBBRRateLimit                        int64
@@ -631,7 +632,7 @@ index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b7cefd48cba4fc91e05eb7186c8a55c1
  	// Dir specifies the name of the directory to use for
  	// state. If empty, a directory is selected automatically
  	// under os.UserConfigDir (https://golang.org/pkg/os/#UserConfigDir).
-@@ -382,6 +403,7 @@ type Server struct {
+@@ -382,6 +404,7 @@ type Server struct {
  	mu                  sync.Mutex
  	listeners           map[listenKey]*listener
  	nextEphemeralPort   uint16 // next port to try in ephemeral range; 0 means use ephemeralPortFirst
@@ -639,7 +640,7 @@ index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b7cefd48cba4fc91e05eb7186c8a55c1
  	fallbackTCPHandlers set.HandleSet[FallbackTCPHandler]
  	dialer              *tsdial.Dialer
  	advertisedServices  map[tailcfg.ServiceName]int
-@@ -401,6 +423,10 @@ type Server struct {
+@@ -401,6 +424,10 @@ type Server struct {
  // over the TCP conn.
  type FallbackTCPHandler func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool)
  
@@ -650,7 +651,7 @@ index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b7cefd48cba4fc91e05eb7186c8a55c1
  // Dial connects to the address on the tailnet.
  // It will start the server if it has not been started yet.
  func (s *Server) Dial(ctx context.Context, network, address string) (net.Conn, error) {
-@@ -760,6 +786,25 @@ func (s *Server) CertDomains() []string {
+@@ -760,6 +787,25 @@ func (s *Server) CertDomains() []string {
  	return slices.Clone(nm.DNS.CertDomains)
  }
  
@@ -676,7 +677,7 @@ index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b7cefd48cba4fc91e05eb7186c8a55c1
  // TailscaleIPs returns IPv4 and IPv6 addresses for this node. If the node
  // has not yet joined a tailnet or is otherwise unaware of its own IP addresses,
  // the returned ip4, ip6 will be !netip.IsValid().
-@@ -949,6 +994,33 @@ func (s *Server) start() (reterr error) {
+@@ -949,6 +995,38 @@ func (s *Server) start() (reterr error) {
  		return fmt.Errorf("netstack.Create: %w", err)
  	}
  	ns.SetMetricsRegistry(sys.UserMetricsRegistry())
@@ -686,6 +687,11 @@ index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b7cefd48cba4fc91e05eb7186c8a55c1
 +		}
 +		ns.ExitPacket = s.ExitPacket
 +		sys.Tun.Get().NormalizeExitPacket = s.NormalizeExitPacket
++		if s.ExitBrutalUpload != 0 || s.ExitBrutalDownload != 0 {
++			if err := ns.ConfigureBrutalLines(s.ExitBrutalUpload, s.ExitBrutalDownload); err != nil {
++				return err
++			}
++		}
 +		if s.ExitTCPCC == "brutal" {
 +			if err := ns.ConfigureBrutal(s.ExitBrutalRate, s.ExitBrutalGain); err != nil {
 +				return err
@@ -710,7 +716,7 @@ index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b7cefd48cba4fc91e05eb7186c8a55c1
  	sys.Tun.Get().Start()
  	sys.Set(ns)
  	if s.Tun == nil {
-@@ -1341,6 +1413,13 @@ func (s *Server) getTCPHandlerForFlow(src, dst netip.AddrPort) (handler func(net
+@@ -1341,6 +1419,13 @@ func (s *Server) getTCPHandlerForFlow(src, dst netip.AddrPort) (handler func(net
  func (s *Server) getUDPHandlerForFlow(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool) {
  	ln, ok := s.listenerForDstAddr("udp", dst, false)
  	if !ok {
@@ -724,7 +730,7 @@ index f0ed92fde5b49d6fa85965aa6abc69c4c4dccdfd..b7cefd48cba4fc91e05eb7186c8a55c1
  		return nil, true // don't handle, don't forward to localhost
  	}
  	return func(c nettype.ConnPacketConn) { ln.handle(c) }, true
-@@ -1534,6 +1613,18 @@ func (s *Server) RegisterFallbackTCPHandler(cb FallbackTCPHandler) func() {
+@@ -1534,6 +1619,18 @@ func (s *Server) RegisterFallbackTCPHandler(cb FallbackTCPHandler) func() {
  	}
  }
  

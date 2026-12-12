@@ -1607,10 +1607,10 @@ index 0000000000000000000000000000000000000000..3e3265aed2f9c3c7e846a64e057ab0bf
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal.go b/pkg/tcpip/transport/tcp/brutal.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..8ea26b11573585e0b1eb2c76a0116f2e5fc34ad3
+index 0000000000000000000000000000000000000000..3260e402c4b9cd7f2ee53d9c95dbe171ea8352a9
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/brutal.go
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,470 @@
 +// User-space implementation of TCP Brutal v2.0.1 pacing and window behavior.
 +// Reference: HyNetworks/tcp-brutal, d2397ff8 (brutal.h and brutal_cc.c).
 +package tcp
@@ -1682,6 +1682,8 @@ index 0000000000000000000000000000000000000000..8ea26b11573585e0b1eb2c76a0116f2e
 +	dataCopies    uint64
 +	s             *sender
 +	key           string
++	limits        *brutalLimits
++	client        *brutalLine
 +	group         *brutalGroup
 +	target, rate  int64
 +	gain          int
@@ -1708,6 +1710,10 @@ index 0000000000000000000000000000000000000000..8ea26b11573585e0b1eb2c76a0116f2e
 +	p.mu.Lock()
 +	defer p.mu.Unlock()
 +	b.key = key
++	b.limits = p.brutalLimits
++	if b.limits != nil {
++		b.client = b.limits.join(key)
++	}
 +	b.quiet = p.bbrSettings.Quiet
 +	b.target, b.gain = p.brutalRate, p.brutalGain
 +	if b.target == 0 {
@@ -1737,6 +1743,10 @@ index 0000000000000000000000000000000000000000..8ea26b11573585e0b1eb2c76a0116f2e
 +		delete(p.brutalGroups, b.key)
 +	}
 +	p.mu.Unlock()
++	if b.limits != nil {
++		b.limits.leave(b.key, b.client, b.s.ep.stack.Clock())
++		b.limits, b.client = nil, nil
++	}
 +	b.group = nil
 +}
 +
@@ -1985,8 +1995,12 @@ index 0000000000000000000000000000000000000000..8ea26b11573585e0b1eb2c76a0116f2e
 +		b.reserve(now, bytes, quantum)
 +		g.mu.Unlock()
 +	}
-+	if delay := b.start.Sub(now); delay > 0 {
-+		if !b.s.pacingTimer.enabled() || b.start.Before(b.s.pacingTimer.target) {
++	delay := b.start.Sub(now)
++	if b.limits != nil {
++		delay = max(delay, b.limits.delay(now, b.client))
++	}
++	if delay > 0 {
++		if !b.s.pacingTimer.enabled() || now.Add(delay).Before(b.s.pacingTimer.target) {
 +			b.s.pacingTimer.enable(delay)
 +		}
 +		return 0
@@ -2066,6 +2080,262 @@ index 0000000000000000000000000000000000000000..8ea26b11573585e0b1eb2c76a0116f2e
 +		}
 +	}
 +	return BrutalMetrics{}, false
++}
+diff --git a/pkg/tcpip/transport/tcp/brutal_line.go b/pkg/tcpip/transport/tcp/brutal_line.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..850d2c4486a4713d525ae499a283db912175f9ac
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/brutal_line.go
+@@ -0,0 +1,135 @@
++package tcp
++
++import (
++	"fmt"
++	"strings"
++	"sync"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++// ConfigureBrutalLines sets IP byte budgets for all Brutal senders on this
++// stack and for each destination device. Configure before opening connections.
++// Zero disables the corresponding limit.
++func ConfigureBrutalLines(st *stack.Stack, upload, download int64) error {
++	for _, rate := range []int64{upload, download} {
++		if rate != 0 && (rate < 62500 || rate > 125000000000) {
++			return fmt.Errorf("invalid Brutal line rate %d bytes/s", rate)
++		}
++	}
++	var limits *brutalLimits
++	if upload != 0 || download != 0 {
++		limits = &brutalLimits{upload: brutalLine{rate: upload}, download: download, clients: make(map[string]*brutalLine)}
++	}
++	p := protocolFromStack(st)
++	p.mu.Lock()
++	p.brutalLimits = limits
++	p.mu.Unlock()
++	return nil
++}
++
++const brutalLineBurst = 2 * time.Millisecond
++
++// Separate from the payload pacing groups: every proxy rate and exit flow
++// for one device shares its download clock. All devices share the upload clock.
++type brutalLimits struct {
++	mu       sync.Mutex
++	upload   brutalLine
++	download int64
++	clients  map[string]*brutalLine
++}
++
++type brutalLine struct {
++	rate    int64
++	next    tcpip.MonotonicTime
++	members int
++}
++
++func (l *brutalLimits) join(key string) *brutalLine {
++	if l.download == 0 {
++		return nil
++	}
++	// Proxy groups append #speed=<bytes/s> to the exit's stable node ID.
++	peer, _, _ := strings.Cut(key, "#speed=")
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	c := l.clients[peer]
++	if c == nil {
++		c = &brutalLine{rate: l.download}
++		l.clients[peer] = c
++	}
++	c.members++
++	return c
++}
++
++func (l *brutalLimits) leave(key string, c *brutalLine, clock tcpip.Clock) {
++	if c == nil {
++		return
++	}
++	peer, _, _ := strings.Cut(key, "#speed=")
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	c.members--
++	if c.members != 0 {
++		return
++	}
++	// A reconnect must not erase a short flow's outstanding pacing debt.
++	if delay := c.next.Add(brutalLineBurst).Sub(clock.NowMonotonic()); delay > 0 {
++		clock.AfterFunc(delay, func() {
++			l.mu.Lock()
++			defer l.mu.Unlock()
++			if l.clients[peer] == c && c.members == 0 && !c.next.Add(brutalLineBurst).After(clock.NowMonotonic()) {
++				delete(l.clients, peer)
++			}
++		})
++	} else {
++		delete(l.clients, peer)
++	}
++}
++
++func (l *brutalLimits) delay(now tcpip.MonotonicTime, client *brutalLine) time.Duration {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	d := l.upload.next.Sub(now)
++	if client != nil {
++		d = max(d, client.next.Sub(now))
++	}
++	return d
++}
++
++// Charge successful sends independently of ACK compensation. Control packets
++// and immediate loss probes can borrow against the next paced data batch.
++func (l *brutalLimits) charge(now tcpip.MonotonicTime, client *brutalLine, bytes int) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	if l.upload.rate > 0 {
++		l.upload.charge(now, bytes)
++	}
++	if client != nil {
++		client.charge(now, bytes)
++	}
++}
++
++func (l *brutalLine) charge(now tcpip.MonotonicTime, bytes int) {
++	// Bound accumulated credit across all flows, including after idle time.
++	if floor := now.Add(-brutalLineBurst); l.next.Before(floor) {
++		l.next = floor
++	}
++	l.next = l.next.Add(time.Duration((int64(bytes)*int64(time.Second) + l.rate - 1) / l.rate))
++}
++
++// brutalWireBytes prices a direct WireGuard path. The outer address family
++// isn't visible to TCP, so budget IPv6 even when the inner packet is IPv4.
++// A GSO batch incurs a separate header and 16-byte padding per datagram.
++func brutalWireBytes(payload, mss, innerHeader int) int {
++	const outer = header.IPv6MinimumSize + header.UDPMinimumSize + 32 // WireGuard transport header + tag
++	packet := func(n int) int { return ((innerHeader + n + 15) &^ 15) + outer }
++	if mss <= 0 || payload <= mss {
++		return packet(payload)
++	}
++	full := (payload - 1) / mss
++	return full*packet(mss) + packet(payload-full*mss)
++}
+diff --git a/pkg/tcpip/transport/tcp/brutal_line_test.go b/pkg/tcpip/transport/tcp/brutal_line_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..647379a37d5ac9dfe109fddf618fadc13aa77546
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/brutal_line_test.go
+@@ -0,0 +1,109 @@
++package tcp
++
++import (
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++func TestBrutalWireBytes(t *testing.T) {
++	for _, tc := range []struct{ payload, mss, inner, want int }{
++		{0, 0, 52, 144}, // pure ACK with timestamps
++		{1228, 0, 52, 1360},
++		{1208, 1208, 72, 1360}, // IPv6 + TCP timestamps
++		{2456, 1228, 52, 2720},
++		{2457, 1228, 52, 2720 + 144}, // short GSO tail gets its own padding and tunnel
++	} {
++		if got := brutalWireBytes(tc.payload, tc.mss, tc.inner); got != tc.want {
++			t.Errorf("%+v: got %d", tc, got)
++		}
++	}
++}
++
++func TestBrutalLineBudgets(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	for _, pair := range [][2]int64{{62499, 0}, {0, 125000000001}} {
++		if err := ConfigureBrutalLines(st, pair[0], pair[1]); err == nil {
++			t.Fatalf("accepted %v", pair)
++		}
++	}
++	// 120 Mbit/s shared, 80 Mbit/s per device.
++	if err := ConfigureBrutalLines(st, 15000000, 10000000); err != nil {
++		t.Fatal(err)
++	}
++	p := protocolFromStack(st)
++	flow := func(key string) *brutalController {
++		e := &Endpoint{stack: st, protocol: p, brutalPeer: key}
++		e.snd = &sender{ep: e}
++		e.snd.MaxPayloadSize = 1200
++		e.snd.pacingTimer.init(clock, func() {})
++		b := newBrutal(e.snd)
++		e.snd.cc = b
++		t.Cleanup(e.snd.pacingTimer.cleanup)
++		return b
++	}
++	a, b, c := flow("alice"), flow("alice#speed=1250000"), flow("bob#speed=1250000")
++	l := p.brutalLimits
++	if a.group == b.group || a.client != b.client || a.client == c.client {
++		t.Fatal("wrong line sharing across groups")
++	}
++	now := clock.NowMonotonic()
++	l.charge(now, a.client, 60000)
++	if b.ready(now, 1200) || b.s.pacingTimer.target.Sub(now) != 6*time.Millisecond {
++		t.Fatal("same client missed download cap")
++	}
++	if c.ready(now, 1200) || c.s.pacingTimer.target.Sub(now) != 4*time.Millisecond {
++		t.Fatal("other device missed shared upload cap")
++	}
++	clock.Advance(4 * time.Millisecond)
++	now = clock.NowMonotonic()
++	if !c.ready(now, 1200) || b.ready(now, 1200) {
++		t.Fatal("download debt leaked between clients")
++	}
++	c.settle(1200)
++	l.charge(now, c.client, 15000)
++	a.leave()
++	b.leave()
++	d := flow("alice#speed=62500")
++	if l.delay(now, d.client) != 2*time.Millisecond {
++		t.Fatal("reconnect lost download debt")
++	}
++	d.leave()
++	c.leave()
++	clock.Advance(time.Second)
++	if len(l.clients) != 0 {
++		t.Fatal("expired client lines leaked")
++	}
++}
++
++func TestBrutalIndependentLineLimits(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	defer st.Close()
++	for _, tc := range []struct {
++		up, down int64
++		other    time.Duration
++	}{
++		{1000000, 0, 10 * time.Millisecond},
++		{0, 1000000, 0},
++	} {
++		if err := ConfigureBrutalLines(st, tc.up, tc.down); err != nil {
++			t.Fatal(err)
++		}
++		l := protocolFromStack(st).brutalLimits
++		a, b := l.join("A"), l.join("B")
++		now := clock.NowMonotonic()
++		l.charge(now, a, 5000)
++		l.charge(now, a, 5000)
++		if l.delay(now, a) != 10*time.Millisecond || l.delay(now, b) != tc.other {
++			t.Fatalf("limits %+v", tc)
++		}
++	}
++	if err := ConfigureBrutalLines(st, 0, 0); err != nil || protocolFromStack(st).brutalLimits != nil {
++		t.Fatal("failed to disable limits")
++	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal_test.go b/pkg/tcpip/transport/tcp/brutal_test.go
 new file mode 100644
@@ -2660,6 +2930,43 @@ index 0000000000000000000000000000000000000000..7fd086ed56bd62f316e265665184b5df
 +		}
 +	}
 +}
+diff --git a/pkg/tcpip/transport/tcp/connect.go b/pkg/tcpip/transport/tcp/connect.go
+index fe62e99e297fd5ff331639f7640e97ee405225f4..c476bf631fb4bd77c9305d4ac09910b9437fef0a 100644
+--- a/pkg/tcpip/transport/tcp/connect.go
++++ b/pkg/tcpip/transport/tcp/connect.go
+@@ -1073,7 +1073,8 @@ func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq,
+ 		hdrSize += header.IPv6ExperimentHdrLength
+ 	}
+ 	pkt.ReserveHeaderBytes(hdrSize)
+-	return e.sendTCP(e.route, tcpFields{
++	payload := pkt.Data().Size()
++	err := e.sendTCP(e.route, tcpFields{
+ 		id:     e.TransportEndpointInfo.ID,
+ 		ttl:    calculateTTL(e.route, e.ipv4TTL, e.ipv6HopLimit),
+ 		tos:    e.sendTOS,
+@@ -1086,6 +1087,22 @@ func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq,
+ 		df:        e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe,
+ 		expOptVal: expOptVal,
+ 	}, pkt, e.gso)
++	// Charge at the common send point so retransmissions, deliberate
++	// copies, short packets and ACKs all consume their own wire budget.
++	if err == nil && e.snd != nil {
++		if b, ok := e.snd.cc.(*brutalController); ok && b.limits != nil {
++			ip := header.IPv4MinimumSize
++			if e.route.NetProto() == header.IPv6ProtocolNumber {
++				ip = header.IPv6MinimumSize
++				if expOptVal != 0 {
++					ip += header.IPv6ExperimentHdrLength
++				}
++			}
++			wire := brutalWireBytes(payload, int(e.gso.MSS), ip+header.TCPMinimumSize+len(options))
++			b.limits.charge(e.stack.Clock().NowMonotonic(), b.client, wire)
++		}
++	}
++	return err
+ }
+ 
+ // +checklocks:e.mu
 diff --git a/pkg/tcpip/transport/tcp/endpoint.go b/pkg/tcpip/transport/tcp/endpoint.go
 index 0db7d5eae412c27250314c3b56f9e32a6b2b3d44..ca08fbe3587835bfa76f2c2cea0958013c068c16 100644
 --- a/pkg/tcpip/transport/tcp/endpoint.go
@@ -2776,10 +3083,10 @@ index 0db7d5eae412c27250314c3b56f9e32a6b2b3d44..ca08fbe3587835bfa76f2c2cea095801
  	case *tcpip.TCPLingerTimeoutOption:
  		e.LockUser()
 diff --git a/pkg/tcpip/transport/tcp/protocol.go b/pkg/tcpip/transport/tcp/protocol.go
-index aa4f2d15f217dd1161a3377acdb217a608a7f3a7..711117db2e8487d1dc56ec23b1080436f2cc78e3 100644
+index aa4f2d15f217dd1161a3377acdb217a608a7f3a7..128d4c9889c06ed93904881d2d9a647aa3787810 100644
 --- a/pkg/tcpip/transport/tcp/protocol.go
 +++ b/pkg/tcpip/transport/tcp/protocol.go
-@@ -82,12 +82,17 @@ const (
+@@ -82,12 +82,18 @@ const (
  
  const (
  	ccReno  = "reno"
@@ -2790,6 +3097,7 @@ index aa4f2d15f217dd1161a3377acdb217a608a7f3a7..711117db2e8487d1dc56ec23b1080436
  // +stateify savable
  type protocol struct {
 -	stack *stack.Stack
++	brutalLimits *brutalLimits
 +	brutalGroups map[string]*brutalGroup
 +	brutalRate   int64
 +	brutalGain   int
@@ -2798,7 +3106,7 @@ index aa4f2d15f217dd1161a3377acdb217a608a7f3a7..711117db2e8487d1dc56ec23b1080436
  
  	mu protocolRWMutex `state:"nosave"`
  
-@@ -616,7 +621,7 @@ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportP
+@@ -616,7 +622,7 @@ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportP
  		},
  		sackEnabled:                true,
  		congestionControl:          cc,
@@ -3984,7 +4292,7 @@ index 0000000000000000000000000000000000000000..29c7b06e9e3841fba80e62e8605b72a2
 +	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/snd.go b/pkg/tcpip/transport/tcp/snd.go
-index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf7931dc2758 100644
+index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020dfc56d8e 100644
 --- a/pkg/tcpip/transport/tcp/snd.go
 +++ b/pkg/tcpip/transport/tcp/snd.go
 @@ -17,7 +17,6 @@ package tcp
@@ -4176,20 +4484,29 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  			}
  		}
  	}
-@@ -860,6 +868,12 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
+@@ -860,6 +868,21 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
  func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (sent bool) {
  	// We abuse the flags field to determine if we have already
  	// assigned a sequence number to this segment.
 +	if b, ok := s.cc.(*brutalController); ok {
 +		// Match a roughly one-millisecond TCP segmentation batch at this rate.
 +		mss := s.MaxPayloadSize
-+		quantum := max(2, b.rate/1024/int64(mss)) * int64(mss)
++		rate := b.rate
++		if b.limits != nil {
++			if upload := b.limits.upload.rate; upload > 0 {
++				rate = min(rate, upload)
++			}
++			if b.client != nil {
++				rate = min(rate, b.client.rate)
++			}
++		}
++		quantum := max(2, rate/1024/int64(mss)) * int64(mss)
 +		limit = int(min(int64(limit), quantum))
 +	}
  	newData := !s.isAssignedSequenceNumber(seg)
  	if newData {
  		// Merge segments if allowed.
-@@ -997,6 +1011,14 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
+@@ -997,6 +1020,14 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
  			available = s.MaxPayloadSize
  		}
  
@@ -4204,7 +4521,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  		if newData {
  			seg.flags = header.TCPFlagAck | header.TCPFlagPsh
  		}
-@@ -1121,6 +1143,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
+@@ -1121,6 +1152,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
  // +checklocksexclude:s.rtt.rttMutex
  func (s *sender) sendData() {
  	limit := s.MaxPayloadSize
@@ -4212,7 +4529,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  	if s.gso {
  		limit = int(s.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
  	}
-@@ -1130,9 +1153,14 @@ func (s *sender) sendData() {
+@@ -1130,9 +1162,14 @@ func (s *sender) sendData() {
  	// "A TCP SHOULD set cwnd to no more than RW before beginning
  	// transmission if the TCP has not sent data in the interval exceeding
  	// the retrasmission timeout."
@@ -4230,7 +4547,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  			s.cc.HandleWindowRestart()
  		}
  	}
-@@ -1150,7 +1178,15 @@ func (s *sender) sendData() {
+@@ -1150,7 +1187,15 @@ func (s *sender) sendData() {
  			s.updateWriteNext(seg.Next())
  			continue
  		}
@@ -4247,7 +4564,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  			break
  		}
  		dataSent = true
-@@ -1227,12 +1263,23 @@ func (s *sender) SetPipe() {
+@@ -1227,12 +1272,23 @@ func (s *sender) SetPipe() {
  	if !s.ep.SACKPermitted || !s.FastRecovery.Active {
  		return
  	}
@@ -4273,7 +4590,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  		for startSeq := s1.sequenceNumber; startSeq.LessThan(segEnd); startSeq = startSeq.Add(smss) {
  			endSeq := startSeq.Add(smss)
  			if segEnd.LessThan(endSeq) {
-@@ -1244,10 +1291,8 @@ func (s *sender) SetPipe() {
+@@ -1244,10 +1300,8 @@ func (s *sender) SetPipe() {
  			// After initializing pipe to zero, the following steps are
  			// taken for each octet 'S1' in the sequence space between
  			// HighACK and HighData that has not been SACKed:
@@ -4286,7 +4603,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  				continue
  			}
  
-@@ -1258,7 +1303,7 @@ func (s *sender) SetPipe() {
+@@ -1258,7 +1312,7 @@ func (s *sender) SetPipe() {
  			// NOTE: here we mark the whole segment as lost. We do not try
  			// and test every byte in our write buffer as we maintain our
  			// pipe in terms of outstanding packets and not bytes.
@@ -4295,7 +4612,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  				pipe++
  			}
  			// SetPipe():
-@@ -1370,14 +1415,15 @@ func (s *sender) isDupAck(seg *segment) bool {
+@@ -1370,14 +1424,15 @@ func (s *sender) isDupAck(seg *segment) bool {
  // steps 2 and 3.
  //
  // +checklocks:s.ep.mu
@@ -4314,7 +4631,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  		dsackBlock := rcvdSeg.parsedOptions.SACKBlocks[0]
  		numDSACK := uint64(dsackBlock.End-dsackBlock.Start) / uint64(s.MaxPayloadSize)
  		// numDSACK can be zero when DSACK is sent for subsegments.
-@@ -1385,39 +1431,71 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
+@@ -1385,39 +1440,71 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
  			numDSACK = 1
  		}
  		s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(numDSACK)
@@ -4408,7 +4725,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  // checkDSACK checks if a DSACK is reported.
  func checkDSACK(rcvdSeg *segment) bool {
  	n := len(rcvdSeg.parsedOptions.SACKBlocks)
-@@ -1559,6 +1637,7 @@ func (s *sender) inRecovery() bool {
+@@ -1559,6 +1646,7 @@ func (s *sender) inRecovery() bool {
  // +checklocksexclude:s.rtt.rttMutex
  func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  	bestRTT := unknownRTT
@@ -4416,7 +4733,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  
  	// Check if we can extract an RTT measurement from this ack. Measure against
  	// the ACK's ingress time (rcvdSeg.rcvdTime), not the current clock: if the
-@@ -1576,6 +1655,15 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1576,6 +1664,15 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		s.ep.updateRecentTimestamp(rcvdSeg.parsedOptions.TSVal, s.MaxSentAck, rcvdSeg.sequenceNumber)
  	}
  
@@ -4432,7 +4749,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  	// Insert SACKBlock information into our scoreboard.
  	hasDSACK := false
  	if s.ep.SACKPermitted {
-@@ -1593,7 +1681,19 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1593,7 +1690,19 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  			// which have start/end before sndUna and are used to
  			// indicate spurious retransmissions.
  			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
@@ -4453,7 +4770,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  				rcvdSeg.hasNewSACKInfo = true
  			}
  		}
-@@ -1612,7 +1712,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1612,7 +1721,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		//		RACK.fack, then the corresponding packet has been
  		//		reordered and RACK.reord is set to TRUE.
  		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
@@ -4462,7 +4779,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  		}
  		s.SetPipe()
  	}
-@@ -1696,6 +1796,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1696,6 +1805,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		// Remove all acknowledged data from the write list.
  		acked := s.SndUna.Size(ack)
  		s.SndUna = ack
@@ -4471,7 +4788,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  		ackLeft := acked
  		originalOutstanding := s.Outstanding
  		for ackLeft > 0 {
-@@ -1709,11 +1811,22 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1709,11 +1820,22 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  			}
  
  			datalen := seg.logicalLen()
@@ -4495,7 +4812,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  				break
  			}
  
-@@ -1727,6 +1840,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1727,6 +1849,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  				s.rc.detectReorder(seg)
  			}
  
@@ -4505,7 +4822,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  			s.writeList.Remove(seg)
  
  			// If SACK is enabled then only reduce outstanding if
-@@ -1741,8 +1857,17 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1741,8 +1866,17 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  			ackLeft -= datalen
  		}
  
@@ -4524,7 +4841,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  
  		// Eifel compares the ACK's echo to the retransmission time (RFC 3522, section 3.2).
  		// Like Linux, treat a zero echo as unavailable for this comparison.
-@@ -1755,13 +1880,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1755,13 +1889,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		if !s.FastRecovery.Active {
  			s.cc.Update(originalOutstanding-s.Outstanding, bestRTT, rcvdSeg.rcvdTime)
  			if s.FastRecovery.Last.LessThan(s.SndUna) {
@@ -4540,7 +4857,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  				s.reorderTimer.disable()
  			}
  		}
-@@ -1789,6 +1914,16 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1789,6 +1923,16 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		}
  	}
  
@@ -4557,7 +4874,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  	if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
  		// Update RACK reorder window.
  		// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
-@@ -1813,6 +1948,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1813,6 +1957,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		}
  	}
  
@@ -4568,7 +4885,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  	// Now that we've popped all acknowledged data from the retransmit
  	// queue, retransmit if needed.
  	if s.FastRecovery.Active && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection == 0 {
-@@ -1847,10 +1986,35 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
+@@ -1847,10 +1995,35 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
  		}
  	}
  	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
@@ -4605,7 +4922,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..9a10e29a1d3a72e030abb065235abf79
  
  	if seg.payloadSize() != 0 {
  		switch {
-@@ -1858,12 +2022,17 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
+@@ -1858,12 +2031,17 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
  			if !s.resendTimer.enabled() {
  				s.resendTimer.enable(s.RTO)
  			}

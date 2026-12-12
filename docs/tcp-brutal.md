@@ -1,6 +1,6 @@
 # Tailscale 对端的 TCP Brutal 验收
 
-在出口的 gVisor 发送端配置 `congestion.type: brutal` 和 `congestion.brutal.target_mbps_per_peer`。速率按稳定节点 ID 共享。同一台设备打开多个网站或同时使用 IPv4 和 IPv6 时，共用一个组时钟；单条活跃流可以使用整个组的预算。目标应小于链路能持续交付的有效带宽，并给 TCP/IP、WireGuard 和重传留出空间。配置变更通过重启出口生效。
+在出口的 gVisor 发送端配置 `congestion.type: brutal`，并按[实际线路带宽](../README.md#按实际线路带宽配置-brutal)设置服务器上行和设备下行。速率按稳定节点 ID 共享。同一台设备打开多个网站或同时使用 IPv4 和 IPv6 时，共用一个组时钟；单条活跃流可以使用整个组的预算。下文历史测试只设置有效载荷目标 `congestion.brutal.target_mbps_per_peer`，未开启线路限制。配置变更通过重启出口生效。
 
 ## 本地跨太平洋链路模拟
 

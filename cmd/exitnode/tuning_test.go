@@ -172,3 +172,72 @@ func TestProxyConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestBrutalLineRates(t *testing.T) {
+	cfg, err := load("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Proxy.Enabled = true
+	cfg.Proxy.MaxMbps = 80
+	if up, down, _ := cfg.brutalRates(); up != 0 || down != 80 {
+		t.Fatal("proxy fallback", up, down)
+	}
+	cfg.Proxy.PeerMbps = 60
+	if _, down, _ := cfg.brutalRates(); down != 60 {
+		t.Fatal("peer fallback", down)
+	}
+	cfg.Congestion.Type = "brutal"
+	b := &cfg.Congestion.Brutal
+	b.ServerUpload = 1000
+	down := 80.0
+	b.ClientDownload = &down
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if u, d, target := cfg.brutalRates(); u != 1000 || d != 80 || target != 80 {
+		t.Fatal(u, d, target)
+	}
+	b.Target = 50
+	if _, _, target := cfg.brutalRates(); target != 50 {
+		t.Fatal(target)
+	}
+	down = 0
+	if _, d, _ := cfg.brutalRates(); d != 0 {
+		t.Fatal("explicit zero ignored")
+	}
+	for _, rate := range []float64{-1, 0.49, 1000001} {
+		down = rate
+		if cfg.validate() == nil {
+			t.Fatalf("accepted download %v", rate)
+		}
+		down = 80
+		b.ServerUpload = rate
+		if cfg.validate() == nil {
+			t.Fatalf("accepted upload %v", rate)
+		}
+		b.ServerUpload = 1000
+	}
+}
+
+func TestBrutalLineYAML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	const data = `congestion:
+  type: bbr
+  brutal:
+    server_upload_mbps: 1000
+    client_download_mbps: 80
+proxy:
+  enabled: true
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, d, _ := cfg.brutalRates(); u != 1000 || d != 80 {
+		t.Fatal(u, d)
+	}
+}

@@ -39,7 +39,7 @@ Tailscale 客户端 ⇄ WireGuard ⇄ warp2tailscale (tsnet + gVisor BBR/Brutal 
 
 #### 方式 A：直接下载预编译版本（推荐）
 
-前往 [Releases](https://github.com/mzdluo123/warp2tailscale/releases) 下载对应架构的 `exitnode`（`linux-amd64` / `linux-arm64`）；如果使用 WARP 模式，同时下载同架构的 `usque` 用于首次注册。
+前往 [Releases](https://github.com/mzdluo123/warp2tailscale/releases) 下载对应架构的 `exitnode`（`linux-amd64` / `linux-arm64`）；仅在使用可选的 WARP 模式时，才需要同时下载同架构的 `usque` 用于首次注册。
 
 ```bash
 chmod +x exitnode
@@ -67,11 +67,11 @@ CGO_ENABLED=0 go build -trimpath -o bin/exitnode ./cmd/exitnode
 install -d -m 700 state/tsnet state/warp
 ```
 
-按你的出站需求二选一，保存为 `config.yaml`（完整可选项见 [config.example.yaml](config.example.yaml)）：
+默认推荐使用宿主机直连（`direct`）出口；只有需要 WARP 出口 IP 时才改用方案 2。保存为 `config.yaml`（完整可选项见 [config.example.yaml](config.example.yaml)）：
 
-#### 方案 1：宿主机直连模式（`direct`，最简单）
+#### 方案 1：宿主机直连模式（`direct`，默认推荐）
 
-不需要注册 WARP，适合 VPS 本身网络和出口 IP 已经可用的情况：
+不需要注册 WARP，适合 VPS 本身网络和出口 IP 已经可用的情况。注意务必显式写上 `egress.mode: direct`（省略时程序按 `warp` 处理）：
 
 ```yaml
 logging:
@@ -107,7 +107,7 @@ proxy:
   max_brutal_mbps: 1000
 ```
 
-#### 方案 2：Cloudflare WARP 模式（`warp`，默认）
+#### 方案 2：Cloudflare WARP 模式（`warp`，可选）
 
 先用 `usque` 完成一次 WARP 注册（按提示接受 Cloudflare 条款）：
 
@@ -116,7 +116,7 @@ proxy:
 chmod 600 state/warp/config.json
 ```
 
-然后在 `config.yaml` 中将 `egress.mode` 设为 `warp`（或省略），并加上 `warp` 配置段：
+然后在方案 1 的 `config.yaml` 中将 `egress.mode` 改为 `warp`，并加上 `warp` 配置段：
 
 ```yaml
 egress:
@@ -172,15 +172,39 @@ TS_AUTHKEY="$tskey" ./exitnode -config config.yaml
 - 二进制路径：`/opt/warp2tailscale/exitnode`
 - 配置文件：`/etc/warp2tailscale/config.yaml`
 - 工作目录与状态目录：`/var/lib/warp2tailscale`（相对路径 `./state/...` 以此为基准）
-- 运行用户：`warp2tailscale`
+- 运行用户：`warp2tailscale`（需先创建；配置文件须对该用户的组可读）
 
 ```bash
+# 1. 创建运行用户、安装程序与配置
+sudo useradd --system --home-dir /var/lib/warp2tailscale --shell /usr/sbin/nologin warp2tailscale
 sudo install -d -m 755 /opt/warp2tailscale /etc/warp2tailscale
 sudo install -m 755 exitnode /opt/warp2tailscale/exitnode
-sudo install -m 600 config.yaml /etc/warp2tailscale/config.yaml
+sudo install -m 640 -o root -g warp2tailscale config.yaml /etc/warp2tailscale/config.yaml
+sudo install -d -m 700 -o warp2tailscale -g warp2tailscale \
+  /var/lib/warp2tailscale /var/lib/warp2tailscale/state /var/lib/warp2tailscale/state/tsnet
 sudo install -m 644 deploy/warp2tailscale.service /etc/systemd/system/warp2tailscale.service
+
+# 2. 允许非 root 用户发送 ICMP（policy.icmp: true 时需要），并放宽 UDP 缓冲上限
+gid=$(getent group warp2tailscale | cut -d: -f3)
+printf 'net.ipv4.ping_group_range = 0 %s\nnet.core.rmem_max = 7500000\nnet.core.wmem_max = 7500000\n' "$gid" \
+  | sudo tee /etc/sysctl.d/90-warp2tailscale.conf
+sudo sysctl -p /etc/sysctl.d/90-warp2tailscale.conf
+
+# 3. 首次登录 Tailnet：看到 "advertised exit routes" 后按 Ctrl-C 退出，设备身份已保存
+read -rsp 'Tailscale auth key: ' tskey && echo
+(cd /var/lib/warp2tailscale && sudo -u warp2tailscale env TS_AUTHKEY="$tskey" \
+  /opt/warp2tailscale/exitnode -config /etc/warp2tailscale/config.yaml)
+
+# 4. 启动常驻服务
 sudo systemctl daemon-reload
 sudo systemctl enable --now warp2tailscale
+```
+
+使用 WARP 模式时，在第 3 步之前把注册好的凭据放入状态目录：
+
+```bash
+sudo install -d -m 700 -o warp2tailscale -g warp2tailscale /var/lib/warp2tailscale/state/warp
+sudo install -m 600 -o warp2tailscale -g warp2tailscale state/warp/config.json /var/lib/warp2tailscale/state/warp/config.json
 ```
 
 ---
@@ -210,7 +234,7 @@ sudo systemctl enable --now warp2tailscale
 
 | 配置项 | 说明 | 默认值 |
 |---|---|---|
-| `egress.mode` | 出站模式：`warp` 或 `direct` | `warp` |
+| `egress.mode` | 出站模式：`direct`（推荐）或 `warp`；未填写时按 `warp` 处理 | `warp` |
 | `congestion.type` | Exit Node 全局拥塞控制：`bbr` / `cubic` / `reno` / `brutal` | `bbr` |
 | `congestion.bbrProfile` | BBR 档位：`conservative` / `standard` / `aggressive` | `standard` |
 | `congestion.brutal.server_upload_mbps` | 本机所有 Brutal 下载共享的上行总上限（Mbps），`0` 不限 | `0` |

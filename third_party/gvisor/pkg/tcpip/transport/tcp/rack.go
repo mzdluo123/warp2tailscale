@@ -431,10 +431,14 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
 	var timeout time.Duration
 	numLost := 0
 	clockResolution := rc.snd.ep.stack.ClockResolution()
-	var blocks [maxSACKBlocks]header.SACKBlock
-	scan := rc.snd.ep.scoreboard.scan(blocks[:0])
-	for seg := rc.snd.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
-		if covered, _ := scan.classify(seg.sackBlock()); covered {
+	board := rc.snd.ep.scoreboard
+	// Only segments sent no later than RACK.xmit_ts can be declared lost or
+	// wait on the reorder timer. Walk the unSACKed segments in transmission
+	// order and stop at the first one sent after it. Loss marks are only
+	// made at or below RACK.xmit_ts, which never decreases, so every
+	// segment already marked lies before that point as well.
+	for seg := rc.snd.writeList.sentHead; seg != nil && !rc.XmitTime.Before(seg.xmitTime); seg = seg.sentNext {
+		if board.IsSACKED(seg.sackBlock()) {
 			continue
 		}
 
@@ -455,7 +459,7 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
 					b.rackLossMarks++
 					b.record(0, rc.snd.pCount(seg, rc.snd.MaxPayloadSize))
 				}
-				seg.lost = true
+				rc.snd.writeList.setLost(seg, true)
 				numLost++
 			} else {
 				// Arm the timer through the uncertainty boundary, so that a timer
@@ -527,16 +531,26 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 
 	var dataSent bool
 	var scan sackScan
-	// Iterate the writeList and retransmit the segments which are marked
-	// as lost by RACK.
-	for seg := snd.writeList.Front(); seg != nil && seg.xmitCount > 0; seg = seg.Next() {
-		if seg == snd.writeNext {
+	wl := &snd.writeList
+	// Retransmit the segments marked lost by RACK in sequence order. The
+	// lost list holds exactly those segments; data at or beyond writeNext
+	// is sent by sendData instead.
+	limitSeq, bounded := seqnum.Value(0), false
+	if next := snd.writeNext; next != nil && next.xmitCount > 0 {
+		limitSeq, bounded = next.sequenceNumber, true
+	}
+	// after returns the lost segment following prev, or the head.
+	after := func(prev *segment) *segment {
+		if prev == nil {
+			return wl.lostHead
+		}
+		return prev.lostNext
+	}
+	for seg := wl.lostHead; seg != nil; {
+		if bounded && !seg.sequenceNumber.LessThan(limitSeq) {
 			break
 		}
-
-		if !seg.lost {
-			continue
-		}
+		prev := seg.lostPrev
 
 		// A GSO aggregate may straddle several holes. Split at SACK
 		// boundaries so the acknowledged prefix is skipped in one step
@@ -547,7 +561,13 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 		size, covered := scan.prefix(seg.sackBlock())
 		if covered {
 			snd.splitSeg(seg, int(size))
-			seg.lost = false
+			wl.setLost(seg, false)
+			if !seg.acked {
+				// The SACKed prefix is now a segment of its own. Let the
+				// next SACK walk mark it, as it would any covered segment.
+				snd.sackRescan = true
+			}
+			seg = after(prev)
 			continue
 		}
 
@@ -556,12 +576,21 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 			break
 		}
 
-		limit := min(int(size), int(snd.ep.scoreboard.SMSS()))
+		// Repair the whole missing run up to the free window in one GSO
+		// batch rather than one MSS per send. maybeSendSegment applies the
+		// pacing and GSO caps.
+		smss := int(snd.ep.scoreboard.SMSS())
+		limit := min(int(size), max(1, snd.SndCwnd-snd.Outstanding)*smss)
 		if sent := snd.maybeSendSegment(seg, limit, snd.SndUna.Add(snd.SndWnd)); !sent {
 			break
 		}
 		dataSent = true
 		snd.Outstanding += snd.pCount(seg, snd.MaxPayloadSize)
+		if next := after(prev); next != seg {
+			seg = next
+		} else {
+			seg = seg.lostNext
+		}
 	}
 
 	snd.postXmit(dataSent, true /* shouldScheduleProbe */)

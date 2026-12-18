@@ -49,3 +49,16 @@ index abb64db3be21086242610326a357e99f43a924cb..dbcfeca6b027bdbe1103da75f828af93
 +		return false, false
 +	}
 +}
+diff --git a/pkg/tcpip/header/tcp.go b/pkg/tcpip/header/tcp.go
+index 22d6b2649a705313868d33e8b6015fd2dd20db33..3dba1c7eebe0b29023273deacd4aa87eb242b904 100644
+--- a/pkg/tcpip/header/tcp.go
++++ b/pkg/tcpip/header/tcp.go
+@@ -548,7 +548,7 @@ func ParseTCPOptions(b []byte) TCPOptions {
+ 				return opts
+ 			}
+ 			numBlocks := (sackOptionLen - 2) / 8
+-			opts.SACKBlocks = []SACKBlock{}
++			opts.SACKBlocks = make([]SACKBlock, 0, numBlocks)
+ 			for j := 0; j < numBlocks; j++ {
+ 				start := binary.BigEndian.Uint32(b[i+2+j*8:])
+ 				end := binary.BigEndian.Uint32(b[i+2+j*8+4:])

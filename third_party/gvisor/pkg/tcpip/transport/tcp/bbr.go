@@ -154,7 +154,7 @@ func (b *bbrController) sampleSACK(block header.SACKBlock) (sample deliverySnaps
 	board := b.deliveryBoard()
 	seg := b.s.writeList.Front()
 	if h := b.sackHint; h != nil && h.xmitCount != 0 {
-		if _, queued := b.s.writeList.set[h]; queued && (!block.Start.LessThan(h.sequenceNumber) ||
+		if h.queued && (!block.Start.LessThan(h.sequenceNumber) ||
 			board.IsSACKED(header.SACKBlock{Start: block.Start, End: h.sequenceNumber})) {
 			seg = h
 		}

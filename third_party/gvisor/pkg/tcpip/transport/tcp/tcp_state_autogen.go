@@ -1169,7 +1169,6 @@ func (wl *protectedWriteList) StateTypeName() string {
 func (wl *protectedWriteList) StateFields() []string {
 	return []string{
 		"writeList",
-		"set",
 	}
 }
 
@@ -1179,7 +1178,6 @@ func (wl *protectedWriteList) beforeSave() {}
 func (wl *protectedWriteList) StateSave(stateSinkObject state.Sink) {
 	wl.beforeSave()
 	stateSinkObject.Save(0, &wl.writeList)
-	stateSinkObject.Save(1, &wl.set)
 }
 
 func (wl *protectedWriteList) afterLoad(context.Context) {}
@@ -1187,7 +1185,6 @@ func (wl *protectedWriteList) afterLoad(context.Context) {}
 // +checklocksignore
 func (wl *protectedWriteList) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &wl.writeList)
-	stateSourceObject.Load(1, &wl.set)
 }
 
 func (r *rtt) StateTypeName() string {

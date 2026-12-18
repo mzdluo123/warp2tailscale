@@ -84,8 +84,16 @@ func TestSetPipeMatchesPerPieceCount(t *testing.T) {
 				board.Insert(header.SACKBlock{Start: base.Add(start), End: base.Add(start + length)})
 			}
 		}
+		stale := rng.IntN(4) == 0
 		for _, seg := range segs {
 			seg.acked = board.IsSACKED(seg.sackBlock())
+			if stale {
+				// After an RTO, acked flags outlive the cleared scoreboard.
+				seg.acked = rng.IntN(2) == 0
+			}
+		}
+		if stale {
+			s.staleAckedEnd = base.Add(off)
 		}
 		s.FastRecovery.HighRxt = base.Add(seqnum.Size(rng.IntN(int(off)+1))) - 1
 		s.SetPipe()

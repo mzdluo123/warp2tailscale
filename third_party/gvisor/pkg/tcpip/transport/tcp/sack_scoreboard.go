@@ -16,9 +16,9 @@ package tcp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
-	"github.com/google/btree"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 )
@@ -28,19 +28,14 @@ const (
 	// scoreboard will track. At capacity, existing blocks can still
 	// grow or merge.
 	maxSACKBlocks = 512
-
-	// defaultBtreeDegree is set to 2 as btree.New(2) results in a 2-3-4
-	// tree.
-	defaultBtreeDegree = 2
 )
 
-// sackBlockLess is the comparison function for BTreeG, replacing the
-// btree.Item interface method.
-func sackBlockLess(a, b header.SACKBlock) bool {
-	return a.Start.LessThan(b.Start)
-}
-
 // SACKScoreboard stores a set of disjoint SACK ranges.
+//
+// The ranges are kept in a slice sorted by sequence number. At most
+// maxSACKBlocks ranges of 8 bytes each fit in 4 KiB, so moving a tail on
+// insert or delete is cheaper than a tree, and an in-order scan reads the
+// slice directly instead of copying it out of a tree on every ACK.
 //
 // +stateify savable
 type SACKScoreboard struct {
@@ -53,167 +48,110 @@ type SACKScoreboard struct {
 	//    the TCP/IP headers and options.
 	smss      uint16
 	maxSACKED seqnum.Value
-	sacked    seqnum.Size                     `state:"nosave"`
-	ranges    *btree.BTreeG[header.SACKBlock] `state:"nosave"`
+	sacked    seqnum.Size        `state:"nosave"`
+	ranges    []header.SACKBlock `state:"nosave"`
 }
 
 // NewSACKScoreboard returns a new SACK Scoreboard.
 func NewSACKScoreboard(smss uint16, iss seqnum.Value) *SACKScoreboard {
 	return &SACKScoreboard{
 		smss:      smss,
-		ranges:    btree.NewG[header.SACKBlock](defaultBtreeDegree, sackBlockLess),
 		maxSACKED: iss,
 	}
 }
 
 // Reset erases all known range information from the SACK scoreboard.
 func (s *SACKScoreboard) Reset() {
-	s.ranges = btree.NewG[header.SACKBlock](defaultBtreeDegree, sackBlockLess)
+	s.ranges = s.ranges[:0]
 	s.sacked = 0
 }
 
+// search returns the index of the first range that ends at or after seq.
+// Ranges are disjoint and sorted, so their ends are sorted as well.
+func (s *SACKScoreboard) search(seq seqnum.Value) int {
+	lo, hi := 0, len(s.ranges)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if s.ranges[mid].End.LessThan(seq) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
 // Insert inserts/merges the provided SACKBlock into the scoreboard.
-func (s *SACKScoreboard) Insert(r header.SACKBlock) {
-	// Check if we can merge the new range with a range before or after it.
-	var toDelete []header.SACKBlock
-	s.ranges.AscendGreaterOrEqual(r, func(sacked header.SACKBlock) bool {
-		if sacked == r {
-			return true
+// Ranges that overlap or abut r merge with it. It returns the stored range
+// that now holds r, or false when the scoreboard is full.
+func (s *SACKScoreboard) Insert(r header.SACKBlock) (header.SACKBlock, bool) {
+	i := s.search(r.Start)
+	merged := r
+	var removed seqnum.Size
+	j := i
+	for ; j < len(s.ranges) && s.ranges[j].Start.LessThanEq(merged.End); j++ {
+		sb := s.ranges[j]
+		if sb.Start.LessThan(merged.Start) {
+			merged.Start = sb.Start
 		}
-		// There is a hole between these two SACK blocks, so we can't
-		// merge anymore.
-		if r.End.LessThan(sacked.Start) {
-			return false
+		if merged.End.LessThan(sb.End) {
+			merged.End = sb.End
 		}
-		// There is some overlap at this point, merge the blocks and
-		// delete the other one.
-		//
-		//	----sS--------sE
-		//	r.S---------------rE
-		//	              -------sE
-		if sacked.End.LessThan(r.End) {
-			// sacked is contained in the newly inserted range.
-			// Delete this block.
-			toDelete = append(toDelete, sacked)
-			return true
-		}
-		// sacked covers a range past end of the newly inserted
-		// block.
-		r.End = sacked.End
-		toDelete = append(toDelete, sacked)
-		return true
-	})
-
-	s.ranges.DescendLessOrEqual(r, func(sacked header.SACKBlock) bool {
-		if sacked == r {
-			return true
-		}
-		// sA------sE
-		//            rA----rE
-		if sacked.End.LessThan(r.Start) {
-			return false
-		}
-		// The previous range extends into the current block. Merge it
-		// into the newly inserted range and delete the other one.
-		//
-		//   <-rA---rE----<---rE--->
-		// sA--------------sE
-		r.Start = sacked.Start
-		// Extend r to cover sacked if sacked extends past r.
-		if r.End.LessThan(sacked.End) {
-			r.End = sacked.End
-		}
-		toDelete = append(toDelete, sacked)
-		return true
-	})
-	if len(toDelete) == 0 && s.ranges.Len() >= maxSACKBlocks {
-		return
+		removed += sb.Start.Size(sb.End)
 	}
-	if s.maxSACKED.LessThan(r.End - 1) {
-		s.maxSACKED = r.End - 1
+	if i == j && len(s.ranges) >= maxSACKBlocks {
+		return header.SACKBlock{}, false
 	}
-	for _, sb := range toDelete {
-		if _, ok := s.ranges.Delete(sb); ok {
-			s.sacked -= sb.Start.Size(sb.End)
-		}
+	if s.maxSACKED.LessThan(merged.End - 1) {
+		s.maxSACKED = merged.End - 1
 	}
-
-	_, replaced := s.ranges.ReplaceOrInsert(r)
-	if !replaced {
-		s.sacked += r.Start.Size(r.End)
+	s.sacked += merged.Start.Size(merged.End) - removed
+	switch {
+	case i == j:
+		s.ranges = slices.Insert(s.ranges, i, merged)
+	default:
+		s.ranges[i] = merged
+		s.ranges = slices.Delete(s.ranges, i+1, j)
 	}
+	return merged, true
 }
 
 // IsSACKED returns true if the a given range of sequence numbers denoted by r
 // are already covered by SACK information in the scoreboard.
 func (s *SACKScoreboard) IsSACKED(r header.SACKBlock) bool {
-	if s.Empty() {
-		return false
-	}
-
-	found := false
-	s.ranges.DescendLessOrEqual(r, func(sacked header.SACKBlock) bool {
-		if sacked.End.LessThan(r.Start) {
-			return false
-		}
-		if sacked.Contains(r) {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
+	i := s.search(r.End)
+	return i < len(s.ranges) && s.ranges[i].Contains(r)
 }
 
 // String returns human-readable state of the scoreboard structure.
 func (s *SACKScoreboard) String() string {
 	var str strings.Builder
 	str.WriteString("SACKScoreboard: {")
-	s.ranges.Ascend(func(sb header.SACKBlock) bool {
+	for _, sb := range s.ranges {
 		fmt.Fprintf(&str, "%v,", sb)
-		return true
-	})
+	}
 	str.WriteString("}\n")
 	return str.String()
 }
 
 // Delete removes all SACK information prior to seq.
 func (s *SACKScoreboard) Delete(seq seqnum.Value) {
-	if s.Empty() {
-		return
+	// Keep ranges that end after seq; trim the one that straddles it.
+	k := 0
+	for k < len(s.ranges) && s.ranges[k].End.LessThanEq(seq) {
+		s.sacked -= s.ranges[k].Start.Size(s.ranges[k].End)
+		k++
 	}
-	var toDelete []header.SACKBlock
-	var toInsert []header.SACKBlock
-	r := header.SACKBlock{Start: seq, End: seq.Add(1)}
-	s.ranges.DescendLessOrEqual(r, func(sb header.SACKBlock) bool {
-		if sb == r {
-			return true
-		}
-		toDelete = append(toDelete, sb)
-		if sb.End.LessThanEq(seq) {
-			s.sacked -= sb.Start.Size(sb.End)
-		} else {
-			newSB := header.SACKBlock{Start: seq, End: sb.End}
-			toInsert = append(toInsert, newSB)
-			s.sacked -= sb.Start.Size(seq)
-		}
-		return true
-	})
-	for _, sb := range toDelete {
-		s.ranges.Delete(sb)
-	}
-	for _, sb := range toInsert {
-		s.ranges.ReplaceOrInsert(sb)
+	s.ranges = slices.Delete(s.ranges, 0, k)
+	if len(s.ranges) > 0 && s.ranges[0].Start.LessThan(seq) {
+		s.sacked -= s.ranges[0].Start.Size(seq)
+		s.ranges[0].Start = seq
 	}
 }
 
 // Copy provides a copy of the SACK scoreboard.
 func (s *SACKScoreboard) Copy() (sackBlocks []header.SACKBlock, maxSACKED seqnum.Value) {
-	s.ranges.Ascend(func(sb header.SACKBlock) bool {
-		sackBlocks = append(sackBlocks, sb)
-		return true
-	})
-	return sackBlocks, s.maxSACKED
+	return slices.Clone(s.ranges), s.maxSACKED
 }
 
 // IsRangeLost implements the IsLost(SeqNum) operation defined in RFC 6675
@@ -225,49 +163,31 @@ func (s *SACKScoreboard) IsRangeLost(r header.SACKBlock) bool {
 	if s.Empty() {
 		return false
 	}
+	// The range starting at or below r.Start either contains r, ends before
+	// it, or covers a prefix of it.
+	i := s.search(r.Start)
+	if i < len(s.ranges) && s.ranges[i].Start.LessThanEq(r.Start) {
+		if s.ranges[i].Contains(r) {
+			return false
+		}
+		if !s.ranges[i].End.LessThanEq(r.Start) {
+			r.Start = s.ranges[i].End
+		}
+		i++
+	}
 	nDupSACK := 0
 	nDupSACKBytes := seqnum.Size(0)
-	isLost := false
-
-	// We need to check if the immediate lower (if any) sacked
-	// range contains or partially overlaps with r.
-	searchMore := true
-	s.ranges.DescendLessOrEqual(r, func(sacked header.SACKBlock) bool {
-		if sacked.Contains(r) {
-			searchMore = false
-			return false
-		}
-		if sacked.End.LessThanEq(r.Start) {
-			// all sequence numbers covered by sacked are below
-			// r so we continue searching.
-			return false
-		}
-		// There is a partial overlap. In this case we r.Start is
-		// between sacked.Start & sacked.End and r.End extends beyond
-		// sacked.End.
-		// Move r.Start to sacked.End and continuing searching blocks
-		// above r.Start.
-		r.Start = sacked.End
-		return false
-	})
-
-	if !searchMore {
-		return isLost
-	}
-
-	s.ranges.AscendGreaterOrEqual(r, func(sacked header.SACKBlock) bool {
+	for _, sacked := range s.ranges[i:] {
 		if sacked.Contains(r) {
 			return false
 		}
 		nDupSACKBytes += sacked.Start.Size(sacked.End)
 		nDupSACK++
 		if nDupSACK >= nDupAckThreshold || nDupSACKBytes > (nDupAckThreshold-1)*seqnum.Size(s.smss) {
-			isLost = true
-			return false
+			return true
 		}
-		return true
-	})
-	return isLost
+	}
+	return false
 }
 
 // IsLost implements the IsLost(SeqNum) operation defined in RFC 6675 section 4.
@@ -278,7 +198,44 @@ func (s *SACKScoreboard) IsLost(seq seqnum.Value) bool {
 
 // Empty returns true if the SACK scoreboard has no entries, false otherwise.
 func (s *SACKScoreboard) Empty() bool {
-	return s.ranges.Len() == 0
+	return len(s.ranges) == 0
+}
+
+// lossBound returns a sequence below which every unSACKed byte is lost by
+// IsRangeLost: nDupAckThreshold ranges or more than (nDupAckThreshold-1)
+// SMSS of SACKed bytes start above it.
+func (s *SACKScoreboard) lossBound() (seqnum.Value, bool) {
+	n := len(s.ranges)
+	var bound seqnum.Value
+	bounded := false
+	if n >= nDupAckThreshold {
+		bound, bounded = s.ranges[n-nDupAckThreshold].Start, true
+	}
+	threshold := (nDupAckThreshold - 1) * seqnum.Size(s.smss)
+	var bytes seqnum.Size
+	for i := n - 1; i >= 0; i-- {
+		bytes += s.ranges[i].Start.Size(s.ranges[i].End)
+		if bytes > threshold {
+			if !bounded || bound.LessThan(s.ranges[i].Start) {
+				bound, bounded = s.ranges[i].Start, true
+			}
+			break
+		}
+	}
+	return bound, bounded
+}
+
+// Len returns the number of disjoint ranges in the scoreboard.
+func (s *SACKScoreboard) Len() int {
+	return len(s.ranges)
+}
+
+// Last returns the highest range, if any.
+func (s *SACKScoreboard) Last() (header.SACKBlock, bool) {
+	if len(s.ranges) == 0 {
+		return header.SACKBlock{}, false
+	}
+	return s.ranges[len(s.ranges)-1], true
 }
 
 // Sacked returns the current number of bytes held in the SACK scoreboard.
@@ -304,14 +261,10 @@ type sackScan struct {
 	threshold seqnum.Size
 }
 
-func (s *SACKScoreboard) scan(scratch []header.SACKBlock) sackScan {
-	scan := sackScan{remaining: scratch, threshold: (nDupAckThreshold - 1) * seqnum.Size(s.smss)}
-	s.ranges.Ascend(func(b header.SACKBlock) bool {
-		scan.remaining = append(scan.remaining, b)
-		scan.bytes += b.Start.Size(b.End)
-		return true
-	})
-	return scan
+// scan reads the ranges in place. The scoreboard must not change while the
+// returned scan is in use.
+func (s *SACKScoreboard) scan() sackScan {
+	return sackScan{remaining: s.ranges, bytes: s.sacked, threshold: (nDupAckThreshold - 1) * seqnum.Size(s.smss)}
 }
 
 func (s *sackScan) advance(start seqnum.Value) {
@@ -349,4 +302,59 @@ func (s *sackScan) classify(r header.SACKBlock) (sacked, lost bool) {
 		bytes -= first.Start.Size(first.End)
 	}
 	return false, count >= nDupAckThreshold || bytes > s.threshold
+}
+
+// pipePieces returns SetPipe's contribution of [start, end) split into SMSS
+// pieces from start: for each piece not covered by a single range, one if it
+// is not lost plus rxt. It answers the same as classify on every piece, but
+// handles runs of pieces that share an answer together.
+func (s *sackScan) pipePieces(start, end seqnum.Value, smss seqnum.Size, rxt int) int {
+	pieces := func(from, to seqnum.Value) int {
+		return int((uint64(from.Size(to)) + uint64(smss) - 1) / uint64(smss))
+	}
+	pipe := 0
+	for start.LessThan(end) {
+		s.advance(start)
+		if len(s.remaining) == 0 {
+			// Nothing above is SACKed, so no piece is lost.
+			return pipe + pieces(start, end)*(1+rxt)
+		}
+		first := s.remaining[0]
+		if start.LessThan(first.Start) {
+			// Every piece starting below the next range is uncovered and
+			// sees the same ranges above it.
+			stop := first.Start
+			if end.LessThan(stop) {
+				stop = end
+			}
+			n := pieces(start, stop)
+			_, lost := s.classify(header.SACKBlock{Start: start, End: start.Add(smss)})
+			if !lost {
+				pipe += n
+			}
+			pipe += n * rxt
+			start = start.Add(seqnum.Size(n) * smss)
+			continue
+		}
+		// start lies within first. Pieces ending inside it are SACKed.
+		if end.LessThanEq(first.End) {
+			return pipe
+		}
+		k := seqnum.Size(uint64(start.Size(first.End)) / uint64(smss))
+		start = start.Add(k * smss)
+		if start == first.End {
+			continue
+		}
+		// This piece straddles the end of first.
+		piece := header.SACKBlock{Start: start, End: start.Add(smss)}
+		if end.LessThan(piece.End) {
+			piece.End = end
+		}
+		if _, lost := s.classify(piece); !lost {
+			pipe++
+		}
+		pipe += rxt
+		start = piece.End
+	}
+	return pipe
 }

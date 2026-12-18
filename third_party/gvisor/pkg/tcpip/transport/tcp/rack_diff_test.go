@@ -99,6 +99,10 @@ func randomFlight(rng *rand.Rand) flightSpec {
 		f.news = append(f.news, block())
 	}
 	f.xmit = time.Duration(rng.IntN(2*n)) * time.Millisecond
+	// RACK marks loss only at or below RACK.xmit_ts, which never decreases.
+	for i := range f.lost {
+		f.lost[i] = f.lost[i] && f.sent[i] <= f.xmit
+	}
 	f.end = seqnum.Size(rng.IntN(off + 1))
 	f.rtt = time.Duration(rng.IntN(20)) * time.Millisecond
 	f.now = time.Duration(rng.IntN(4*n)) * time.Millisecond

@@ -1,6 +1,6 @@
 diff --git a/pkg/tcpip/transport/tcp/bbr.go b/pkg/tcpip/transport/tcp/bbr.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..2b88914278f310ace185daaa204e6eb678caf88c
+index 0000000000000000000000000000000000000000..1144571ead96723afdccfbb69a8a60f1bea91130
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/bbr.go
 @@ -0,0 +1,412 @@
@@ -160,7 +160,7 @@ index 0000000000000000000000000000000000000000..2b88914278f310ace185daaa204e6eb6
 +	board := b.deliveryBoard()
 +	seg := b.s.writeList.Front()
 +	if h := b.sackHint; h != nil && h.xmitCount != 0 {
-+		if _, queued := b.s.writeList.set[h]; queued && (!block.Start.LessThan(h.sequenceNumber) ||
++		if h.queued && (!block.Start.LessThan(h.sequenceNumber) ||
 +			board.IsSACKED(header.SACKBlock{Start: block.Start, End: h.sequenceNumber})) {
 +			seg = h
 +		}
@@ -418,7 +418,7 @@ index 0000000000000000000000000000000000000000..2b88914278f310ace185daaa204e6eb6
 +}
 diff --git a/pkg/tcpip/transport/tcp/bbr_model_test.go b/pkg/tcpip/transport/tcp/bbr_model_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..0856730a216794df99e83f1273485e1cd2588ca5
+index 0000000000000000000000000000000000000000..f28a10953b5b55545b92077569976ab240c7344a
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/bbr_model_test.go
 @@ -0,0 +1,400 @@
@@ -653,7 +653,7 @@ index 0000000000000000000000000000000000000000..0856730a216794df99e83f1273485e1c
 +	e := testConnectedSender(st, "bbr")
 +	defer func() { e.setEndpointState(StateClose); e.Close() }()
 +	seg := &segment{xmitCount: 1, delivery: deliverySnapshot{bytes: 1000000, valid: true}}
-+	e.snd.writeList.writeList.PushBack(seg)
++	e.snd.writeList.PushBack(seg)
 +	defer e.snd.writeList.writeList.Remove(seg)
 +	for _, cc := range []string{"reno", "bbr"} {
 +		if err := e.SetCongestionControl(cc); err != nil {
@@ -1042,10 +1042,10 @@ index 0000000000000000000000000000000000000000..0d98e52bd543e9ba599d46c87f6c3ff5
 +}
 diff --git a/pkg/tcpip/transport/tcp/bbr_sack_hint_test.go b/pkg/tcpip/transport/tcp/bbr_sack_hint_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..50671d048671c9dc734582b06a95d9fcbd79ef5b
+index 0000000000000000000000000000000000000000..cad80ac272fa5e37393b566dfa031b352b667608
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/bbr_sack_hint_test.go
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,84 @@
 +package tcp
 +
 +import (
@@ -1071,7 +1071,6 @@ index 0000000000000000000000000000000000000000..50671d048671c9dc734582b06a95d9fc
 +		rng := rand.New(rand.NewSource(seed))
 +		base := seqnum.Value(0xffff0000 + uint32(rng.Intn(1<<16)))
 +		s := &sender{ep: &Endpoint{stack: st, scoreboard: NewSACKScoreboard(mss, base)}}
-+		s.writeList.set = make(map[*segment]struct{})
 +		b := newBBR(s)
 +		next := base
 +		push := func() {
@@ -2414,7 +2413,7 @@ index 0000000000000000000000000000000000000000..be4fb8794960d841fc4978c9fe4ce9c9
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal_test.go b/pkg/tcpip/transport/tcp/brutal_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..bf171a0ffe7a10a511e0a172176f8372da720c0f
+index 0000000000000000000000000000000000000000..f3ef0dd9d03f848eb3ea7c3adf83044e3e7f8f94
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/brutal_test.go
 @@ -0,0 +1,369 @@
@@ -2663,7 +2662,7 @@ index 0000000000000000000000000000000000000000..bf171a0ffe7a10a511e0a172176f8372
 +			ack := &segment{ackNumber: base.Add(4096)}
 +			ack.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: base.Add(tc.offset), End: base.Add(tc.offset + tc.size)}}
 +			reports := b.dsackReports
-+			if !ep.snd.walkSACK(ack, nil) || b.dsackReports != reports+1 || ep.snd.rc.DSACKSeen != tc.reordered {
++			if !ep.snd.walkSACK(ack, nil, 0, false) || b.dsackReports != reports+1 || ep.snd.rc.DSACKSeen != tc.reordered {
 +				t.Fatalf("DSACK reports %d -> %d, RACK DSACKSeen=%t", reports, b.dsackReports, ep.snd.rc.DSACKSeen)
 +			}
 +		})
@@ -3157,6 +3156,168 @@ index 0db7d5eae412c27250314c3b56f9e32a6b2b3d44..ca08fbe3587835bfa76f2c2cea095801
  
  	case *tcpip.TCPLingerTimeoutOption:
  		e.LockUser()
+diff --git a/pkg/tcpip/transport/tcp/pipe_test.go b/pkg/tcpip/transport/tcp/pipe_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d08649b129edf84545845c59ea23c9344df4742
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/pipe_test.go
+@@ -0,0 +1,156 @@
++package tcp
++
++import (
++	"math/rand/v2"
++	"testing"
++
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++// referencePipe is RFC 6675 SetPipe applied to every SMSS piece in turn.
++func referencePipe(s *sender) int {
++	board := s.ep.scoreboard
++	smss := seqnum.Size(board.SMSS())
++	pipe := 0
++	for s1 := s.writeList.Front(); s1 != nil && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
++		size := s1.payloadSize()
++		if size == 0 {
++			break
++		}
++		if !s1.sequenceNumber.LessThan(s.SndNxt) {
++			continue
++		}
++		segEnd := s1.sequenceNumber.Add(seqnum.Size(size))
++		for start := s1.sequenceNumber; start.LessThan(segEnd); start = start.Add(smss) {
++			end := start.Add(smss)
++			if segEnd.LessThan(end) {
++				end = segEnd
++			}
++			sb := header.SACKBlock{Start: start, End: end}
++			if board.IsSACKED(sb) {
++				continue
++			}
++			if !board.IsRangeLost(sb) {
++				pipe++
++			}
++			if s1.sequenceNumber.LessThanEq(s.FastRecovery.HighRxt) {
++				pipe++
++			}
++		}
++	}
++	return pipe
++}
++
++func TestSetPipeMatchesPerPieceCount(t *testing.T) {
++	rng := rand.New(rand.NewPCG(1, 0))
++	st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
++	defer st.Close()
++	for iter := range 3000 {
++		mss := []uint16{7, 100, 1200}[rng.IntN(3)]
++		base := seqnum.Value(rng.Uint32())
++		board := NewSACKScoreboard(mss, base)
++		s := &sender{ep: &Endpoint{stack: st, scoreboard: board}}
++		s.ep.SACKPermitted = true
++		s.FastRecovery.Active = true
++		s.MaxPayloadSize = int(mss)
++		s.SndUna = base
++		s.staleAckedEnd = base
++
++		var segs []*segment
++		off := seqnum.Size(0)
++		for n := 1 + rng.IntN(40); n > 0; n-- {
++			size := 1 + rng.IntN(5*int(mss))
++			seg := &segment{sequenceNumber: base.Add(off), flags: header.TCPFlagAck, xmitCount: 1}
++			seg.txSizePlusOne = int32(size + 1)
++			segs = append(segs, seg)
++			s.writeList.PushBack(seg)
++			off += seqnum.Size(size)
++		}
++		s.SndNxt = base.Add(off)
++		if rng.IntN(4) == 0 && len(segs) > 1 {
++			// Part of the queue is not yet sent.
++			s.SndNxt = segs[rng.IntN(len(segs))].sequenceNumber
++		}
++		for n := rng.IntN(12); n > 0; n-- {
++			start := seqnum.Size(1 + rng.IntN(int(off)))
++			length := seqnum.Size(1 + rng.IntN(3*int(mss)))
++			if start+length > off {
++				length = off - start
++			}
++			if length > 0 {
++				board.Insert(header.SACKBlock{Start: base.Add(start), End: base.Add(start + length)})
++			}
++		}
++		stale := rng.IntN(4) == 0
++		for _, seg := range segs {
++			seg.acked = board.IsSACKED(seg.sackBlock())
++			if stale {
++				// After an RTO, acked flags outlive the cleared scoreboard.
++				seg.acked = rng.IntN(2) == 0
++			}
++		}
++		if stale {
++			s.staleAckedEnd = base.Add(off)
++		}
++		s.FastRecovery.HighRxt = base.Add(seqnum.Size(rng.IntN(int(off)+1))) - 1
++		s.SetPipe()
++		if want := referencePipe(s); s.Outstanding != want {
++			t.Fatalf("iteration %d: pipe %d, want %d (board %v)", iter, s.Outstanding, want, board)
++		}
++	}
++}
++
++func TestSACKScoreboardMatchesByteSet(t *testing.T) {
++	rng := rand.New(rand.NewPCG(2, 0))
++	for iter := range 2000 {
++		base := seqnum.Value(rng.Uint32())
++		board := NewSACKScoreboard(10, base)
++		var set [400]bool
++		for range 30 {
++			if rng.IntN(5) == 0 {
++				cut := rng.IntN(len(set))
++				board.Delete(base.Add(seqnum.Size(cut)))
++				for i := range cut {
++					set[i] = false
++				}
++				continue
++			}
++			start := rng.IntN(len(set) - 1)
++			end := start + 1 + rng.IntN(min(40, len(set)-start-1))
++			board.Insert(header.SACKBlock{Start: base.Add(seqnum.Size(start)), End: base.Add(seqnum.Size(end))})
++			for i := start; i < end; i++ {
++				set[i] = true
++			}
++		}
++		total := seqnum.Size(0)
++		for _, b := range set {
++			if b {
++				total++
++			}
++		}
++		if board.Sacked() != total {
++			t.Fatalf("iteration %d: %d bytes SACKed, want %d", iter, board.Sacked(), total)
++		}
++		var prev header.SACKBlock
++		for i, r := range board.ranges {
++			if i > 0 && !prev.End.LessThan(r.Start) {
++				t.Fatalf("iteration %d: ranges %v and %v touch", iter, prev, r)
++			}
++			prev = r
++		}
++		for range 50 {
++			start := rng.IntN(len(set) - 1)
++			end := start + 1 + rng.IntN(len(set)-start-1)
++			covered := true
++			for j := start; j < end; j++ {
++				covered = covered && set[j]
++			}
++			if got := board.IsSACKED(header.SACKBlock{Start: base.Add(seqnum.Size(start)), End: base.Add(seqnum.Size(end))}); got != covered {
++				t.Fatalf("iteration %d: IsSACKED [%d,%d) = %t", iter, start, end, got)
++			}
++		}
++	}
++}
 diff --git a/pkg/tcpip/transport/tcp/protocol.go b/pkg/tcpip/transport/tcp/protocol.go
 index aa4f2d15f217dd1161a3377acdb217a608a7f3a7..128d4c9889c06ed93904881d2d9a647aa3787810 100644
 --- a/pkg/tcpip/transport/tcp/protocol.go
@@ -3191,10 +3352,10 @@ index aa4f2d15f217dd1161a3377acdb217a608a7f3a7..128d4c9889c06ed93904881d2d9a647a
  		lingerTimeout:              DefaultTCPLingerTimeout,
  		timeWaitTimeout:            DefaultTCPTimeWaitTimeout,
 diff --git a/pkg/tcpip/transport/tcp/rack.go b/pkg/tcpip/transport/tcp/rack.go
-index f452f8a8f15160a9e1626a3d9bf75c1532207139..2659a782b11604db5d4de2cb11edbece9ecbb4ca 100644
+index f452f8a8f15160a9e1626a3d9bf75c1532207139..c816c5041069ab30aba2119f0cc1614a2261626f 100644
 --- a/pkg/tcpip/transport/tcp/rack.go
 +++ b/pkg/tcpip/transport/tcp/rack.go
-@@ -15,9 +15,11 @@
+@@ -15,6 +15,7 @@
  package tcp
  
  import (
@@ -3202,11 +3363,14 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..2659a782b11604db5d4de2cb11edbece
  	"time"
  
  	"gvisor.dev/gvisor/pkg/tcpip"
-+	"gvisor.dev/gvisor/pkg/tcpip/header"
- 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
- )
- 
-@@ -316,6 +318,21 @@ func (s *sender) detectTLPRecovery(ack seqnum.Value, rcvdSeg *segment) {
+@@ -310,12 +311,27 @@ func (s *sender) detectTLPRecovery(ack seqnum.Value, rcvdSeg *segment) {
+ 	s.state = tcpip.Open
+ 	// This ACK can also report out-of-order data beyond the repaired hole.
+ 	// The scoreboard still includes blocks covered by the cumulative ACK.
+-	if last, ok := s.ep.scoreboard.ranges.Max(); ok && ack.LessThan(last.End) {
++	if last, ok := s.ep.scoreboard.Last(); ok && ack.LessThan(last.End) {
+ 		s.state = tcpip.Disorder
+ 	}
  	s.ep.stack.Stats().TCP.TLPRecovery.Increment()
  }
  
@@ -3221,14 +3385,14 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..2659a782b11604db5d4de2cb11edbece
 +	if s.SackedOut < minRanges {
 +		return false
 +	}
-+	ranges := s.ep.scoreboard.ranges.Len()
++	ranges := s.ep.scoreboard.Len()
 +	return ranges >= minRanges && s.SackedOut <= ranges*maxPacketsPerRange
 +}
 +
  // updateRACKReorderWindow updates the reorder window.
  // See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
  //   - Step 4: Update RACK reordering window
-@@ -345,21 +362,22 @@ func (rc *rackControl) updateRACKReorderWindow() {
+@@ -345,21 +361,22 @@ func (rc *rackControl) updateRACKReorderWindow() {
  	//   RACK.rtt_seq = SND.NXT
  	//   RACK.reo_wnd_persist = 16
  	if dsackSeen {
@@ -3256,7 +3420,7 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..2659a782b11604db5d4de2cb11edbece
  
  	// Reorder window is zero during loss recovery, or when the number of
  	// DUPACKs exceeds the classic DUPACKthreshold.
-@@ -388,6 +406,13 @@ func (rc *rackControl) updateRACKReorderWindow() {
+@@ -388,6 +405,13 @@ func (rc *rackControl) updateRACKReorderWindow() {
  	snd.rtt.Lock()
  	srtt := snd.rtt.TCPRTTState.SRTT
  	snd.rtt.Unlock()
@@ -3270,72 +3434,341 @@ index f452f8a8f15160a9e1626a3d9bf75c1532207139..2659a782b11604db5d4de2cb11edbece
  	rc.ReoWnd = time.Duration((int64(rc.minRTT) / 4) * int64(rc.ReoWndIncr))
  	if srtt < rc.ReoWnd {
  		rc.ReoWnd = srtt
-@@ -407,8 +432,10 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
+@@ -407,8 +431,14 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
  	var timeout time.Duration
  	numLost := 0
  	clockResolution := rc.snd.ep.stack.ClockResolution()
-+	var blocks [maxSACKBlocks]header.SACKBlock
-+	scan := rc.snd.ep.scoreboard.scan(blocks[:0])
- 	for seg := rc.snd.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
+-	for seg := rc.snd.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
 -		if rc.snd.ep.scoreboard.IsSACKED(seg.sackBlock()) {
-+		if covered, _ := scan.classify(seg.sackBlock()); covered {
++	board := rc.snd.ep.scoreboard
++	// Only segments sent no later than RACK.xmit_ts can be declared lost or
++	// wait on the reorder timer. Walk the unSACKed segments in transmission
++	// order and stop at the first one sent after it. Loss marks are only
++	// made at or below RACK.xmit_ts, which never decreases, so every
++	// segment already marked lies before that point as well.
++	for seg := rc.snd.writeList.sentHead; seg != nil && !rc.XmitTime.Before(seg.xmitTime); seg = seg.sentNext {
++		if board.IsSACKED(seg.sackBlock()) {
  			continue
  		}
  
-@@ -425,6 +452,10 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
+@@ -425,7 +455,11 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
  			// zero during recovery.
  			timeRemaining := seg.xmitTime.Sub(rcvTime) + rc.RTT + rc.ReoWnd + clockResolution
  			if timeRemaining < 0 || (timeRemaining == 0 && clockResolution == 0) {
+-				seg.lost = true
 +				if b, ok := rc.snd.cc.(*brutalController); ok && !seg.lost {
 +					b.rackLossMarks++
 +					b.record(0, rc.snd.pCount(seg, rc.snd.MaxPayloadSize))
 +				}
- 				seg.lost = true
++				rc.snd.writeList.setLost(seg, true)
  				numLost++
  			} else {
-@@ -496,6 +527,8 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+ 				// Arm the timer through the uncertainty boundary, so that a timer
+@@ -496,20 +530,44 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
  	}
  
  	var dataSent bool
-+	var blocks [maxSACKBlocks]header.SACKBlock
+-	// Iterate the writeList and retransmit the segments which are marked
+-	// as lost by RACK.
+-	for seg := snd.writeList.Front(); seg != nil && seg.xmitCount > 0; seg = seg.Next() {
+-		if seg == snd.writeNext {
 +	var scan sackScan
- 	// Iterate the writeList and retransmit the segments which are marked
- 	// as lost by RACK.
- 	for seg := snd.writeList.Front(); seg != nil && seg.xmitCount > 0; seg = seg.Next() {
-@@ -507,8 +540,15 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
- 			continue
++	wl := &snd.writeList
++	// Retransmit the segments marked lost by RACK in sequence order. The
++	// lost list holds exactly those segments; data at or beyond writeNext
++	// is sent by sendData instead.
++	limitSeq, bounded := seqnum.Value(0), false
++	if next := snd.writeNext; next != nil && next.xmitCount > 0 {
++		limitSeq, bounded = next.sequenceNumber, true
++	}
++	// after returns the lost segment following prev, or the head.
++	after := func(prev *segment) *segment {
++		if prev == nil {
++			return wl.lostHead
++		}
++		return prev.lostNext
++	}
++	for seg := wl.lostHead; seg != nil; {
++		if bounded && !seg.sequenceNumber.LessThan(limitSeq) {
+ 			break
  		}
++		prev := seg.lostPrev
  
--		// Reset seg.lost as it is already SACKed.
--		if snd.ep.scoreboard.IsSACKED(seg.sackBlock()) {
+-		if !seg.lost {
+-			continue
 +		// A GSO aggregate may straddle several holes. Split at SACK
 +		// boundaries so the acknowledged prefix is skipped in one step
 +		// and the unsent part of a repair stays marked for the next pass.
 +		if scan.remaining == nil {
-+			scan = snd.ep.scoreboard.scan(blocks[:0])
-+		}
++			scan = snd.ep.scoreboard.scan()
+ 		}
+-
+-		// Reset seg.lost as it is already SACKed.
+-		if snd.ep.scoreboard.IsSACKED(seg.sackBlock()) {
+-			seg.lost = false
 +		size, covered := scan.prefix(seg.sackBlock())
 +		if covered {
 +			snd.splitSeg(seg, int(size))
- 			seg.lost = false
++			wl.setLost(seg, false)
++			if !seg.acked {
++				// The SACKed prefix is now a segment of its own. Let the
++				// next SACK walk mark it, as it would any covered segment.
++				snd.sackRescan = true
++			}
++			seg = after(prev)
  			continue
  		}
-@@ -518,7 +558,8 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+ 
+@@ -518,11 +576,21 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
  			break
  		}
  
 -		if sent := snd.maybeSendSegment(seg, int(snd.ep.scoreboard.SMSS()), snd.SndUna.Add(snd.SndWnd)); !sent {
-+		limit := min(int(size), int(snd.ep.scoreboard.SMSS()))
++		// Repair the whole missing run up to the free window in one GSO
++		// batch rather than one MSS per send. maybeSendSegment applies the
++		// pacing and GSO caps.
++		smss := int(snd.ep.scoreboard.SMSS())
++		limit := min(int(size), max(1, snd.SndCwnd-snd.Outstanding)*smss)
 +		if sent := snd.maybeSendSegment(seg, limit, snd.SndUna.Add(snd.SndWnd)); !sent {
  			break
  		}
  		dataSent = true
+ 		snd.Outstanding += snd.pCount(seg, snd.MaxPayloadSize)
++		if next := after(prev); next != seg {
++			seg = next
++		} else {
++			seg = seg.lostNext
++		}
+ 	}
+ 
+ 	snd.postXmit(dataSent, true /* shouldScheduleProbe */)
+diff --git a/pkg/tcpip/transport/tcp/rack_diff_test.go b/pkg/tcpip/transport/tcp/rack_diff_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b36c087ab79f72d6c12399de1dd1032c4aec5d6
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/rack_diff_test.go
+@@ -0,0 +1,215 @@
++package tcp
++
++import (
++	"math/rand/v2"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/faketime"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++// referenceDetectLoss is RACK loss detection over the whole write list in
++// sequence order.
++func referenceDetectLoss(rc *rackControl, rcvTime tcpip.MonotonicTime) (int, time.Duration) {
++	var timeout time.Duration
++	numLost := 0
++	board := rc.snd.ep.scoreboard
++	for seg := rc.snd.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
++		if board.IsSACKED(seg.sackBlock()) {
++			continue
++		}
++		if seg.lost && seg.xmitCount == 1 {
++			numLost++
++			continue
++		}
++		endSeq := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
++		if seg.xmitTime.Before(rc.XmitTime) || (seg.xmitTime == rc.XmitTime && endSeq.LessThan(rc.EndSequence)) {
++			timeRemaining := seg.xmitTime.Sub(rcvTime) + rc.RTT + rc.ReoWnd
++			if timeRemaining <= 0 {
++				seg.lost = true
++				numLost++
++			} else if timeRemaining > timeout {
++				timeout = timeRemaining
++			}
++		}
++	}
++	return numLost, timeout
++}
++
++// referenceWalkSACK marks every newly covered segment from the head.
++func referenceWalkSACK(s *sender, ack *segment) {
++	board := s.ep.scoreboard
++	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
++		if !seg.acked && board.IsSACKED(seg.sackBlock()) {
++			s.rc.update(seg, ack)
++			s.rc.detectReorder(seg)
++			seg.acked = true
++			s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
++		}
++	}
++}
++
++type flightSpec struct {
++	mss   uint16
++	base  seqnum.Value
++	sizes []int
++	sent  []time.Duration
++	xmits []uint32
++	lost  []bool
++	sacks []header.SACKBlock
++	news  []header.SACKBlock
++	xmit  time.Duration
++	end   seqnum.Size
++	rtt   time.Duration
++	now   time.Duration
++}
++
++func randomFlight(rng *rand.Rand) flightSpec {
++	f := flightSpec{mss: 100, base: seqnum.Value(rng.Uint32())}
++	n := 1 + rng.IntN(60)
++	var off int
++	for i := range n {
++		size := 1 + rng.IntN(4*int(f.mss))
++		f.sizes = append(f.sizes, size)
++		// Retransmissions move a segment later in time.
++		at := time.Duration(i) * time.Millisecond
++		xmits := uint32(1)
++		if rng.IntN(6) == 0 {
++			at += time.Duration(n+rng.IntN(n)) * time.Millisecond
++			xmits = 2
++		}
++		f.sent = append(f.sent, at)
++		f.xmits = append(f.xmits, xmits)
++		f.lost = append(f.lost, rng.IntN(8) == 0)
++		off += size
++	}
++	block := func() header.SACKBlock {
++		start := rng.IntN(off)
++		end := start + 1 + rng.IntN(min(off-start, 5*int(f.mss)))
++		return header.SACKBlock{Start: f.base.Add(seqnum.Size(start)), End: f.base.Add(seqnum.Size(end))}
++	}
++	for range rng.IntN(10) {
++		f.sacks = append(f.sacks, block())
++	}
++	for range 1 + rng.IntN(4) {
++		f.news = append(f.news, block())
++	}
++	f.xmit = time.Duration(rng.IntN(2*n)) * time.Millisecond
++	// RACK marks loss only at or below RACK.xmit_ts, which never decreases.
++	for i := range f.lost {
++		f.lost[i] = f.lost[i] && f.sent[i] <= f.xmit
++	}
++	f.end = seqnum.Size(rng.IntN(off + 1))
++	f.rtt = time.Duration(rng.IntN(20)) * time.Millisecond
++	f.now = time.Duration(rng.IntN(4*n)) * time.Millisecond
++	return f
++}
++
++func (f flightSpec) build(t *testing.T, clock tcpip.Clock, st *stack.Stack) (*sender, []*segment) {
++	t.Helper()
++	board := NewSACKScoreboard(f.mss, f.base)
++	s := &sender{ep: &Endpoint{stack: st, scoreboard: board}}
++	s.ep.SACKPermitted = true
++	s.MaxPayloadSize = int(f.mss)
++	s.SndUna = f.base
++	s.staleAckedEnd = f.base
++	s.rc.init(s, f.base)
++	s.reorderTimer.init(clock, func() {})
++	for _, sb := range f.sacks {
++		board.Insert(sb)
++	}
++	zero := clock.NowMonotonic()
++	var segs []*segment
++	off := seqnum.Size(0)
++	for i, size := range f.sizes {
++		seg := &segment{sequenceNumber: f.base.Add(off), flags: header.TCPFlagAck, xmitCount: f.xmits[i]}
++		seg.txSizePlusOne = int32(size + 1)
++		seg.xmitTime = zero.Add(f.sent[i])
++		seg.lost = f.lost[i]
++		seg.acked = board.IsSACKED(seg.sackBlock())
++		s.writeList.PushBack(seg)
++		segs = append(segs, seg)
++		off += seqnum.Size(size)
++	}
++	s.SndNxt = f.base.Add(off)
++	s.writeList.rebuildSent()
++	s.rc.XmitTime = zero.Add(f.xmit)
++	s.rc.EndSequence = f.base.Add(f.end)
++	s.rc.RTT = f.rtt
++	return s, segs
++}
++
++func TestRACKDetectLossMatchesSequenceWalk(t *testing.T) {
++	rng := rand.New(rand.NewPCG(3, 0))
++	for iter := range 3000 {
++		f := randomFlight(rng)
++		clock := faketime.NewManualClock()
++		st := stack.New(stack.Options{Clock: clock})
++		a, segsA := f.build(t, clock, st)
++		b, segsB := f.build(t, clock, st)
++		now := clock.NowMonotonic().Add(f.now)
++		lost := a.rc.detectLoss(now)
++		var timeout time.Duration
++		if a.reorderTimer.enabled() {
++			timeout = a.reorderTimer.target.Sub(clock.NowMonotonic())
++		}
++		wantLost, wantTimeout := referenceDetectLoss(&b.rc, now)
++		if lost != wantLost || timeout != wantTimeout {
++			t.Fatalf("iteration %d: %d lost, timeout %v; want %d, %v", iter, lost, timeout, wantLost, wantTimeout)
++		}
++		for i := range segsA {
++			if segsA[i].lost != segsB[i].lost {
++				t.Fatalf("iteration %d: segment %d lost=%t, want %t", iter, i, segsA[i].lost, segsB[i].lost)
++			}
++		}
++		for seg := a.writeList.lostHead; seg != nil; seg = seg.lostNext {
++			if !seg.lost || (seg.lostNext != nil && !seg.sequenceNumber.LessThan(seg.lostNext.sequenceNumber)) {
++				t.Fatalf("iteration %d: lost list out of order", iter)
++			}
++		}
++		st.Close()
++	}
++}
++
++func TestWalkSACKMatchesFullWalk(t *testing.T) {
++	rng := rand.New(rand.NewPCG(4, 0))
++	for iter := range 3000 {
++		f := randomFlight(rng)
++		clock := faketime.NewManualClock()
++		st := stack.New(stack.Options{Clock: clock})
++		a, segsA := f.build(t, clock, st)
++		b, segsB := f.build(t, clock, st)
++		ack := &segment{rcvdTime: clock.NowMonotonic().Add(f.now)}
++		var low seqnum.Value
++		haveLow := false
++		for _, sb := range f.news {
++			if a.ep.scoreboard.IsSACKED(sb) {
++				continue
++			}
++			ack.hasNewSACKInfo = true
++			if merged, ok := a.insertSACK(sb); ok && (!haveLow || merged.Start.LessThan(low)) {
++				low, haveLow = merged.Start, true
++			}
++			b.ep.scoreboard.Insert(sb)
++		}
++		ack.parsedOptions.SACKBlocks = f.news
++		a.walkSACK(ack, nil, low, haveLow)
++		if ack.hasNewSACKInfo {
++			referenceWalkSACK(b, ack)
++		}
++		for i := range segsA {
++			if segsA[i].acked != segsB[i].acked {
++				t.Fatalf("iteration %d: segment %d acked=%t, want %t", iter, i, segsA[i].acked, segsB[i].acked)
++			}
++		}
++		if a.SackedOut != b.SackedOut || a.rc.FACK != b.rc.FACK || a.rc.Reord != b.rc.Reord ||
++			a.rc.XmitTime != b.rc.XmitTime || a.rc.EndSequence != b.rc.EndSequence || a.rc.RTT != b.rc.RTT {
++			t.Fatalf("iteration %d: RACK state differs: %+v vs %+v", iter, a.rc, b.rc)
++		}
++		st.Close()
++	}
++}
 diff --git a/pkg/tcpip/transport/tcp/rack_sack_test.go b/pkg/tcpip/transport/tcp/rack_sack_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f1fb5af825f89bceaab73ff913ffb6b707b0689a
+index 0000000000000000000000000000000000000000..821f33a6e15333a44f01e90f14e1024fb0344939
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/rack_sack_test.go
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,291 @@
 +package tcp
 +
 +import (
@@ -3367,7 +3800,7 @@ index 0000000000000000000000000000000000000000..f1fb5af825f89bceaab73ff913ffb6b7
 +		seg.xmitCount = 1
 +		seg.delivery = deliverySnapshot{bytes: uint64(i + 1), valid: true, sent: st.Clock().NowMonotonic().Add(time.Duration(i))}
 +		seg.txSizePlusOne = mss + 1
-+		s.writeList.writeList.PushBack(seg)
++		s.writeList.PushBack(seg)
 +	}
 +	segs[1].txSizePlusOne = 2*mss + 1
 +	ack := &segment{ackNumber: base, hasNewSACKInfo: true}
@@ -3379,12 +3812,12 @@ index 0000000000000000000000000000000000000000..f1fb5af825f89bceaab73ff913ffb6b7
 +		s.ep.scoreboard.Insert(sb)
 +	}
 +	var sample deliverySnapshot
-+	s.walkSACK(ack, &sample)
++	s.walkSACK(ack, &sample, 0, false)
 +	if !sample.valid || sample.bytes != segs[2].delivery.bytes {
 +		t.Fatalf("did not use the latest fully delivered segment: %+v", sample)
 +	}
 +	sample = deliverySnapshot{}
-+	s.walkSACK(ack, &sample)
++	s.walkSACK(ack, &sample, 0, false)
 +	if sample.valid {
 +		t.Fatal("duplicate SACK yielded another delivery sample")
 +	}
@@ -3406,7 +3839,7 @@ index 0000000000000000000000000000000000000000..f1fb5af825f89bceaab73ff913ffb6b7
 +		seg.sequenceNumber = base.Add(seqnum.Size(i * mss))
 +		seg.txSizePlusOne = mss + 1
 +		seg.xmitCount = 1
-+		s.writeList.writeList.PushBack(seg)
++		s.writeList.PushBack(seg)
 +	}
 +	// The middle packet was delivered. Its two neighbours have the same
 +	// transmission timestamp, but only the earlier one can be inferred lost.
@@ -3538,7 +3971,6 @@ index 0000000000000000000000000000000000000000..f1fb5af825f89bceaab73ff913ffb6b7
 +	s.RTO = time.Second
 +	s.resendTimer.init(clock, func() {})
 +	s.probeTimer.init(clock, func() {})
-+	s.writeList.set = make(map[*segment]struct{})
 +	for _, off := range []int{0, 1000} {
 +		size := mss + off
 +		seg := newOutgoingSegment(e.TransportEndpointInfo.ID, clock, buffer.MakeWithData(make([]byte, size)), 0)
@@ -3716,7 +4148,7 @@ index 0000000000000000000000000000000000000000..e7e62d55761fc0a1b5bf3b6d36c28018
 +	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/sack_recovery.go b/pkg/tcpip/transport/tcp/sack_recovery.go
-index 87b26af501d6d35f134fa6fbf7178e64bd2b247d..77324f0d1e413cf0b6dd571496842585c2c398f2 100644
+index 87b26af501d6d35f134fa6fbf7178e64bd2b247d..ceb80852a8a7e9ff25f08bf606bca7bcd028f378 100644
 --- a/pkg/tcpip/transport/tcp/sack_recovery.go
 +++ b/pkg/tcpip/transport/tcp/sack_recovery.go
 @@ -14,7 +14,10 @@
@@ -3731,7 +4163,7 @@ index 87b26af501d6d35f134fa6fbf7178e64bd2b247d..77324f0d1e413cf0b6dd571496842585
  
  // sackRecovery stores the variables related to TCP SACK loss recovery
  // algorithm.
-@@ -33,20 +36,34 @@ func newSACKRecovery(s *sender) *sackRecovery {
+@@ -33,20 +36,33 @@ func newSACKRecovery(s *sender) *sackRecovery {
  // +checklocks:sr.s.ep.mu
  func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSent bool) {
  	snd := sr.s
@@ -3762,8 +4194,7 @@ index 87b26af501d6d35f134fa6fbf7178e64bd2b247d..77324f0d1e413cf0b6dd571496842585
 +	}
 +	// ACK processing holds the endpoint lock. All NextSeg calls for this ACK
 +	// can use the same scoreboard snapshot, even when the hint moves back.
-+	var blocks [maxSACKBlocks]header.SACKBlock
-+	scan := snd.ep.scoreboard.scan(blocks[:0])
++	scan := snd.ep.scoreboard.scan()
  	nextSegHint := snd.writeList.Front()
  	for snd.Outstanding < snd.SndCwnd {
  		var nextSeg *segment
@@ -3773,7 +4204,7 @@ index 87b26af501d6d35f134fa6fbf7178e64bd2b247d..77324f0d1e413cf0b6dd571496842585
  		if nextSeg == nil {
  			return dataSent
  		}
-@@ -62,13 +79,14 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
+@@ -62,13 +78,14 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
  			// updated to reflect the transmission of
  			// previously unsent data."
  			//
@@ -3792,7 +4223,7 @@ index 87b26af501d6d35f134fa6fbf7178e64bd2b247d..77324f0d1e413cf0b6dd571496842585
  			snd.updateWriteNext(nextSeg.Next())
  			continue
  		}
-@@ -80,6 +98,12 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
+@@ -80,6 +97,12 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
  		// "The estimate of the amount of data outstanding in the network
  		// must be updated by incrementing pipe by the number of octets
  		// transmitted in (C.1)."
@@ -3807,10 +4238,10 @@ index 87b26af501d6d35f134fa6fbf7178e64bd2b247d..77324f0d1e413cf0b6dd571496842585
  		snd.sendSegment(nextSeg)
 diff --git a/pkg/tcpip/transport/tcp/sack_scan_test.go b/pkg/tcpip/transport/tcp/sack_scan_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..05205c3b5aec2f917293cf09578356f41bc3be1e
+index 0000000000000000000000000000000000000000..b5344257ed4e87b32e5dba1613c5905faa55d8dd
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/sack_scan_test.go
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,124 @@
 +package tcp
 +
 +import (
@@ -3828,8 +4259,7 @@ index 0000000000000000000000000000000000000000..05205c3b5aec2f917293cf09578356f4
 +				s.Insert(header.SACKBlock{Start: base.Add(n), End: base.Add(n + 19)})
 +			}
 +			for _, length := range []seqnum.Size{1, 17, 48, 512} {
-+				var scratch [maxSACKBlocks]header.SACKBlock
-+				scan := s.scan(scratch[:0])
++				scan := s.scan()
 +				for i := range 330 {
 +					r := header.SACKBlock{Start: base.Add(seqnum.Size(i)), End: base.Add(seqnum.Size(i) + length)}
 +					sacked, lost := scan.classify(r)
@@ -3848,8 +4278,7 @@ index 0000000000000000000000000000000000000000..05205c3b5aec2f917293cf09578356f4
 +	s := NewSACKScoreboard(40000, 0)
 +	s.Insert(header.SACKBlock{Start: 40000, End: 56000})
 +	hole := header.SACKBlock{Start: 0, End: 40000}
-+	var scratch [maxSACKBlocks]header.SACKBlock
-+	scan := s.scan(scratch[:0])
++	scan := s.scan()
 +	if _, lost := scan.classify(hole); lost || s.IsRangeLost(hole) {
 +		t.Fatal("declared loss below the byte threshold")
 +	}
@@ -3868,10 +4297,9 @@ index 0000000000000000000000000000000000000000..05205c3b5aec2f917293cf09578356f4
 +		}
 +		b.Run(name, func(b *testing.B) {
 +			for b.Loop() {
-+				var scratch [maxSACKBlocks]header.SACKBlock
 +				var scan sackScan
 +				if scanOnce {
-+					scan = s.scan(scratch[:0])
++					scan = s.scan()
 +				}
 +				for i := range 1000 {
 +					start := seqnum.Value(i * 1200)
@@ -3920,8 +4348,7 @@ index 0000000000000000000000000000000000000000..05205c3b5aec2f917293cf09578356f4
 +	board := NewSACKScoreboard(16, base)
 +	board.Insert(header.SACKBlock{Start: base.Add(5), End: base.Add(21)})
 +	board.Insert(header.SACKBlock{Start: base.Add(28), End: base.Add(30)})
-+	var blocks [maxSACKBlocks]header.SACKBlock
-+	scan := board.scan(blocks[:0])
++	scan := board.scan()
 +	for _, test := range []struct {
 +		start, end, length seqnum.Size
 +		covered            bool
@@ -3940,70 +4367,342 @@ index 0000000000000000000000000000000000000000..05205c3b5aec2f917293cf09578356f4
 +	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/sack_scoreboard.go b/pkg/tcpip/transport/tcp/sack_scoreboard.go
-index 708efee1d9c2d81966671d0cc69f8f880181c2a2..0de219ea8fc2f163356a92f785234c9734ea9d63 100644
+index 708efee1d9c2d81966671d0cc69f8f880181c2a2..b9bb7804d1fd93eb347d0fc97f30e9dead7cebf2 100644
 --- a/pkg/tcpip/transport/tcp/sack_scoreboard.go
 +++ b/pkg/tcpip/transport/tcp/sack_scoreboard.go
-@@ -25,9 +25,9 @@ import (
+@@ -16,32 +16,27 @@ package tcp
+ 
+ import (
+ 	"fmt"
++	"slices"
+ 	"strings"
+ 
+-	"github.com/google/btree"
+ 	"gvisor.dev/gvisor/pkg/tcpip/header"
+ 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
+ )
  
  const (
  	// maxSACKBlocks is the maximum number of distinct SACKBlocks the
 -	// scoreboard will track. Once there are 100 distinct blocks, new
 -	// insertions will fail.
 -	maxSACKBlocks = 100
+-
+-	// defaultBtreeDegree is set to 2 as btree.New(2) results in a 2-3-4
+-	// tree.
+-	defaultBtreeDegree = 2
 +	// scoreboard will track. At capacity, existing blocks can still
 +	// grow or merge.
 +	maxSACKBlocks = 512
+ )
  
- 	// defaultBtreeDegree is set to 2 as btree.New(2) results in a 2-3-4
- 	// tree.
-@@ -74,15 +74,8 @@ func (s *SACKScoreboard) Reset() {
+-// sackBlockLess is the comparison function for BTreeG, replacing the
+-// btree.Item interface method.
+-func sackBlockLess(a, b header.SACKBlock) bool {
+-	return a.Start.LessThan(b.Start)
+-}
+-
+ // SACKScoreboard stores a set of disjoint SACK ranges.
+ //
++// The ranges are kept in a slice sorted by sequence number. At most
++// maxSACKBlocks ranges of 8 bytes each fit in 4 KiB, so moving a tail on
++// insert or delete is cheaper than a tree, and an in-order scan reads the
++// slice directly instead of copying it out of a tree on every ACK.
++//
+ // +stateify savable
+ type SACKScoreboard struct {
+ 	// smss is defined in RFC5681 as following:
+@@ -53,168 +48,110 @@ type SACKScoreboard struct {
+ 	//    the TCP/IP headers and options.
+ 	smss      uint16
+ 	maxSACKED seqnum.Value
+-	sacked    seqnum.Size                     `state:"nosave"`
+-	ranges    *btree.BTreeG[header.SACKBlock] `state:"nosave"`
++	sacked    seqnum.Size        `state:"nosave"`
++	ranges    []header.SACKBlock `state:"nosave"`
+ }
  
- // Insert inserts/merges the provided SACKBlock into the scoreboard.
- func (s *SACKScoreboard) Insert(r header.SACKBlock) {
+ // NewSACKScoreboard returns a new SACK Scoreboard.
+ func NewSACKScoreboard(smss uint16, iss seqnum.Value) *SACKScoreboard {
+ 	return &SACKScoreboard{
+ 		smss:      smss,
+-		ranges:    btree.NewG[header.SACKBlock](defaultBtreeDegree, sackBlockLess),
+ 		maxSACKED: iss,
+ 	}
+ }
+ 
+ // Reset erases all known range information from the SACK scoreboard.
+ func (s *SACKScoreboard) Reset() {
+-	s.ranges = btree.NewG[header.SACKBlock](defaultBtreeDegree, sackBlockLess)
++	s.ranges = s.ranges[:0]
+ 	s.sacked = 0
+ }
+ 
+-// Insert inserts/merges the provided SACKBlock into the scoreboard.
+-func (s *SACKScoreboard) Insert(r header.SACKBlock) {
 -	if s.ranges.Len() >= maxSACKBlocks {
 -		return
 -	}
 -
- 	// Check if we can merge the new range with a range before or after it.
- 	var toDelete []header.SACKBlock
+-	// Check if we can merge the new range with a range before or after it.
+-	var toDelete []header.SACKBlock
 -	if s.maxSACKED.LessThan(r.End - 1) {
 -		s.maxSACKED = r.End - 1
 -	}
- 	s.ranges.AscendGreaterOrEqual(r, func(sacked header.SACKBlock) bool {
- 		if sacked == r {
- 			return true
-@@ -133,6 +126,12 @@ func (s *SACKScoreboard) Insert(r header.SACKBlock) {
- 		toDelete = append(toDelete, sacked)
- 		return true
- 	})
-+	if len(toDelete) == 0 && s.ranges.Len() >= maxSACKBlocks {
-+		return
-+	}
-+	if s.maxSACKED.LessThan(r.End - 1) {
-+		s.maxSACKED = r.End - 1
-+	}
- 	for _, sb := range toDelete {
- 		if _, ok := s.ranges.Delete(sb); ok {
- 			s.sacked -= sb.Start.Size(sb.End)
-@@ -185,7 +184,7 @@ func (s *SACKScoreboard) Delete(seq seqnum.Value) {
- 	}
- 	var toDelete []header.SACKBlock
- 	var toInsert []header.SACKBlock
--	r := header.SACKBlock{seq, seq.Add(1)}
-+	r := header.SACKBlock{Start: seq, End: seq.Add(1)}
- 	s.ranges.DescendLessOrEqual(r, func(sb header.SACKBlock) bool {
- 		if sb == r {
- 			return true
-@@ -194,7 +193,7 @@ func (s *SACKScoreboard) Delete(seq seqnum.Value) {
- 		if sb.End.LessThanEq(seq) {
- 			s.sacked -= sb.Start.Size(sb.End)
- 		} else {
--			newSB := header.SACKBlock{seq, sb.End}
-+			newSB := header.SACKBlock{Start: seq, End: sb.End}
- 			toInsert = append(toInsert, newSB)
- 			s.sacked -= sb.Start.Size(seq)
+-	s.ranges.AscendGreaterOrEqual(r, func(sacked header.SACKBlock) bool {
+-		if sacked == r {
+-			return true
+-		}
+-		// There is a hole between these two SACK blocks, so we can't
+-		// merge anymore.
+-		if r.End.LessThan(sacked.Start) {
+-			return false
+-		}
+-		// There is some overlap at this point, merge the blocks and
+-		// delete the other one.
+-		//
+-		//	----sS--------sE
+-		//	r.S---------------rE
+-		//	              -------sE
+-		if sacked.End.LessThan(r.End) {
+-			// sacked is contained in the newly inserted range.
+-			// Delete this block.
+-			toDelete = append(toDelete, sacked)
+-			return true
++// search returns the index of the first range that ends at or after seq.
++// Ranges are disjoint and sorted, so their ends are sorted as well.
++func (s *SACKScoreboard) search(seq seqnum.Value) int {
++	lo, hi := 0, len(s.ranges)
++	for lo < hi {
++		mid := int(uint(lo+hi) >> 1)
++		if s.ranges[mid].End.LessThan(seq) {
++			lo = mid + 1
++		} else {
++			hi = mid
  		}
-@@ -274,7 +273,7 @@ func (s *SACKScoreboard) IsRangeLost(r header.SACKBlock) bool {
+-		// sacked covers a range past end of the newly inserted
+-		// block.
+-		r.End = sacked.End
+-		toDelete = append(toDelete, sacked)
+-		return true
+-	})
++	}
++	return lo
++}
+ 
+-	s.ranges.DescendLessOrEqual(r, func(sacked header.SACKBlock) bool {
+-		if sacked == r {
+-			return true
+-		}
+-		// sA------sE
+-		//            rA----rE
+-		if sacked.End.LessThan(r.Start) {
+-			return false
+-		}
+-		// The previous range extends into the current block. Merge it
+-		// into the newly inserted range and delete the other one.
+-		//
+-		//   <-rA---rE----<---rE--->
+-		// sA--------------sE
+-		r.Start = sacked.Start
+-		// Extend r to cover sacked if sacked extends past r.
+-		if r.End.LessThan(sacked.End) {
+-			r.End = sacked.End
++// Insert inserts/merges the provided SACKBlock into the scoreboard.
++// Ranges that overlap or abut r merge with it. It returns the stored range
++// that now holds r, or false when the scoreboard is full.
++func (s *SACKScoreboard) Insert(r header.SACKBlock) (header.SACKBlock, bool) {
++	i := s.search(r.Start)
++	merged := r
++	var removed seqnum.Size
++	j := i
++	for ; j < len(s.ranges) && s.ranges[j].Start.LessThanEq(merged.End); j++ {
++		sb := s.ranges[j]
++		if sb.Start.LessThan(merged.Start) {
++			merged.Start = sb.Start
+ 		}
+-		toDelete = append(toDelete, sacked)
+-		return true
+-	})
+-	for _, sb := range toDelete {
+-		if _, ok := s.ranges.Delete(sb); ok {
+-			s.sacked -= sb.Start.Size(sb.End)
++		if merged.End.LessThan(sb.End) {
++			merged.End = sb.End
+ 		}
++		removed += sb.Start.Size(sb.End)
+ 	}
+-
+-	_, replaced := s.ranges.ReplaceOrInsert(r)
+-	if !replaced {
+-		s.sacked += r.Start.Size(r.End)
++	if i == j && len(s.ranges) >= maxSACKBlocks {
++		return header.SACKBlock{}, false
+ 	}
++	if s.maxSACKED.LessThan(merged.End - 1) {
++		s.maxSACKED = merged.End - 1
++	}
++	s.sacked += merged.Start.Size(merged.End) - removed
++	switch {
++	case i == j:
++		s.ranges = slices.Insert(s.ranges, i, merged)
++	default:
++		s.ranges[i] = merged
++		s.ranges = slices.Delete(s.ranges, i+1, j)
++	}
++	return merged, true
+ }
+ 
+ // IsSACKED returns true if the a given range of sequence numbers denoted by r
+ // are already covered by SACK information in the scoreboard.
+ func (s *SACKScoreboard) IsSACKED(r header.SACKBlock) bool {
+-	if s.Empty() {
+-		return false
+-	}
+-
+-	found := false
+-	s.ranges.DescendLessOrEqual(r, func(sacked header.SACKBlock) bool {
+-		if sacked.End.LessThan(r.Start) {
+-			return false
+-		}
+-		if sacked.Contains(r) {
+-			found = true
+-			return false
+-		}
+-		return true
+-	})
+-	return found
++	i := s.search(r.End)
++	return i < len(s.ranges) && s.ranges[i].Contains(r)
+ }
+ 
+ // String returns human-readable state of the scoreboard structure.
+ func (s *SACKScoreboard) String() string {
+ 	var str strings.Builder
+ 	str.WriteString("SACKScoreboard: {")
+-	s.ranges.Ascend(func(sb header.SACKBlock) bool {
++	for _, sb := range s.ranges {
+ 		fmt.Fprintf(&str, "%v,", sb)
+-		return true
+-	})
++	}
+ 	str.WriteString("}\n")
+ 	return str.String()
+ }
+ 
+ // Delete removes all SACK information prior to seq.
+ func (s *SACKScoreboard) Delete(seq seqnum.Value) {
+-	if s.Empty() {
+-		return
++	// Keep ranges that end after seq; trim the one that straddles it.
++	k := 0
++	for k < len(s.ranges) && s.ranges[k].End.LessThanEq(seq) {
++		s.sacked -= s.ranges[k].Start.Size(s.ranges[k].End)
++		k++
+ 	}
+-	var toDelete []header.SACKBlock
+-	var toInsert []header.SACKBlock
+-	r := header.SACKBlock{seq, seq.Add(1)}
+-	s.ranges.DescendLessOrEqual(r, func(sb header.SACKBlock) bool {
+-		if sb == r {
+-			return true
+-		}
+-		toDelete = append(toDelete, sb)
+-		if sb.End.LessThanEq(seq) {
+-			s.sacked -= sb.Start.Size(sb.End)
+-		} else {
+-			newSB := header.SACKBlock{seq, sb.End}
+-			toInsert = append(toInsert, newSB)
+-			s.sacked -= sb.Start.Size(seq)
+-		}
+-		return true
+-	})
+-	for _, sb := range toDelete {
+-		s.ranges.Delete(sb)
+-	}
+-	for _, sb := range toInsert {
+-		s.ranges.ReplaceOrInsert(sb)
++	s.ranges = slices.Delete(s.ranges, 0, k)
++	if len(s.ranges) > 0 && s.ranges[0].Start.LessThan(seq) {
++		s.sacked -= s.ranges[0].Start.Size(seq)
++		s.ranges[0].Start = seq
+ 	}
+ }
+ 
+ // Copy provides a copy of the SACK scoreboard.
+ func (s *SACKScoreboard) Copy() (sackBlocks []header.SACKBlock, maxSACKED seqnum.Value) {
+-	s.ranges.Ascend(func(sb header.SACKBlock) bool {
+-		sackBlocks = append(sackBlocks, sb)
+-		return true
+-	})
+-	return sackBlocks, s.maxSACKED
++	return slices.Clone(s.ranges), s.maxSACKED
+ }
+ 
+ // IsRangeLost implements the IsLost(SeqNum) operation defined in RFC 6675
+@@ -226,60 +163,79 @@ func (s *SACKScoreboard) IsRangeLost(r header.SACKBlock) bool {
+ 	if s.Empty() {
+ 		return false
+ 	}
+-	nDupSACK := 0
+-	nDupSACKBytes := seqnum.Size(0)
+-	isLost := false
+-
+-	// We need to check if the immediate lower (if any) sacked
+-	// range contains or partially overlaps with r.
+-	searchMore := true
+-	s.ranges.DescendLessOrEqual(r, func(sacked header.SACKBlock) bool {
+-		if sacked.Contains(r) {
+-			searchMore = false
++	// The range starting at or below r.Start either contains r, ends before
++	// it, or covers a prefix of it.
++	i := s.search(r.Start)
++	if i < len(s.ranges) && s.ranges[i].Start.LessThanEq(r.Start) {
++		if s.ranges[i].Contains(r) {
+ 			return false
+ 		}
+-		if sacked.End.LessThanEq(r.Start) {
+-			// all sequence numbers covered by sacked are below
+-			// r so we continue searching.
+-			return false
++		if !s.ranges[i].End.LessThanEq(r.Start) {
++			r.Start = s.ranges[i].End
+ 		}
+-		// There is a partial overlap. In this case we r.Start is
+-		// between sacked.Start & sacked.End and r.End extends beyond
+-		// sacked.End.
+-		// Move r.Start to sacked.End and continuing searching blocks
+-		// above r.Start.
+-		r.Start = sacked.End
+-		return false
+-	})
+-
+-	if !searchMore {
+-		return isLost
++		i++
+ 	}
+-
+-	s.ranges.AscendGreaterOrEqual(r, func(sacked header.SACKBlock) bool {
++	nDupSACK := 0
++	nDupSACKBytes := seqnum.Size(0)
++	for _, sacked := range s.ranges[i:] {
+ 		if sacked.Contains(r) {
+ 			return false
+ 		}
+ 		nDupSACKBytes += sacked.Start.Size(sacked.End)
+ 		nDupSACK++
+ 		if nDupSACK >= nDupAckThreshold || nDupSACKBytes > (nDupAckThreshold-1)*seqnum.Size(s.smss) {
+-			isLost = true
+-			return false
++			return true
+ 		}
+-		return true
+-	})
+-	return isLost
++	}
++	return false
+ }
+ 
  // IsLost implements the IsLost(SeqNum) operation defined in RFC 6675 section 4.
  // See IsRangeLost for the loss thresholds.
  func (s *SACKScoreboard) IsLost(seq seqnum.Value) bool {
@@ -4012,7 +4711,50 @@ index 708efee1d9c2d81966671d0cc69f8f880181c2a2..0de219ea8fc2f163356a92f785234c97
  }
  
  // Empty returns true if the SACK scoreboard has no entries, false otherwise.
-@@ -297,3 +296,57 @@ func (s *SACKScoreboard) MaxSACKED() seqnum.Value {
+ func (s *SACKScoreboard) Empty() bool {
+-	return s.ranges.Len() == 0
++	return len(s.ranges) == 0
++}
++
++// lossBound returns a sequence below which every unSACKed byte is lost by
++// IsRangeLost: nDupAckThreshold ranges or more than (nDupAckThreshold-1)
++// SMSS of SACKed bytes start above it.
++func (s *SACKScoreboard) lossBound() (seqnum.Value, bool) {
++	n := len(s.ranges)
++	var bound seqnum.Value
++	bounded := false
++	if n >= nDupAckThreshold {
++		bound, bounded = s.ranges[n-nDupAckThreshold].Start, true
++	}
++	threshold := (nDupAckThreshold - 1) * seqnum.Size(s.smss)
++	var bytes seqnum.Size
++	for i := n - 1; i >= 0; i-- {
++		bytes += s.ranges[i].Start.Size(s.ranges[i].End)
++		if bytes > threshold {
++			if !bounded || bound.LessThan(s.ranges[i].Start) {
++				bound, bounded = s.ranges[i].Start, true
++			}
++			break
++		}
++	}
++	return bound, bounded
++}
++
++// Len returns the number of disjoint ranges in the scoreboard.
++func (s *SACKScoreboard) Len() int {
++	return len(s.ranges)
++}
++
++// Last returns the highest range, if any.
++func (s *SACKScoreboard) Last() (header.SACKBlock, bool) {
++	if len(s.ranges) == 0 {
++		return header.SACKBlock{}, false
++	}
++	return s.ranges[len(s.ranges)-1], true
+ }
+ 
+ // Sacked returns the current number of bytes held in the SACK scoreboard.
+@@ -297,3 +253,108 @@ func (s *SACKScoreboard) MaxSACKED() seqnum.Value {
  func (s *SACKScoreboard) SMSS() uint16 {
  	return s.smss
  }
@@ -4024,14 +4766,10 @@ index 708efee1d9c2d81966671d0cc69f8f880181c2a2..0de219ea8fc2f163356a92f785234c97
 +	threshold seqnum.Size
 +}
 +
-+func (s *SACKScoreboard) scan(scratch []header.SACKBlock) sackScan {
-+	scan := sackScan{remaining: scratch, threshold: (nDupAckThreshold - 1) * seqnum.Size(s.smss)}
-+	s.ranges.Ascend(func(b header.SACKBlock) bool {
-+		scan.remaining = append(scan.remaining, b)
-+		scan.bytes += b.Start.Size(b.End)
-+		return true
-+	})
-+	return scan
++// scan reads the ranges in place. The scoreboard must not change while the
++// returned scan is in use.
++func (s *SACKScoreboard) scan() sackScan {
++	return sackScan{remaining: s.ranges, bytes: s.sacked, threshold: (nDupAckThreshold - 1) * seqnum.Size(s.smss)}
 +}
 +
 +func (s *sackScan) advance(start seqnum.Value) {
@@ -4070,8 +4808,63 @@ index 708efee1d9c2d81966671d0cc69f8f880181c2a2..0de219ea8fc2f163356a92f785234c97
 +	}
 +	return false, count >= nDupAckThreshold || bytes > s.threshold
 +}
++
++// pipePieces returns SetPipe's contribution of [start, end) split into SMSS
++// pieces from start: for each piece not covered by a single range, one if it
++// is not lost plus rxt. It answers the same as classify on every piece, but
++// handles runs of pieces that share an answer together.
++func (s *sackScan) pipePieces(start, end seqnum.Value, smss seqnum.Size, rxt int) int {
++	pieces := func(from, to seqnum.Value) int {
++		return int((uint64(from.Size(to)) + uint64(smss) - 1) / uint64(smss))
++	}
++	pipe := 0
++	for start.LessThan(end) {
++		s.advance(start)
++		if len(s.remaining) == 0 {
++			// Nothing above is SACKed, so no piece is lost.
++			return pipe + pieces(start, end)*(1+rxt)
++		}
++		first := s.remaining[0]
++		if start.LessThan(first.Start) {
++			// Every piece starting below the next range is uncovered and
++			// sees the same ranges above it.
++			stop := first.Start
++			if end.LessThan(stop) {
++				stop = end
++			}
++			n := pieces(start, stop)
++			_, lost := s.classify(header.SACKBlock{Start: start, End: start.Add(smss)})
++			if !lost {
++				pipe += n
++			}
++			pipe += n * rxt
++			start = start.Add(seqnum.Size(n) * smss)
++			continue
++		}
++		// start lies within first. Pieces ending inside it are SACKed.
++		if end.LessThanEq(first.End) {
++			return pipe
++		}
++		k := seqnum.Size(uint64(start.Size(first.End)) / uint64(smss))
++		start = start.Add(k * smss)
++		if start == first.End {
++			continue
++		}
++		// This piece straddles the end of first.
++		piece := header.SACKBlock{Start: start, End: start.Add(smss)}
++		if end.LessThan(piece.End) {
++			piece.End = end
++		}
++		if _, lost := s.classify(piece); !lost {
++			pipe++
++		}
++		pipe += rxt
++		start = piece.End
++	}
++	return pipe
++}
 diff --git a/pkg/tcpip/transport/tcp/segment.go b/pkg/tcpip/transport/tcp/segment.go
-index dee7cbd905c30f5c8c909da9148a59872aa8b564..a35056377b0b79150b1a7d8eaeca1e8188dd7e76 100644
+index dee7cbd905c30f5c8c909da9148a59872aa8b564..2dff5c39e4de0a45da07f4ff21e2feaec41d14de 100644
 --- a/pkg/tcpip/transport/tcp/segment.go
 +++ b/pkg/tcpip/transport/tcp/segment.go
 @@ -53,6 +53,13 @@ var segmentPool = sync.Pool{
@@ -4109,7 +4902,21 @@ index dee7cbd905c30f5c8c909da9148a59872aa8b564..a35056377b0b79150b1a7d8eaeca1e81
  
  	// acked indicates if the segment has already been SACKed.
  	acked bool
-@@ -147,6 +153,7 @@ func newOutgoingSegment(id stack.TransportEndpointID, clock tcpip.Clock, buf buf
+@@ -90,6 +96,13 @@ type segment struct {
+ 
+ 	// lost indicates if the segment is marked as lost by RACK.
+ 	lost bool
++
++	// queued is true while the segment is in the sender's write list.
++	// sent and lost list links; see protectedWriteList.
++	queued             bool     `state:"nosave"`
++	inSent, inLost     bool     `state:"nosave"`
++	sentPrev, sentNext *segment `state:"nosave"`
++	lostPrev, lostNext *segment `state:"nosave"`
+ }
+ 
+ func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *stack.PacketBuffer) (*segment, error) {
+@@ -147,6 +160,7 @@ func newOutgoingSegment(id stack.TransportEndpointID, clock tcpip.Clock, buf buf
  		Payload: buf,
  		Mark:    mark,
  	})
@@ -4117,7 +4924,7 @@ index dee7cbd905c30f5c8c909da9148a59872aa8b564..a35056377b0b79150b1a7d8eaeca1e81
  	s.dataMemSize = s.pkt.MemSize()
  	return s
  }
-@@ -160,11 +167,13 @@ func (s *segment) clone() *segment {
+@@ -160,11 +174,13 @@ func (s *segment) clone() *segment {
  	t.window = s.window
  	t.rcvdTime = s.rcvdTime
  	t.xmitTime = s.xmitTime
@@ -4131,7 +4938,7 @@ index dee7cbd905c30f5c8c909da9148a59872aa8b564..a35056377b0b79150b1a7d8eaeca1e81
  	return t
  }
  
-@@ -178,6 +187,8 @@ func newSegment() *segment {
+@@ -178,6 +194,8 @@ func newSegment() *segment {
  // merge merges data in oth and clears oth.
  func (s *segment) merge(oth *segment) {
  	s.pkt.Data().Merge(oth.pkt.Data())
@@ -4140,7 +4947,7 @@ index dee7cbd905c30f5c8c909da9148a59872aa8b564..a35056377b0b79150b1a7d8eaeca1e81
  	s.dataMemSize = s.pkt.MemSize()
  	oth.dataMemSize = oth.pkt.MemSize()
  }
-@@ -231,6 +242,9 @@ func (s *segment) logicalLen() seqnum.Size {
+@@ -231,6 +249,9 @@ func (s *segment) logicalLen() seqnum.Size {
  
  // payloadSize is the size of s.data.
  func (s *segment) payloadSize() int {
@@ -4150,7 +4957,7 @@ index dee7cbd905c30f5c8c909da9148a59872aa8b564..a35056377b0b79150b1a7d8eaeca1e81
  	return s.pkt.Data().Size()
  }
  
-@@ -245,10 +259,21 @@ func (s *segment) sackBlock() header.SACKBlock {
+@@ -245,10 +266,21 @@ func (s *segment) sackBlock() header.SACKBlock {
  	return header.SACKBlock{Start: s.sequenceNumber, End: s.sequenceNumber.Add(s.logicalLen())}
  }
  
@@ -4175,10 +4982,10 @@ index dee7cbd905c30f5c8c909da9148a59872aa8b564..a35056377b0b79150b1a7d8eaeca1e81
  }
 diff --git a/pkg/tcpip/transport/tcp/segment_size_test.go b/pkg/tcpip/transport/tcp/segment_size_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..29c7b06e9e3841fba80e62e8605b72a21b1906fc
+index 0000000000000000000000000000000000000000..f6a0bf7ebcd254e9df89b4e7a5127e315019643b
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/segment_size_test.go
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,182 @@
 +package tcp
 +
 +import (
@@ -4235,7 +5042,6 @@ index 0000000000000000000000000000000000000000..29c7b06e9e3841fba80e62e8605b72a2
 +	base := seqnum.Value(0xfffffff0)
 +	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
 +	s.MaxPayloadSize = mss
-+	s.writeList.set = make(map[*segment]struct{})
 +	t.Cleanup(func() {
 +		for seg := s.writeList.Front(); seg != nil; seg = s.writeList.Front() {
 +			s.writeList.Remove(seg)
@@ -4255,8 +5061,7 @@ index 0000000000000000000000000000000000000000..29c7b06e9e3841fba80e62e8605b72a2
 +	s.FastRecovery.HighRxt = base - 1
 +	s.ep.scoreboard.Insert(first.sackBlock())
 +	s.ep.scoreboard.Insert(header.SACKBlock{Start: base.Add(6 * mss), End: s.SndNxt})
-+	var scratch [maxSACKBlocks]header.SACKBlock
-+	got, _, _ := s.NextSeg(first, s.ep.scoreboard.scan(scratch[:0]))
++	got, _, _ := s.NextSeg(first, s.ep.scoreboard.scan())
 +	if got != hole || got.payloadSize() != mss || first.Next() != hole || first.payloadSize() != 4*mss {
 +		t.Fatal("recovery split acknowledged data or selected the wrong retransmission")
 +	}
@@ -4279,7 +5084,7 @@ index 0000000000000000000000000000000000000000..29c7b06e9e3841fba80e62e8605b72a2
 +			s := &flows[i]
 +			start := seqnum.Value(j * mss)
 +			seg := &segment{sequenceNumber: start, flags: header.TCPFlagAck, txSizePlusOne: mss + 1}
-+			s.writeList.writeList.PushBack(seg)
++			s.writeList.PushBack(seg)
 +			if j%11 == 1 {
 +				s.ep.scoreboard.Insert(header.SACKBlock{Start: start, End: start.Add(9 * mss)})
 +			}
@@ -4303,7 +5108,6 @@ index 0000000000000000000000000000000000000000..29c7b06e9e3841fba80e62e8605b72a2
 +	s.SndCwnd = 4
 +	s.rc.init(s, base)
 +	s.cc = &bbrController{s: s}
-+	s.writeList.set = make(map[*segment]struct{})
 +	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)), 0)
 +	seg.flags = header.TCPFlagAck
 +	seg.sequenceNumber = base
@@ -4341,7 +5145,6 @@ index 0000000000000000000000000000000000000000..29c7b06e9e3841fba80e62e8605b72a2
 +	const mss = 1200
 +	base := seqnum.Value(0xffffff00)
 +	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
-+	s.writeList.set = make(map[*segment]struct{})
 +	s.SndNxt = base.Add(4 * mss)
 +	s.FastRecovery.HighRxt = base - 1
 +	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)), 0)
@@ -4357,8 +5160,7 @@ index 0000000000000000000000000000000000000000..29c7b06e9e3841fba80e62e8605b72a2
 +	// The only hole falls within the first MSS and crosses sequence zero.
 +	s.ep.scoreboard.Insert(header.SACKBlock{Start: base, End: base.Add(200)})
 +	s.ep.scoreboard.Insert(header.SACKBlock{Start: base.Add(700), End: s.SndNxt})
-+	var blocks [maxSACKBlocks]header.SACKBlock
-+	got, _, _ := s.NextSeg(seg, s.ep.scoreboard.scan(blocks[:0]))
++	got, _, _ := s.NextSeg(seg, s.ep.scoreboard.scan())
 +	if got == nil {
 +		t.Fatal("skipped a partially acknowledged segment with a known hole")
 +	}
@@ -4367,18 +5169,35 @@ index 0000000000000000000000000000000000000000..29c7b06e9e3841fba80e62e8605b72a2
 +	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/snd.go b/pkg/tcpip/transport/tcp/snd.go
-index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020dfc56d8e 100644
+index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed976f03a8 100644
 --- a/pkg/tcpip/transport/tcp/snd.go
 +++ b/pkg/tcpip/transport/tcp/snd.go
-@@ -17,7 +17,6 @@ package tcp
+@@ -17,7 +17,7 @@ package tcp
  import (
  	"fmt"
  	"math"
 -	"sort"
++	"slices"
  	"time"
  
  	"gvisor.dev/gvisor/pkg/buffer"
-@@ -180,6 +179,7 @@ type sender struct {
+@@ -129,6 +129,15 @@ type sender struct {
+ 	// the first segment that was retransmitted due to RTO expiration.
+ 	firstRetransmittedSegXmitTime tcpip.MonotonicTime
+ 
++	// staleAckedEnd is SndNxt when an RTO last cleared the scoreboard.
++	// Segments below it may keep their acked flag without SACK coverage.
++	staleAckedEnd seqnum.Value `state:"nosave"`
++
++	// sackRescan is set when a transmitted segment that is not marked
++	// acked may lie entirely within the scoreboard, e.g. after a split or
++	// a partial cumulative ACK. The next SACK walk then starts at the head.
++	sackRescan bool `state:"nosave"`
++
+ 	// zeroWindowProbing is set if the sender is currently probing
+ 	// for zero receive window.
+ 	zeroWindowProbing bool `state:"nosave"`
+@@ -180,6 +189,7 @@ type sender struct {
  
  	// reorderTimer is the timer used to retransmit the segments after RACK
  	// detects them as lost.
@@ -4386,7 +5205,228 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  	reorderTimer timer `state:"nosave"`
  
  	// probeTimer is used to schedule PTO for RACK TLP algorithm.
-@@ -312,6 +312,7 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
+@@ -207,10 +217,19 @@ type sender struct {
+ //
+ // TODO(b/339664055): Revert once bug is fixed.
+ //
++// Besides the sequence-ordered write list, it keeps two auxiliary lists of
++// the same segments so that per-ACK loss detection and recovery do not walk
++// the whole flight:
++//   - sent, in transmission order, holds every transmitted segment that is
++//     not SACKed. Its xmitTime never decreases from head to tail.
++//   - lost, in sequence order, holds every segment marked lost by RACK.
++//
+ // +stateify savable
+ type protectedWriteList struct {
+ 	writeList segmentList
+-	set       map[*segment]struct{}
++
++	sentHead, sentTail *segment `state:"nosave"`
++	lostHead, lostTail *segment `state:"nosave"`
+ }
+ 
+ // Front returns the front of the write list.
+@@ -225,29 +244,180 @@ func (wl *protectedWriteList) Back() *segment {
+ 
+ // Remove removes seg from the write list.
+ func (wl *protectedWriteList) Remove(seg *segment) {
+-	if _, ok := wl.set[seg]; !ok {
++	if !seg.queued {
+ 		panic("segment not found write list")
+ 	}
+ 	wl.writeList.Remove(seg)
+-	delete(wl.set, seg)
++	seg.queued = false
++	wl.removeSent(seg)
++	wl.removeLost(seg)
+ }
+ 
+ // PushBack pushes seg onto the back of the write list.
+ func (wl *protectedWriteList) PushBack(seg *segment) {
+-	if _, ok := wl.set[seg]; ok {
++	if seg.queued {
+ 		panic("segment already in write list")
+ 	}
+ 	wl.writeList.PushBack(seg)
+-	wl.set[seg] = struct{}{}
++	seg.queued = true
++	if seg.xmitCount != 0 {
++		// Only restored or test segments are queued after transmission.
++		wl.markSent(seg)
++	}
++	if seg.lost {
++		wl.insertLost(seg)
++	}
+ }
+ 
+-// InsertAfter inserts seg after before.
++// InsertAfter inserts seg after before. A segment split from a transmitted
++// one shares its transmission time and follows it in the sent list.
+ func (wl *protectedWriteList) InsertAfter(before, seg *segment) {
+-	if _, ok := wl.set[seg]; ok {
++	if seg.queued {
+ 		panic("segment already in write list")
+ 	}
+ 	wl.writeList.InsertAfter(before, seg)
+-	wl.set[seg] = struct{}{}
++	seg.queued = true
++	if before.inSent && seg.xmitCount != 0 {
++		seg.inSent = true
++		seg.sentPrev, seg.sentNext = before, before.sentNext
++		if before.sentNext != nil {
++			before.sentNext.sentPrev = seg
++		} else {
++			wl.sentTail = seg
++		}
++		before.sentNext = seg
++	}
++	if seg.lost {
++		wl.insertLost(seg)
++	}
++}
++
++// markSent moves a segment just transmitted to the tail of the sent list.
++func (wl *protectedWriteList) markSent(seg *segment) {
++	wl.removeSent(seg)
++	if !seg.queued {
++		return
++	}
++	seg.inSent = true
++	seg.sentPrev = wl.sentTail
++	if wl.sentTail != nil {
++		wl.sentTail.sentNext = seg
++	} else {
++		wl.sentHead = seg
++	}
++	wl.sentTail = seg
++}
++
++func (wl *protectedWriteList) removeSent(seg *segment) {
++	if !seg.inSent {
++		return
++	}
++	if seg.sentPrev != nil {
++		seg.sentPrev.sentNext = seg.sentNext
++	} else {
++		wl.sentHead = seg.sentNext
++	}
++	if seg.sentNext != nil {
++		seg.sentNext.sentPrev = seg.sentPrev
++	} else {
++		wl.sentTail = seg.sentPrev
++	}
++	seg.sentPrev, seg.sentNext, seg.inSent = nil, nil, false
++}
++
++// rebuildSent restores the sent list from the write list, ordered by
++// transmission time and then sequence. An RTO clears the scoreboard, after
++// which SACKed segments are candidates for loss detection again.
++func (wl *protectedWriteList) rebuildSent() {
++	for wl.sentHead != nil {
++		wl.removeSent(wl.sentHead)
++	}
++	var sent []*segment
++	for seg := wl.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
++		sent = append(sent, seg)
++	}
++	slices.SortStableFunc(sent, func(a, b *segment) int {
++		return cmpTime(a.xmitTime, b.xmitTime)
++	})
++	for _, seg := range sent {
++		seg.inSent = true
++		seg.sentPrev = wl.sentTail
++		if wl.sentTail != nil {
++			wl.sentTail.sentNext = seg
++		} else {
++			wl.sentHead = seg
++		}
++		wl.sentTail = seg
++	}
++}
++
++func cmpTime(a, b tcpip.MonotonicTime) int {
++	switch {
++	case a.Before(b):
++		return -1
++	case b.Before(a):
++		return 1
++	}
++	return 0
++}
++
++// setLost updates the RACK loss mark of a queued segment.
++func (wl *protectedWriteList) setLost(seg *segment, lost bool) {
++	if seg.lost == lost {
++		return
++	}
++	seg.lost = lost
++	if !seg.queued {
++		return
++	}
++	if lost {
++		wl.insertLost(seg)
++	} else {
++		wl.removeLost(seg)
++	}
++}
++
++// insertLost places seg in sequence order. New marks usually belong at or
++// near the tail.
++func (wl *protectedWriteList) insertLost(seg *segment) {
++	if seg.inLost {
++		return
++	}
++	prev := wl.lostTail
++	for prev != nil && seg.sequenceNumber.LessThan(prev.sequenceNumber) {
++		prev = prev.lostPrev
++	}
++	seg.inLost = true
++	seg.lostPrev = prev
++	if prev != nil {
++		seg.lostNext = prev.lostNext
++		prev.lostNext = seg
++	} else {
++		seg.lostNext = wl.lostHead
++		wl.lostHead = seg
++	}
++	if seg.lostNext != nil {
++		seg.lostNext.lostPrev = seg
++	} else {
++		wl.lostTail = seg
++	}
++}
++
++func (wl *protectedWriteList) removeLost(seg *segment) {
++	if !seg.inLost {
++		return
++	}
++	if seg.lostPrev != nil {
++		seg.lostPrev.lostNext = seg.lostNext
++	} else {
++		wl.lostHead = seg.lostNext
++	}
++	if seg.lostNext != nil {
++		seg.lostNext.lostPrev = seg.lostPrev
++	} else {
++		wl.lostTail = seg.lostPrev
++	}
++	seg.lostPrev, seg.lostNext, seg.inLost = nil, nil, false
+ }
+ 
+ // rtt is a synchronization wrapper used to appease stateify. See the comment
+@@ -291,10 +461,8 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
+ 			RTO: 1 * time.Second,
+ 		},
+ 		smallSegmentEnd: iss + 1,
++		staleAckedEnd:   iss,
+ 		gso:             ep.gso.Type != stack.GSONone,
+-		writeList: protectedWriteList{
+-			set: make(map[*segment]struct{}),
+-		},
+ 	}
+ 
+ 	if ep.snd.gso {
+@@ -312,6 +480,7 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
  	}
  
  	ep.snd.resendTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.retransmitTimerExpired))
@@ -4394,7 +5434,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  	ep.snd.reorderTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.rc.reorderTimerExpired))
  	ep.snd.probeTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.probeTimerExpired))
  	ep.snd.corkTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.corkTimerExpired))
-@@ -352,6 +353,10 @@ func (s *sender) initCongestionControl(congestionControlName tcpip.CongestionCon
+@@ -352,6 +521,10 @@ func (s *sender) initCongestionControl(congestionControlName tcpip.CongestionCon
  	s.Ssthresh = InitialSsthresh
  
  	switch congestionControlName {
@@ -4405,19 +5445,21 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  	case ccCubic:
  		return newCubicCC(s)
  	case ccReno:
-@@ -674,7 +679,10 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
+@@ -674,7 +847,12 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
  	// NOTE: We take the stricter interpretation and just expunge all
  	// information as we lack more rigorous checks to validate if the SACK
  	// information is usable after an RTO.
 -	s.ep.scoreboard.Reset()
 +	s.resetSACKAfterRTO()
++	s.staleAckedEnd = s.SndNxt
++	s.writeList.rebuildSent()
 +	if b, ok := s.cc.(*brutalController); ok {
 +		b.sackCredit = 0
 +	}
  	s.updateWriteNext(s.writeList.Front())
  
  	// RFC 1122 4.2.2.17: Start sending zero window probes when we still see a
-@@ -723,7 +731,9 @@ func (s *sender) splitSeg(seg *segment, size int) {
+@@ -723,9 +901,18 @@ func (s *sender) splitSeg(seg *segment, size int) {
  	}
  	// Split this segment up.
  	nSeg := seg.clone()
@@ -4427,8 +5469,17 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
 +	nSeg.TrimFront(seqnum.Size(size))
  	nSeg.sequenceNumber.UpdateForward(seqnum.Size(size))
  	s.writeList.InsertAfter(seg, nSeg)
++	if seg.xmitCount != 0 && !seg.acked && !s.sackRescan && s.ep.scoreboard != nil {
++		board := s.ep.scoreboard
++		first := header.SACKBlock{Start: seg.sequenceNumber, End: nSeg.sequenceNumber}
++		if board.IsSACKED(first) || board.IsSACKED(nSeg.sackBlock()) {
++			s.sackRescan = true
++		}
++	}
  
-@@ -737,9 +747,10 @@ func (s *sender) splitSeg(seg *segment, size int) {
+ 	// The segment being split does not carry PUSH flag because it is
+ 	// followed by the newly split segment.
+@@ -737,9 +924,10 @@ func (s *sender) splitSeg(seg *segment, size int) {
  	// ref: net/ipv4/tcp_output.c::tcp_write_xmit(), tcp_mss_split_point()
  	// ref: net/ipv4/tcp_output.c::tcp_write_wakeup(), tcp_snd_wnd_test()
  	if seg.payloadSize() > s.MaxPayloadSize {
@@ -4440,7 +5491,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  }
  
  // NextSeg implements the RFC6675 NextSeg() operation.
-@@ -754,7 +765,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
+@@ -754,7 +942,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
  // described by Step 4) of the NextSeg algorithm.
  //
  // +checklocks:s.ep.mu
@@ -4449,7 +5500,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  	var s3 *segment
  	var s4 *segment
  	// Step 1.
-@@ -768,63 +779,60 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
+@@ -768,63 +956,60 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
  			break
  		}
  		segSeq := seg.sequenceNumber
@@ -4559,7 +5610,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  			}
  		}
  	}
-@@ -860,6 +868,21 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
+@@ -860,6 +1045,21 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
  func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (sent bool) {
  	// We abuse the flags field to determine if we have already
  	// assigned a sequence number to this segment.
@@ -4581,7 +5632,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  	newData := !s.isAssignedSequenceNumber(seg)
  	if newData {
  		// Merge segments if allowed.
-@@ -997,6 +1020,14 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
+@@ -997,6 +1197,14 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
  			available = s.MaxPayloadSize
  		}
  
@@ -4596,7 +5647,16 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  		if newData {
  			seg.flags = header.TCPFlagAck | header.TCPFlagPsh
  		}
-@@ -1121,6 +1152,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
+@@ -1017,7 +1225,7 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
+ 	// TODO(b/379932042): Below is the only place we update SND.NXT besides
+ 	// initialization. It's possible that we're increasing SND.NXT by
+ 	// trying to write a segment that isn't in the write list.
+-	if _, ok := s.writeList.set[seg]; !ok {
++	if !seg.queued {
+ 		panic("attempted to send segment not in write list")
+ 	}
+ 
+@@ -1121,6 +1329,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
  // +checklocksexclude:s.rtt.rttMutex
  func (s *sender) sendData() {
  	limit := s.MaxPayloadSize
@@ -4604,7 +5664,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  	if s.gso {
  		limit = int(s.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
  	}
-@@ -1130,9 +1162,14 @@ func (s *sender) sendData() {
+@@ -1130,9 +1339,14 @@ func (s *sender) sendData() {
  	// "A TCP SHOULD set cwnd to no more than RW before beginning
  	// transmission if the TCP has not sent data in the interval exceeding
  	// the retrasmission timeout."
@@ -4622,7 +5682,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  			s.cc.HandleWindowRestart()
  		}
  	}
-@@ -1150,7 +1187,15 @@ func (s *sender) sendData() {
+@@ -1150,7 +1364,15 @@ func (s *sender) sendData() {
  			s.updateWriteNext(seg.Next())
  			continue
  		}
@@ -4639,60 +5699,147 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  			break
  		}
  		dataSent = true
-@@ -1227,12 +1272,23 @@ func (s *sender) SetPipe() {
+@@ -1227,48 +1449,99 @@ func (s *sender) SetPipe() {
  	if !s.ep.SACKPermitted || !s.FastRecovery.Active {
  		return
  	}
-+	// Both the write list and scoreboard are ordered by sequence number.
-+	// Snapshot the bounded scoreboard once and consume it in one pass.
-+	var blocks [maxSACKBlocks]header.SACKBlock
-+	scan := s.ep.scoreboard.scan(blocks[:0])
++	// SetPipe():
++	//
++	// After initializing pipe to zero, the following steps are
++	// taken for each octet 'S1' in the sequence space between
++	// HighACK and HighData that has not been SACKed:
++	//
++	//    (a) If IsLost(S1) returns false, Pipe is incremened by 1.
++	//    (b) If S1 <= HighRxt, Pipe is incremented by 1.
++	//
++	// NOTE: pipe is kept in packets rather than bytes. With GSO a
++	// segment can be much larger than SMSS, so it is checked in SMSS
++	// sized pieces, and the whole piece counts once.
++	//
++	// Both terms are confined to the ends of the flight: (b) to the
++	// segments at or below HighRxt, which follow SND.UNA, and (a) to the
++	// pieces with few SACKed bytes above them. The lost pieces in between
++	// contribute nothing, so they are not visited.
++	board := s.ep.scoreboard
++	smss := seqnum.Size(board.SMSS())
++	// A SACKed segment lies within the scoreboard, so none of its
++	// packets count. After an RTO cleared the scoreboard, the flag
++	// no longer implies that until the old flight is acknowledged.
++	skipAcked := !s.SndUna.LessThan(s.staleAckedEnd)
++	counted := func(seg *segment) bool {
++		return seg.sequenceNumber.LessThan(s.SndNxt) && !(seg.acked && skipAcked)
++	}
++	scan := board.scan()
  	pipe := 0
- 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
+-	smss := seqnum.Size(s.ep.scoreboard.SMSS())
 -	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
-+	for s1 := s.writeList.Front(); s1 != nil && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
-+		size := s1.payloadSize()
+-		// With GSO each segment can be much larger than SMSS. So check the segment
+-		// in SMSS sized ranges.
+-		segEnd := s1.sequenceNumber.Add(seqnum.Size(s1.payloadSize()))
+-		for startSeq := s1.sequenceNumber; startSeq.LessThan(segEnd); startSeq = startSeq.Add(smss) {
+-			endSeq := startSeq.Add(smss)
+-			if segEnd.LessThan(endSeq) {
+-				endSeq = segEnd
++	seg := s.writeList.Front()
++	for ; seg != nil && s.isAssignedSequenceNumber(seg); seg = seg.Next() {
++		size := seg.payloadSize()
 +		if size == 0 {
++			s.Outstanding = pipe
++			return
++		}
++		if s.FastRecovery.HighRxt.LessThan(seg.sequenceNumber) && skipAcked {
 +			break
 +		}
-+		if !s1.sequenceNumber.LessThan(s.SndNxt) {
++		if counted(seg) {
++			rxt := 0
++			if seg.sequenceNumber.LessThanEq(s.FastRecovery.HighRxt) {
++				rxt = 1
+ 			}
+-			sb := header.SACKBlock{Start: startSeq, End: endSeq}
+-			// SetPipe():
+-			//
+-			// After initializing pipe to zero, the following steps are
+-			// taken for each octet 'S1' in the sequence space between
+-			// HighACK and HighData that has not been SACKed:
+-			if !s1.sequenceNumber.LessThan(s.SndNxt) {
++			pipe += scan.pipePieces(seg.sequenceNumber, seg.sequenceNumber.Add(seqnum.Size(size)), smss, rxt)
++		}
++	}
++	if seg == nil || !s.isAssignedSequenceNumber(seg) {
++		s.Outstanding = pipe
++		return
++	}
++	last := s.lastSent()
++	if last == nil {
++		// After an RTO rewound writeNext, count the rest in order.
++		for ; seg != nil && s.isAssignedSequenceNumber(seg); seg = seg.Next() {
++			size := seg.payloadSize()
++			if size == 0 {
+ 				break
+ 			}
+-			if s.ep.scoreboard.IsSACKED(sb) {
+-				continue
+-			}
+-
+-			// SetPipe():
+-			//
+-			//    (a) If IsLost(S1) returns false, Pipe is incremened by 1.
+-			//
+-			// NOTE: here we mark the whole segment as lost. We do not try
+-			// and test every byte in our write buffer as we maintain our
+-			// pipe in terms of outstanding packets and not bytes.
+-			if !s.ep.scoreboard.IsRangeLost(sb) {
+-				pipe++
+-			}
+-			// SetPipe():
+-			//    (b) If S1 <= HighRxt, Pipe is incremented by 1.
+-			if s1.sequenceNumber.LessThanEq(s.FastRecovery.HighRxt) {
+-				pipe++
++			if counted(seg) {
++				pipe += scan.pipePieces(seg.sequenceNumber, seg.sequenceNumber.Add(seqnum.Size(size)), smss, 0)
+ 			}
+ 		}
++		s.Outstanding = pipe
++		return
++	}
++	// The rest lies above HighRxt. Walk down from the last segment sent
++	// until every piece left is lost.
++	bound, bounded := board.lossBound()
++	ranges := board.ranges
++	k, above := len(ranges), seqnum.Size(0)
++	high := 0
++	for cur := last; cur != nil && cur != seg.Prev(); cur = cur.Prev() {
++		size := cur.payloadSize()
++		if size == 0 {
++			// The forward definition stops at the first empty segment.
++			high = 0
 +			continue
 +		}
- 		// With GSO each segment can be much larger than SMSS. So check the segment
- 		// in SMSS sized ranges.
--		segEnd := s1.sequenceNumber.Add(seqnum.Size(s1.payloadSize()))
-+		segEnd := s1.sequenceNumber.Add(seqnum.Size(size))
- 		for startSeq := s1.sequenceNumber; startSeq.LessThan(segEnd); startSeq = startSeq.Add(smss) {
- 			endSeq := startSeq.Add(smss)
- 			if segEnd.LessThan(endSeq) {
-@@ -1244,10 +1300,8 @@ func (s *sender) SetPipe() {
- 			// After initializing pipe to zero, the following steps are
- 			// taken for each octet 'S1' in the sequence space between
- 			// HighACK and HighData that has not been SACKed:
--			if !s1.sequenceNumber.LessThan(s.SndNxt) {
--				break
--			}
--			if s.ep.scoreboard.IsSACKED(sb) {
-+			sacked, lost := scan.classify(sb)
-+			if sacked {
- 				continue
- 			}
++		end := cur.sequenceNumber.Add(seqnum.Size(size))
++		if bounded && end.LessThanEq(bound) {
++			break
++		}
++		if !counted(cur) {
++			continue
++		}
++		for k > 0 && cur.sequenceNumber.LessThan(ranges[k-1].End) {
++			k--
++			above += ranges[k].Start.Size(ranges[k].End)
++		}
++		from := sackScan{remaining: ranges[k:], bytes: above, threshold: scan.threshold}
++		high += from.pipePieces(cur.sequenceNumber, end, smss, 0)
+ 	}
+-	s.Outstanding = pipe
++	s.Outstanding = pipe + high
+ }
  
-@@ -1258,7 +1312,7 @@ func (s *sender) SetPipe() {
- 			// NOTE: here we mark the whole segment as lost. We do not try
- 			// and test every byte in our write buffer as we maintain our
- 			// pipe in terms of outstanding packets and not bytes.
--			if !s.ep.scoreboard.IsRangeLost(sb) {
-+			if !lost {
- 				pipe++
- 			}
- 			// SetPipe():
-@@ -1370,14 +1424,15 @@ func (s *sender) isDupAck(seg *segment) bool {
+ // shouldEnterRecovery returns true if the sender should enter fast recovery
+@@ -1370,14 +1643,15 @@ func (s *sender) isDupAck(seg *segment) bool {
  // steps 2 and 3.
  //
  // +checklocks:s.ep.mu
 -func (s *sender) walkSACK(rcvdSeg *segment) bool {
-+func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot) bool {
++func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot, low seqnum.Value, haveLow bool) bool {
  	s.rc.setDSACKSeen(false)
  
  	// Look for DSACK block.
@@ -4706,7 +5853,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  		dsackBlock := rcvdSeg.parsedOptions.SACKBlocks[0]
  		numDSACK := uint64(dsackBlock.End-dsackBlock.Start) / uint64(s.MaxPayloadSize)
  		// numDSACK can be zero when DSACK is sent for subsegments.
-@@ -1385,39 +1440,71 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
+@@ -1385,39 +1659,98 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
  			numDSACK = 1
  		}
  		s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(numDSACK)
@@ -4746,9 +5893,22 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
 +	// The scoreboard contains the validated union of the peer's SACK ranges.
 +	// Scan both lists in sequence order. A SACK covering just the first
 +	// packets in a GSO segment must not acknowledge the entire segment.
-+	var blocks [maxSACKBlocks]header.SACKBlock
-+	scan := s.ep.scoreboard.scan(blocks[:0])
-+	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0 && len(scan.remaining) != 0; seg = seg.Next() {
++	//
++	// Only a range that grew on this ACK can newly cover a segment, so the
++	// walk starts at the first segment ending above the lowest such range.
++	// Ranges usually grow at the top of the flight; find that segment by
++	// stepping back from the last one sent.
++	start := s.writeList.Front()
++	if s.sackRescan || !haveLow {
++		s.sackRescan = false
++	} else if last := s.lastSent(); last != nil {
++		start = last
++		for prev := start.Prev(); prev != nil && low.LessThan(prev.sequenceNumber.Add(prev.logicalLen())); prev = prev.Prev() {
++			start = prev
++		}
++	}
++	scan := s.ep.scoreboard.scan()
++	for seg := start; seg != nil && seg.xmitCount != 0 && len(scan.remaining) != 0; seg = seg.Next() {
 +		if seg.acked {
 +			continue
 +		}
@@ -4756,6 +5916,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
 +			s.rc.update(seg, rcvdSeg)
 +			s.rc.detectReorder(seg)
 +			seg.acked = true
++			s.writeList.removeSent(seg)
 +			if best != nil {
 +				best.consider(seg)
  			}
@@ -4766,6 +5927,18 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  	return hasDSACK
  }
  
++// lastSent returns the last transmitted segment in the write list.
++func (s *sender) lastSent() *segment {
++	if s.writeNext != nil && s.writeNext.xmitCount == 0 {
++		return s.writeNext.Prev()
++	}
++	if s.writeNext != nil {
++		// After an RTO, writeNext rewinds to data already sent once.
++		return nil
++	}
++	return s.writeList.Back()
++}
++
 +// resetSACKAfterRTO drops all SACK evidence used for retransmission. BBR
 +// keeps the old ranges solely to recognize bytes it has already credited.
 +func (s *sender) resetSACKAfterRTO() {
@@ -4780,11 +5953,12 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
 +
 +// While BBR holds pre-timeout credit, record new delivery in both boards.
 +// Only the live board is used to decide what to retransmit.
-+func (s *sender) insertSACK(block header.SACKBlock) {
-+	s.ep.scoreboard.Insert(block)
++func (s *sender) insertSACK(block header.SACKBlock) (header.SACKBlock, bool) {
++	merged, ok := s.ep.scoreboard.Insert(block)
 +	if b, ok := s.cc.(*bbrController); ok && b.deliverySACK != nil {
 +		b.deliverySACK.Insert(block)
 +	}
++	return merged, ok
 +}
 +
 +func (s *sender) retireSACK() {
@@ -4800,7 +5974,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  // checkDSACK checks if a DSACK is reported.
  func checkDSACK(rcvdSeg *segment) bool {
  	n := len(rcvdSeg.parsedOptions.SACKBlocks)
-@@ -1559,6 +1646,7 @@ func (s *sender) inRecovery() bool {
+@@ -1559,6 +1892,7 @@ func (s *sender) inRecovery() bool {
  // +checklocksexclude:s.rtt.rttMutex
  func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  	bestRTT := unknownRTT
@@ -4808,7 +5982,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  
  	// Check if we can extract an RTT measurement from this ack. Measure against
  	// the ACK's ingress time (rcvdSeg.rcvdTime), not the current clock: if the
-@@ -1576,6 +1664,15 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1576,8 +1910,20 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		s.ep.updateRecentTimestamp(rcvdSeg.parsedOptions.TSVal, s.MaxSentAck, rcvdSeg.sequenceNumber)
  	}
  
@@ -4823,8 +5997,13 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
 +	}
  	// Insert SACKBlock information into our scoreboard.
  	hasDSACK := false
++	// sackLow is the lowest sequence in any range that grew on this ACK.
++	var sackLow seqnum.Value
++	haveLow := false
  	if s.ep.SACKPermitted {
-@@ -1593,7 +1690,19 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+ 		for _, sb := range rcvdSeg.parsedOptions.SACKBlocks {
+ 			// Only insert the SACK block if the following holds
+@@ -1593,7 +1939,21 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  			// which have start/end before sndUna and are used to
  			// indicate spurious retransmissions.
  			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
@@ -4834,7 +6013,9 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
 +				if selectiveSample != nil && !rackEnabled {
 +					candidate = bbr.sampleSACK(sb)
 +				}
-+				s.insertSACK(sb)
++				if merged, ok := s.insertSACK(sb); ok && (!haveLow || merged.Start.LessThan(sackLow)) {
++					sackLow, haveLow = merged.Start, true
++				}
 +				if candidate.valid && bbr.deliveryBoard().IsSACKED(sb) &&
 +					(!selectiveSample.valid || selectiveSample.sent.Before(candidate.sent)) {
 +					*selectiveSample = candidate
@@ -4845,16 +6026,16 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  				rcvdSeg.hasNewSACKInfo = true
  			}
  		}
-@@ -1612,7 +1721,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1612,7 +1972,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		//		RACK.fack, then the corresponding packet has been
  		//		reordered and RACK.reord is set to TRUE.
  		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
 -			hasDSACK = s.walkSACK(rcvdSeg)
-+			hasDSACK = s.walkSACK(rcvdSeg, selectiveSample)
++			hasDSACK = s.walkSACK(rcvdSeg, selectiveSample, sackLow, haveLow)
  		}
  		s.SetPipe()
  	}
-@@ -1696,6 +1805,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1696,6 +2056,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		// Remove all acknowledged data from the write list.
  		acked := s.SndUna.Size(ack)
  		s.SndUna = ack
@@ -4863,7 +6044,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  		ackLeft := acked
  		originalOutstanding := s.Outstanding
  		for ackLeft > 0 {
-@@ -1709,11 +1820,22 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1709,11 +2071,25 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  			}
  
  			datalen := seg.logicalLen()
@@ -4881,13 +6062,16 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  				seg.TrimFront(ackLeft)
  				seg.sequenceNumber.UpdateForward(ackLeft)
 -				s.Outstanding -= prevCount - s.pCount(seg, s.MaxPayloadSize)
++				if s.ep.SACKPermitted && !seg.acked && seg.xmitCount != 0 && s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
++					s.sackRescan = true
++				}
 +				delta := prevCount - s.pCount(seg, s.MaxPayloadSize)
 +				ackedPackets += delta
 +				s.Outstanding -= delta
  				break
  			}
  
-@@ -1727,6 +1849,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1727,6 +2103,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  				s.rc.detectReorder(seg)
  			}
  
@@ -4897,7 +6081,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  			s.writeList.Remove(seg)
  
  			// If SACK is enabled then only reduce outstanding if
-@@ -1741,8 +1866,17 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1741,8 +2120,17 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  			ackLeft -= datalen
  		}
  
@@ -4916,7 +6100,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  
  		// Eifel compares the ACK's echo to the retransmission time (RFC 3522, section 3.2).
  		// Like Linux, treat a zero echo as unavailable for this comparison.
-@@ -1755,13 +1889,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1755,13 +2143,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		if !s.FastRecovery.Active {
  			s.cc.Update(originalOutstanding-s.Outstanding, bestRTT, rcvdSeg.rcvdTime)
  			if s.FastRecovery.Last.LessThan(s.SndUna) {
@@ -4932,7 +6116,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  				s.reorderTimer.disable()
  			}
  		}
-@@ -1789,6 +1923,16 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1789,6 +2177,16 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		}
  	}
  
@@ -4949,7 +6133,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  	if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
  		// Update RACK reorder window.
  		// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
-@@ -1813,6 +1957,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1813,6 +2211,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		}
  	}
  
@@ -4960,7 +6144,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  	// Now that we've popped all acknowledged data from the retransmit
  	// queue, retransmit if needed.
  	if s.FastRecovery.Active && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection == 0 {
-@@ -1847,10 +1995,35 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
+@@ -1847,10 +2249,36 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
  		}
  	}
  	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
@@ -4971,8 +6155,10 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
 +	// account a repair here once the payload has been handed to the link.
 +	repair := seg.xmitCount > 0 && !seg.lost
  	seg.xmitCount++
- 	seg.lost = false
+-	seg.lost = false
 -
++	s.writeList.setLost(seg, false)
++	s.writeList.markSent(seg)
  	err := s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber)
 +	if b, ok := s.cc.(*brutalController); ok {
 +		if err != nil {
@@ -4997,7 +6183,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  
  	if seg.payloadSize() != 0 {
  		switch {
-@@ -1858,12 +2031,17 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
+@@ -1858,12 +2286,17 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
  			if !s.resendTimer.enabled() {
  				s.resendTimer.enable(s.RTO)
  			}
@@ -5019,3 +6205,31 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..dc590b8d306c3bbdc5a837db33cce020
  		}
  	}
  
+diff --git a/pkg/tcpip/transport/tcp/tcp_state_autogen.go b/pkg/tcpip/transport/tcp/tcp_state_autogen.go
+index 9cd493d09c2916d5d6b07983c3f52423b79f31ce..a36ec51b13861224c58e46a6803c5d97304b2086 100644
+--- a/pkg/tcpip/transport/tcp/tcp_state_autogen.go
++++ b/pkg/tcpip/transport/tcp/tcp_state_autogen.go
+@@ -1169,7 +1169,6 @@ func (wl *protectedWriteList) StateTypeName() string {
+ func (wl *protectedWriteList) StateFields() []string {
+ 	return []string{
+ 		"writeList",
+-		"set",
+ 	}
+ }
+ 
+@@ -1179,7 +1178,6 @@ func (wl *protectedWriteList) beforeSave() {}
+ func (wl *protectedWriteList) StateSave(stateSinkObject state.Sink) {
+ 	wl.beforeSave()
+ 	stateSinkObject.Save(0, &wl.writeList)
+-	stateSinkObject.Save(1, &wl.set)
+ }
+ 
+ func (wl *protectedWriteList) afterLoad(context.Context) {}
+@@ -1187,7 +1185,6 @@ func (wl *protectedWriteList) afterLoad(context.Context) {}
+ // +checklocksignore
+ func (wl *protectedWriteList) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+ 	stateSourceObject.Load(0, &wl.writeList)
+-	stateSourceObject.Load(1, &wl.set)
+ }
+ 
+ func (r *rtt) StateTypeName() string {

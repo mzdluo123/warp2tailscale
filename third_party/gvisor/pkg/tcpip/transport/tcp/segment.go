@@ -96,6 +96,13 @@ type segment struct {
 
 	// lost indicates if the segment is marked as lost by RACK.
 	lost bool
+
+	// queued is true while the segment is in the sender's write list.
+	// sent and lost list links; see protectedWriteList.
+	queued             bool     `state:"nosave"`
+	inSent, inLost     bool     `state:"nosave"`
+	sentPrev, sentNext *segment `state:"nosave"`
+	lostPrev, lostNext *segment `state:"nosave"`
 }
 
 func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *stack.PacketBuffer) (*segment, error) {

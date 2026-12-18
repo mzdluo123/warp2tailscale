@@ -23,7 +23,6 @@ func TestBBRSampleSACKHintMatchesFullWalk(t *testing.T) {
 		rng := rand.New(rand.NewSource(seed))
 		base := seqnum.Value(0xffff0000 + uint32(rng.Intn(1<<16)))
 		s := &sender{ep: &Endpoint{stack: st, scoreboard: NewSACKScoreboard(mss, base)}}
-		s.writeList.set = make(map[*segment]struct{})
 		b := newBBR(s)
 		next := base
 		push := func() {

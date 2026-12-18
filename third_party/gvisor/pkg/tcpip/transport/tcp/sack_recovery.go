@@ -57,8 +57,7 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
 	}
 	// ACK processing holds the endpoint lock. All NextSeg calls for this ACK
 	// can use the same scoreboard snapshot, even when the hint moves back.
-	var blocks [maxSACKBlocks]header.SACKBlock
-	scan := snd.ep.scoreboard.scan(blocks[:0])
+	scan := snd.ep.scoreboard.scan()
 	nextSegHint := snd.writeList.Front()
 	for snd.Outstanding < snd.SndCwnd {
 		var nextSeg *segment

@@ -28,6 +28,16 @@ var exitBenchMiB = flag.Int64("exitbench-mib", 512, "bulk transfer in MiB")
 
 var exitBenchFlows = flag.Int("exitbench-flows", 1, "concurrent bulk TCP streams (1..32)")
 
+var exitBenchCC = flag.String("exitbench-cc", "bbr", "sender congestion control with -exitbench-send-mib: bbr or brutal")
+
+var exitBenchBrutalMbps = flag.Float64("exitbench-brutal-mbps", 80, "Brutal per-peer payload target in Mbit/s")
+
+var exitBenchRACK = flag.Bool("exitbench-rack", false, "enable RACK loss detection on the sender")
+
+// A receive window below the path's bandwidth-delay product caps the
+// in-flight data and hides sender costs that grow with it.
+var exitBenchRecvMiB = flag.Int("exitbench-recv-mib", 0, "receiver TCP buffer in MiB (0 uses stock tsnet)")
+
 // TestExitSingleCoreTransfer measures a pair of encrypted tsnet endpoints.
 // Pin the test binary with taskset to include all its threads in the CPU budget.
 func TestExitSingleCoreTransfer(t *testing.T) {
@@ -37,10 +47,18 @@ func TestExitSingleCoreTransfer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	control, _ := startControl(t)
-	server, addr, _ := startServer(t, ctx, control, "receiver")
+	server, addr, _ := startConfiguredServer(t, ctx, control, "receiver", func(s *Server) {
+		if *exitBenchRecvMiB > 0 {
+			s.ExitTCPCC = "cubic"
+			s.ExitTCPReceiveBuffer = *exitBenchRecvMiB << 20
+		}
+	})
 	client, _, _ := startConfiguredServer(t, ctx, control, "sender", func(s *Server) {
 		if *exitBenchSendMiB > 0 {
-			s.ExitTCPCC = "bbr"
+			s.ExitTCPCC = *exitBenchCC
+			s.ExitTCPRACK = *exitBenchRACK
+			s.ExitBrutalRate = int64(*exitBenchBrutalMbps * 125000)
+			s.ExitBrutalGain = 20
 			s.ExitBBRQuiet = true
 			s.ExitBBRInitialCwnd = 32
 			s.ExitBBRPacingBurst = 24

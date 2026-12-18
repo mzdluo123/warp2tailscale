@@ -229,7 +229,7 @@ func TestBBRReentryDiscardsOldSamples(t *testing.T) {
 	e := testConnectedSender(st, "bbr")
 	defer func() { e.setEndpointState(StateClose); e.Close() }()
 	seg := &segment{xmitCount: 1, delivery: deliverySnapshot{bytes: 1000000, valid: true}}
-	e.snd.writeList.writeList.PushBack(seg)
+	e.snd.writeList.PushBack(seg)
 	defer e.snd.writeList.writeList.Remove(seg)
 	for _, cc := range []string{"reno", "bbr"} {
 		if err := e.SetCongestionControl(cc); err != nil {

@@ -243,7 +243,7 @@ func TestBrutalDSACKForKnownCopy(t *testing.T) {
 			ack := &segment{ackNumber: base.Add(4096)}
 			ack.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: base.Add(tc.offset), End: base.Add(tc.offset + tc.size)}}
 			reports := b.dsackReports
-			if !ep.snd.walkSACK(ack, nil) || b.dsackReports != reports+1 || ep.snd.rc.DSACKSeen != tc.reordered {
+			if !ep.snd.walkSACK(ack, nil, 0, false) || b.dsackReports != reports+1 || ep.snd.rc.DSACKSeen != tc.reordered {
 				t.Fatalf("DSACK reports %d -> %d, RACK DSACKSeen=%t", reports, b.dsackReports, ep.snd.rc.DSACKSeen)
 			}
 		})

@@ -54,7 +54,6 @@ func TestNextSegSkipsAcknowledgedAggregate(t *testing.T) {
 	base := seqnum.Value(0xfffffff0)
 	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
 	s.MaxPayloadSize = mss
-	s.writeList.set = make(map[*segment]struct{})
 	t.Cleanup(func() {
 		for seg := s.writeList.Front(); seg != nil; seg = s.writeList.Front() {
 			s.writeList.Remove(seg)
@@ -74,8 +73,7 @@ func TestNextSegSkipsAcknowledgedAggregate(t *testing.T) {
 	s.FastRecovery.HighRxt = base - 1
 	s.ep.scoreboard.Insert(first.sackBlock())
 	s.ep.scoreboard.Insert(header.SACKBlock{Start: base.Add(6 * mss), End: s.SndNxt})
-	var scratch [maxSACKBlocks]header.SACKBlock
-	got, _, _ := s.NextSeg(first, s.ep.scoreboard.scan(scratch[:0]))
+	got, _, _ := s.NextSeg(first, s.ep.scoreboard.scan())
 	if got != hole || got.payloadSize() != mss || first.Next() != hole || first.payloadSize() != 4*mss {
 		t.Fatal("recovery split acknowledged data or selected the wrong retransmission")
 	}
@@ -98,7 +96,7 @@ func BenchmarkSetPipeActiveFlows(b *testing.B) {
 			s := &flows[i]
 			start := seqnum.Value(j * mss)
 			seg := &segment{sequenceNumber: start, flags: header.TCPFlagAck, txSizePlusOne: mss + 1}
-			s.writeList.writeList.PushBack(seg)
+			s.writeList.PushBack(seg)
 			if j%11 == 1 {
 				s.ep.scoreboard.Insert(header.SACKBlock{Start: start, End: start.Add(9 * mss)})
 			}
@@ -122,7 +120,6 @@ func TestRACKRepairOfPartiallySACKedAggregate(t *testing.T) {
 	s.SndCwnd = 4
 	s.rc.init(s, base)
 	s.cc = &bbrController{s: s}
-	s.writeList.set = make(map[*segment]struct{})
 	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)), 0)
 	seg.flags = header.TCPFlagAck
 	seg.sequenceNumber = base
@@ -160,7 +157,6 @@ func TestNextSegRepairsOnlyMissingBytes(t *testing.T) {
 	const mss = 1200
 	base := seqnum.Value(0xffffff00)
 	s := &sender{ep: &Endpoint{scoreboard: NewSACKScoreboard(mss, base)}}
-	s.writeList.set = make(map[*segment]struct{})
 	s.SndNxt = base.Add(4 * mss)
 	s.FastRecovery.HighRxt = base - 1
 	seg := newOutgoingSegment(stack.TransportEndpointID{}, faketime.NewManualClock(), buffer.MakeWithData(make([]byte, 4*mss)), 0)
@@ -176,8 +172,7 @@ func TestNextSegRepairsOnlyMissingBytes(t *testing.T) {
 	// The only hole falls within the first MSS and crosses sequence zero.
 	s.ep.scoreboard.Insert(header.SACKBlock{Start: base, End: base.Add(200)})
 	s.ep.scoreboard.Insert(header.SACKBlock{Start: base.Add(700), End: s.SndNxt})
-	var blocks [maxSACKBlocks]header.SACKBlock
-	got, _, _ := s.NextSeg(seg, s.ep.scoreboard.scan(blocks[:0]))
+	got, _, _ := s.NextSeg(seg, s.ep.scoreboard.scan())
 	if got == nil {
 		t.Fatal("skipped a partially acknowledged segment with a known hole")
 	}

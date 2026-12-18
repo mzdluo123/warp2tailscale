@@ -29,7 +29,7 @@ func TestRACKDisjointSACKBlocks(t *testing.T) {
 		seg.xmitCount = 1
 		seg.delivery = deliverySnapshot{bytes: uint64(i + 1), valid: true, sent: st.Clock().NowMonotonic().Add(time.Duration(i))}
 		seg.txSizePlusOne = mss + 1
-		s.writeList.writeList.PushBack(seg)
+		s.writeList.PushBack(seg)
 	}
 	segs[1].txSizePlusOne = 2*mss + 1
 	ack := &segment{ackNumber: base, hasNewSACKInfo: true}
@@ -41,12 +41,12 @@ func TestRACKDisjointSACKBlocks(t *testing.T) {
 		s.ep.scoreboard.Insert(sb)
 	}
 	var sample deliverySnapshot
-	s.walkSACK(ack, &sample)
+	s.walkSACK(ack, &sample, 0, false)
 	if !sample.valid || sample.bytes != segs[2].delivery.bytes {
 		t.Fatalf("did not use the latest fully delivered segment: %+v", sample)
 	}
 	sample = deliverySnapshot{}
-	s.walkSACK(ack, &sample)
+	s.walkSACK(ack, &sample, 0, false)
 	if sample.valid {
 		t.Fatal("duplicate SACK yielded another delivery sample")
 	}
@@ -68,7 +68,7 @@ func TestRACKLossOrderAtSameTransmitTime(t *testing.T) {
 		seg.sequenceNumber = base.Add(seqnum.Size(i * mss))
 		seg.txSizePlusOne = mss + 1
 		seg.xmitCount = 1
-		s.writeList.writeList.PushBack(seg)
+		s.writeList.PushBack(seg)
 	}
 	// The middle packet was delivered. Its two neighbours have the same
 	// transmission timestamp, but only the earlier one can be inferred lost.
@@ -200,7 +200,6 @@ func TestBBRSelectiveACKWithoutRACK(t *testing.T) {
 	s.RTO = time.Second
 	s.resendTimer.init(clock, func() {})
 	s.probeTimer.init(clock, func() {})
-	s.writeList.set = make(map[*segment]struct{})
 	for _, off := range []int{0, 1000} {
 		size := mss + off
 		seg := newOutgoingSegment(e.TransportEndpointInfo.ID, clock, buffer.MakeWithData(make([]byte, size)), 0)

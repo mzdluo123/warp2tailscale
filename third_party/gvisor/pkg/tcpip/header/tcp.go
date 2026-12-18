@@ -548,7 +548,7 @@ func ParseTCPOptions(b []byte) TCPOptions {
 				return opts
 			}
 			numBlocks := (sackOptionLen - 2) / 8
-			opts.SACKBlocks = []SACKBlock{}
+			opts.SACKBlocks = make([]SACKBlock, 0, numBlocks)
 			for j := 0; j < numBlocks; j++ {
 				start := binary.BigEndian.Uint32(b[i+2+j*8:])
 				end := binary.BigEndian.Uint32(b[i+2+j*8+4:])

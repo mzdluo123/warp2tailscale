@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 )
 
@@ -312,7 +311,7 @@ func (s *sender) detectTLPRecovery(ack seqnum.Value, rcvdSeg *segment) {
 	s.state = tcpip.Open
 	// This ACK can also report out-of-order data beyond the repaired hole.
 	// The scoreboard still includes blocks covered by the cumulative ACK.
-	if last, ok := s.ep.scoreboard.ranges.Max(); ok && ack.LessThan(last.End) {
+	if last, ok := s.ep.scoreboard.Last(); ok && ack.LessThan(last.End) {
 		s.state = tcpip.Disorder
 	}
 	s.ep.stack.Stats().TCP.TLPRecovery.Increment()
@@ -329,7 +328,7 @@ func (rc *rackControl) fragmentedFlight() bool {
 	if s.SackedOut < minRanges {
 		return false
 	}
-	ranges := s.ep.scoreboard.ranges.Len()
+	ranges := s.ep.scoreboard.Len()
 	return ranges >= minRanges && s.SackedOut <= ranges*maxPacketsPerRange
 }
 
@@ -527,7 +526,6 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 	}
 
 	var dataSent bool
-	var blocks [maxSACKBlocks]header.SACKBlock
 	var scan sackScan
 	// Iterate the writeList and retransmit the segments which are marked
 	// as lost by RACK.
@@ -544,7 +542,7 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 		// boundaries so the acknowledged prefix is skipped in one step
 		// and the unsent part of a repair stays marked for the next pass.
 		if scan.remaining == nil {
-			scan = snd.ep.scoreboard.scan(blocks[:0])
+			scan = snd.ep.scoreboard.scan()
 		}
 		size, covered := scan.prefix(seg.sackBlock())
 		if covered {

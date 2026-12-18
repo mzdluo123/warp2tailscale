@@ -15,8 +15,7 @@ func TestSACKScan(t *testing.T) {
 				s.Insert(header.SACKBlock{Start: base.Add(n), End: base.Add(n + 19)})
 			}
 			for _, length := range []seqnum.Size{1, 17, 48, 512} {
-				var scratch [maxSACKBlocks]header.SACKBlock
-				scan := s.scan(scratch[:0])
+				scan := s.scan()
 				for i := range 330 {
 					r := header.SACKBlock{Start: base.Add(seqnum.Size(i)), End: base.Add(seqnum.Size(i) + length)}
 					sacked, lost := scan.classify(r)
@@ -35,8 +34,7 @@ func TestSACKLargeMSS(t *testing.T) {
 	s := NewSACKScoreboard(40000, 0)
 	s.Insert(header.SACKBlock{Start: 40000, End: 56000})
 	hole := header.SACKBlock{Start: 0, End: 40000}
-	var scratch [maxSACKBlocks]header.SACKBlock
-	scan := s.scan(scratch[:0])
+	scan := s.scan()
 	if _, lost := scan.classify(hole); lost || s.IsRangeLost(hole) {
 		t.Fatal("declared loss below the byte threshold")
 	}
@@ -55,10 +53,9 @@ func BenchmarkSACKScan(b *testing.B) {
 		}
 		b.Run(name, func(b *testing.B) {
 			for b.Loop() {
-				var scratch [maxSACKBlocks]header.SACKBlock
 				var scan sackScan
 				if scanOnce {
-					scan = s.scan(scratch[:0])
+					scan = s.scan()
 				}
 				for i := range 1000 {
 					start := seqnum.Value(i * 1200)
@@ -107,8 +104,7 @@ func TestSACKPrefixAcrossWrap(t *testing.T) {
 	board := NewSACKScoreboard(16, base)
 	board.Insert(header.SACKBlock{Start: base.Add(5), End: base.Add(21)})
 	board.Insert(header.SACKBlock{Start: base.Add(28), End: base.Add(30)})
-	var blocks [maxSACKBlocks]header.SACKBlock
-	scan := board.scan(blocks[:0])
+	scan := board.scan()
 	for _, test := range []struct {
 		start, end, length seqnum.Size
 		covered            bool

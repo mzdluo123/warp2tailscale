@@ -200,6 +200,14 @@ func (s *httpSession) request(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return
 	}
+	// An upstream may answer before the transport has finished sending the
+	// request body. Without full duplex, writing the response headers closes
+	// the inbound body, the transport's body write fails and it tears down the
+	// upstream connection mid-response.
+	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+		http.Error(w, "full duplex unavailable", http.StatusInternalServerError)
+		return
+	}
 	var dst netip.AddrPort
 	if !s.Quiet {
 		r = r.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{

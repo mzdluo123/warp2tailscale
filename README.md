@@ -1,11 +1,11 @@
 # warp2tailscale
 
-一个单进程、零内核模块、不改宿主机路由的 **Tailscale 出口节点（Exit Node）+ 内置 HTTP/SOCKS5 代理**。它在进程内用 gVisor 用户态 TCP 栈接管客户端流量，提供针对高延迟/高丢包链路优化的 **BBR** 与 **TCP Brutal** 拥塞控制，并支持内置 **Cloudflare WARP（MASQUE）** 或宿主机直连两种出站方式。
+一个单进程、零内核模块、不改宿主机路由的 **Tailscale 出口节点（Exit Node）+ 内置 HTTP/SOCKS5 代理**。它在进程内用 gVisor 用户态 TCP 栈接管客户端流量，提供针对高延迟/高丢包链路优化的 **BBR** 与 **TCP Brutal** 拥塞控制。默认经宿主机网络**直接出站**，也可切换为内置 **Cloudflare WARP（MASQUE）** 出站。
 
 ```text
 Tailscale 客户端 ⇄ WireGuard ⇄ warp2tailscale (tsnet + gVisor BBR/Brutal + RACK)
-                                   ├─ egress: warp   ──► 内置 WARP (MASQUE HTTP/3) ──► 公网
-                                   └─ egress: direct ──► 宿主机网络直接出站 ─────────► 公网
+                                   ├─ egress: direct ──► 宿主机网络直接出站（默认）──► 公网
+                                   └─ egress: warp   ──► 内置 WARP (MASQUE HTTP/3) ──► 公网
                                    └─ proxy: :1080   ──► Tailnet 内单端口 HTTP/SOCKS5 代理
 ```
 
@@ -35,11 +35,28 @@ Tailscale 客户端 ⇄ WireGuard ⇄ warp2tailscale (tsnet + gVisor BBR/Brutal 
 
 ## 快速开始
 
+### 一键安装（推荐）
+
+在 Linux（amd64 / arm64，systemd）VPS 上以 root 运行，脚本会下载最新 Release 并校验 SHA256，生成直连模式配置，安装 systemd 服务并完成 Tailnet 登录：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mzdluo123/warp2tailscale/main/scripts/install.sh \
+  | sudo bash -s -- --hostname my-exit --authkey tskey-auth-xxxx
+```
+
+- 省略 `--authkey` 时脚本会在终端提示输入；登录成功后 Auth Key 会从磁盘删除，设备身份保存在 `/var/lib/warp2tailscale`。
+- 重复运行即升级：只替换二进制并重启，保留已有配置和设备身份；`--version v0.2.0` 安装指定版本。v0.2.0 调整了配置结构，从 v0.1.0 升级时脚本会拒绝旧配置，请按 [config.example.yaml](config.example.yaml) 迁移或删除后重新生成。
+- 默认对 Exit Node 和代理流量使用 Brutal，单设备 80 Mbps：`--brutal-mbps N` 修改速率，`--cc bbr` 改用 BBR。
+- 默认开启 Tailnet 内 `:1080` 代理，`--no-proxy` 关闭；`--egress warp --usque ./usque` 改用 WARP 出站（需先获取 `usque`，见下文）。
+- 完整参数见 `install.sh --help`。安装后在 Tailscale 管理后台批准 Exit Node 权限即可使用（见[第 4 步](#第-4-步在客户端使用)）。
+
+需要手动部署时，按以下步骤操作。
+
 ### 第 1 步：获取程序
 
 #### 方式 A：直接下载预编译版本（推荐）
 
-前往 [Releases](https://github.com/mzdluo123/warp2tailscale/releases) 下载对应架构的 `exitnode`（`linux-amd64` / `linux-arm64`）；仅在使用可选的 WARP 模式时，才需要同时下载同架构的 `usque` 用于首次注册。
+前往 [Releases](https://github.com/mzdluo123/warp2tailscale/releases) 下载对应架构的 `exitnode`（`linux-amd64` / `linux-arm64`）。如果使用 WARP 模式，还需要按方式 B 构建 `usque` 用于首次注册。
 
 ```bash
 chmod +x exitnode
@@ -71,26 +88,22 @@ install -d -m 700 state/tsnet state/warp
 
 #### 方案 1：宿主机直连模式（`direct`，默认推荐）
 
-不需要注册 WARP，适合 VPS 本身网络和出口 IP 已经可用的情况。注意务必显式写上 `egress.mode: direct`（省略时程序按 `warp` 处理）：
+不需要注册 WARP，出口 IP 即 VPS 公网 IP。`egress` 段可省略：
 
 ```yaml
-logging:
-  quiet_flows: true
-runtime:
-  max_procs: 1
-  udp_gso: true
 tailscale:
-  port: 0
   hostname: my-exit
+  port: 0
   state_dir: ./state/tsnet
 egress:
   mode: direct
 congestion:
-  type: bbr
-  bbrProfile: standard
+  type: brutal
+  bbr:
+    profile: standard
   brutal:
-    server_upload_mbps: 1000
-    client_download_mbps: 100
+    server_upload_mbps: 1000  # 整台 VPS 上行
+    client_download_mbps: 80  # 单台设备下行
 tcp:
   rack_loss_detection: true
   send_buffer_bytes: 16777216
@@ -99,34 +112,34 @@ policy:
   udp: all
   block_quic_443: true
   icmp: true
-  ipv4: true
-  ipv6: true
 proxy:
   enabled: true
   listen: ":1080"
+  congestion: brutal  # 不带凭据的请求；速率默认取 client_download_mbps
   max_brutal_mbps: 1000
+logging:
+  quiet_flows: true
+runtime:
+  max_procs: 1
+  udp_gso: true
 ```
 
 #### 方案 2：Cloudflare WARP 模式（`warp`，可选）
 
-先用 `usque` 完成一次 WARP 注册（按提示接受 Cloudflare 条款）：
+适合 VPS 出口 IP 被风控或缺少 IPv6 的情况。先用 `usque` 完成一次 WARP 注册（按提示接受 Cloudflare 条款）：
 
 ```bash
 (umask 077 && ./usque -c state/warp/config.json register)
 chmod 600 state/warp/config.json
 ```
 
-然后在方案 1 的 `config.yaml` 中将 `egress.mode` 改为 `warp`，并加上 `warp` 配置段：
+然后在方案 1 的 `config.yaml` 中将 `egress.mode` 改为 `warp`，并加上 `egress.warp` 配置段：
 
 ```yaml
 egress:
   mode: warp
-warp:
-  config_path: ./state/warp/config.json
-  transport: masque-h3
-  mtu: 1280
-  reconnect_delay: 1s
-  fail_closed: true
+  warp:
+    config_path: ./state/warp/config.json
 ```
 
 ### 第 3 步：启动并加入 Tailnet
@@ -156,7 +169,7 @@ TS_AUTHKEY="$tskey" ./exitnode -config config.yaml
    同一个端口（默认 `:1080`）同时支持明文 HTTP（含 HTTP/1.1 Keep-Alive）、HTTP CONNECT 和 SOCKS5（含 UDP ASSOCIATE）：
 
    ```bash
-   # 默认免认证：使用 BBR
+   # 默认免认证：使用 proxy.congestion（未设置时为 BBR）
    curl --proxy http://my-exit:1080 https://example.com/
    curl --proxy socks5h://my-exit:1080 https://example.com/
 
@@ -167,7 +180,7 @@ TS_AUTHKEY="$tskey" ./exitnode -config config.yaml
 
 ### 生产环境常驻部署（systemd）
 
-仓库提供了开箱即用的 [deploy/warp2tailscale.service](deploy/warp2tailscale.service)：
+[一键安装脚本](scripts/install.sh) 会自动完成以下步骤；手动部署时可直接使用仓库提供的 [deploy/warp2tailscale.service](deploy/warp2tailscale.service)：
 
 - 二进制路径：`/opt/warp2tailscale/exitnode`
 - 配置文件：`/etc/warp2tailscale/config.yaml`
@@ -224,9 +237,9 @@ sudo install -m 600 -o warp2tailscale -g warp2tailscale state/warp/config.json /
 
 ### 拥塞控制与 Brutal 调速
 
-- **BBR 三档**（`congestion.bbrProfile`）：`conservative`（高丢包单流更稳）、`standard`（默认）、`aggressive`，参考 Hysteria 2 的增益参数并在用户态 gVisor 栈实现交付采样与间歇传输保活。
+- **BBR 三档**（`congestion.bbr.profile`）：`conservative`（高丢包单流更稳）、`standard`（默认）、`aggressive`，参考 Hysteria 2 的增益参数并在用户态 gVisor 栈实现交付采样与间歇传输保活。
 - **TCP Brutal**：
-  - 既可通过 `congestion.type: brutal` 对所有 Exit Node 流量生效，也可保持全局 `bbr`，仅在使用代理凭据 `speed:<速率>` 时按连接启用。
+  - 既可通过 `congestion.type: brutal` 对所有 Exit Node 流量生效，也可通过 `proxy.congestion: brutal` 让不带凭据的代理请求默认使用；代理凭据 `speed:<速率>` 总是按连接启用指定速率。
   - **按真实线路容量限速**：推荐设置 `congestion.brutal.server_upload_mbps`（整台 VPS 的总上行上限）和 `congestion.brutal.client_download_mbps`（单台设备的总下行上限）。发送端会自动计入 TCP/IP、WireGuard 封装和重传开销，同一设备多条连接共享预算，避免超发打爆线路。
   - **代理副本策略**（`proxy.brutal_copy_mode`）：支持 `none`（默认，1 发 1 重传）、`repair`（仅重传双发）、`redundant`（全程双发）。
 
@@ -234,21 +247,27 @@ sudo install -m 600 -o warp2tailscale -g warp2tailscale state/warp/config.json /
 
 | 配置项 | 说明 | 默认值 |
 |---|---|---|
-| `egress.mode` | 出站模式：`direct`（推荐）或 `warp`；未填写时按 `warp` 处理 | `warp` |
+| `egress.mode` | 出站模式：`direct` 或 `warp` | `direct` |
 | `congestion.type` | Exit Node 全局拥塞控制：`bbr` / `cubic` / `reno` / `brutal` | `bbr` |
-| `congestion.bbrProfile` | BBR 档位：`conservative` / `standard` / `aggressive` | `standard` |
+| `egress.warp.config_path` | WARP 凭据路径（仅 `warp` 模式） | — |
+| `egress.warp.receive_queue_datagrams` | WARP 入站数据报接收队列深度（32–65536，`0` 使用 1024） | `1024` |
+| `congestion.bbr.profile` | BBR 档位：`conservative` / `standard` / `aggressive` | `standard` |
+| `congestion.bbr.max_pacing_mbps` | 单个 TCP 发送端的 BBR 发送速率上限（Mbps），`0` 由 BBR 估算 | `0` |
 | `congestion.brutal.server_upload_mbps` | 本机所有 Brutal 下载共享的上行总上限（Mbps），`0` 不限 | `0` |
-| `congestion.brutal.client_download_mbps` | 单台设备所有 Brutal 下载共享的下行上限（Mbps），显式 `0` 关闭 | 见 [config.example.yaml](config.example.yaml) |
-| `congestion.brutal.cwnd_gain` | Brutal 窗口增益（0.5–8.0，步长 0.1） | `2.0` |
+| `congestion.brutal.client_download_mbps` | 单台设备所有 Brutal 下载共享的下行上限（Mbps），`0` 不限；也是 Exit Node 与代理默认的 Brutal 速率 | `0` |
+| `congestion.brutal.cwnd_gain` | Brutal 窗口增益（0.5–8.0，步长 0.1），Exit Node 与代理共用 | `2.0` |
 | `tcp.rack_loss_detection` | 客户端侧 TCP 启用 RACK 丢包检测（高抖动/丢包下大幅减少无效重传） | `true` |
 | `tcp.send_buffer_bytes` / `receive_buffer_bytes` | 每连接 TCP 缓冲（字节，4096–67108864；低内存 VPS 建议 16 MiB / 4 MiB） | `8388608` / `4194304` |
+| `tcp.client_send_buffer_bytes` | 仅覆盖 Tailscale 侧（客户端下载方向）的发送缓冲，`0` 继承 `send_buffer_bytes` | `0` |
 | `tcp.idle_timeout` | 中继 TCP 双向无数据空闲超时 | `1h` |
 | `policy.block_quic_443` | 拦截发往公网 UDP/443 的 QUIC，促使客户端回退 TCP | `true` |
-| `warp.receive_queue_datagrams` | WARP 入站数据报接收队列深度（32–65536，`0` 使用 1024） | `1024` |
 | `runtime.max_procs` | Go 逻辑处理器数（`0` 跟随宿主机/容器） | `1` |
 | `runtime.udp_gso` | 启用 WireGuard 和 MASQUE 的 UDP GSO 分段卸载 | `true` |
 | `proxy.enabled` / `proxy.listen` | 启用 Tailnet 内单端口 HTTP/SOCKS5 代理 | `false` / `:1080` |
+| `proxy.congestion` | 未携带 `speed:<速率>` 凭据的代理请求所用拥塞控制：`bbr` / `cubic` / `reno` / `brutal` | `bbr` |
+| `proxy.brutal_mbps` | `proxy.congestion: brutal` 时的速率（Mbps），与 `speed:<速率>` 共享单设备预算；`0` 依次使用 `congestion.brutal.target_mbps_per_peer`、`client_download_mbps` | `0` |
 | `proxy.max_brutal_mbps` / `max_brutal_mbps_per_peer` | 代理单次申请与单设备总 Brutal 速率上限（Mbps） | 不限 |
+| `proxy.udp_idle_timeout` | SOCKS5 UDP ASSOCIATE 空闲超时 | `5m` |
 | `logging.quiet_flows` | 关闭逐流日志（排障时设为 `false` 可查看 BBR/Brutal 指标） | `true` |
 
 ---

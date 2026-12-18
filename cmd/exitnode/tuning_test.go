@@ -71,23 +71,26 @@ func TestRoutingAndPacingConfiguration(t *testing.T) {
 		set   func(*config)
 		valid bool
 	}{
-		{"default BBR profile", func(c *config) { c.Congestion.Profile = "" }, true},
-		{"conservative BBR profile", func(c *config) { c.Congestion.Profile = "Conservative" }, true},
-		{"aggressive BBR profile", func(c *config) { c.Congestion.Profile = "aggressive" }, true},
-		{"unknown BBR profile", func(c *config) { c.Congestion.Profile = "fast" }, false},
+		{"default BBR profile", func(c *config) { c.Congestion.BBR.Profile = "" }, true},
+		{"conservative BBR profile", func(c *config) { c.Congestion.BBR.Profile = "Conservative" }, true},
+		{"aggressive BBR profile", func(c *config) { c.Congestion.BBR.Profile = "aggressive" }, true},
+		{"unknown BBR profile", func(c *config) { c.Congestion.BBR.Profile = "fast" }, false},
 		{"legacy DNS only", func(c *config) { c.Policy.UDP = "dns-only"; c.Policy.ICMP = false }, true},
 		{"unknown UDP policy", func(c *config) { c.Policy.UDP = "other" }, false},
-		{"automatic runtime and queue", func(c *config) { c.Runtime.MaxProcs = 0; c.Warp.PacketQueue = 0 }, true},
-		{"client send buffer", func(c *config) { c.Tailscale.TCPSendBuffer = 196608 }, true},
-		{"undersized client send buffer", func(c *config) { c.Tailscale.TCPSendBuffer = 4095 }, false},
+		{"automatic runtime and queue", func(c *config) { c.Runtime.MaxProcs = 0; c.Egress.Mode = "warp"; c.Egress.Warp.PacketQueue = 0 }, true},
+		{"client send buffer", func(c *config) { c.TCP.ClientSend = 196608 }, true},
+		{"undersized client send buffer", func(c *config) { c.TCP.ClientSend = 4095 }, false},
 		{"negative procs", func(c *config) { c.Runtime.MaxProcs = -1 }, false},
-		{"oversized WARP queue", func(c *config) { c.Warp.PacketQueue = 257 }, false},
-		{"WARP receive queue", func(c *config) { c.Warp.ReceiveQueue = 4096 }, true},
-		{"short WARP receive queue", func(c *config) { c.Warp.ReceiveQueue = 31 }, false},
-		{"oversized WARP receive queue", func(c *config) { c.Warp.ReceiveQueue = 65537 }, false},
-		{"oversized pacing burst", func(c *config) { c.Congestion.PacingBurst = 33 }, false},
-		{"oversized burst window", func(c *config) { c.Congestion.BurstWindow = 11 * time.Millisecond }, false},
-		{"negative pacing rate", func(c *config) { c.Congestion.RateLimit = -1 }, false},
+		{"WARP without credentials path", func(c *config) { c.Egress.Mode = "warp"; c.Egress.Warp.ConfigPath = "" }, false},
+		{"oversized WARP queue", func(c *config) { c.Egress.Mode = "warp"; c.Egress.Warp.PacketQueue = 257 }, false},
+		{"WARP receive queue", func(c *config) { c.Egress.Mode = "warp"; c.Egress.Warp.ReceiveQueue = 4096 }, true},
+		{"short WARP receive queue", func(c *config) { c.Egress.Mode = "warp"; c.Egress.Warp.ReceiveQueue = 31 }, false},
+		{"oversized WARP receive queue", func(c *config) { c.Egress.Mode = "warp"; c.Egress.Warp.ReceiveQueue = 65537 }, false},
+		{"oversized pacing burst", func(c *config) { c.Congestion.BBR.PacingBurst = 33 }, false},
+		{"oversized burst window", func(c *config) { c.Congestion.BBR.BurstWindow = 11 * time.Millisecond }, false},
+		{"pacing rate", func(c *config) { c.Congestion.BBR.MaxPacing = 200 }, true},
+		{"undersized pacing rate", func(c *config) { c.Congestion.BBR.MaxPacing = 0.4 }, false},
+		{"negative pacing rate", func(c *config) { c.Congestion.BBR.MaxPacing = -1 }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := example
@@ -103,14 +106,14 @@ func TestHTTP3ReceiveRingConfig(t *testing.T) {
 	for _, tc := range []struct {
 		data string
 		want bool
-	}{{"warp: {}\n", false}, {"warp:\n  http3_receive_ring: false\n", false}, {"warp:\n  http3_receive_ring: true\n", true}} {
+	}{{"egress:\n  warp: {}\n", false}, {"egress:\n  warp:\n    http3_receive_ring: false\n", false}, {"egress:\n  warp:\n    http3_receive_ring: true\n", true}} {
 		path := filepath.Join(t.TempDir(), "config.yaml")
 		if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
 			t.Fatal(err)
 		}
 		cfg, err := load(path)
-		if err != nil || cfg.Warp.HTTP3ReceiveRing != tc.want {
-			t.Fatalf("load(%q): ring=%t, err=%v", tc.data, cfg.Warp.HTTP3ReceiveRing, err)
+		if err != nil || cfg.Egress.Warp.HTTP3ReceiveRing != tc.want {
+			t.Fatalf("load(%q): ring=%t, err=%v", tc.data, cfg.Egress.Warp.HTTP3ReceiveRing, err)
 		}
 	}
 }
@@ -121,7 +124,9 @@ func TestBrutalConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Congestion.Type = "brutal"
-	cfg.Congestion.Profile = ""
+	cfg.Congestion.BBR.Profile = ""
+	cfg.Congestion.Brutal.ServerUpload = 0
+	cfg.Congestion.Brutal.ClientDownload = 0
 	for _, tc := range []struct {
 		target, gain float64
 		valid        bool
@@ -168,10 +173,33 @@ func TestProxyConfiguration(t *testing.T) {
 		cfg := example
 		cfg.Proxy.Enabled = true
 		cfg.Proxy.Listen = tc.listen
+		cfg.Proxy.Congestion = "" // keep the default Brutal rate out of the ceiling checks
 		cfg.Proxy.MaxMbps = tc.limit
-		cfg.Proxy.IdleTimeout = tc.idle
+		cfg.Proxy.UDPIdleTimeout = tc.idle
 		if err := cfg.validate(); (err == nil) != tc.ok {
 			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+	for _, tc := range []struct {
+		cc                   string
+		mbps, download, want float64
+		ok                   bool
+	}{
+		{"", 0, 0, 0, true}, {"cubic", 0, 0, 0, true}, {"reno", 0, 0, 0, true},
+		{"bbr", 50, 0, 0, false}, {"vegas", 0, 0, 0, false},
+		{"brutal", 50, 80, 50, true}, {"brutal", 0, 80, 80, true},
+		{"brutal", 0, 0, 0, false}, {"brutal", 1001, 0, 0, false}, {"brutal", 0.4, 0, 0, false},
+	} {
+		cfg := example
+		cfg.Proxy.Enabled = true
+		cfg.Proxy.Congestion = tc.cc
+		cfg.Proxy.BrutalMbps = tc.mbps
+		cfg.Congestion.Brutal.ClientDownload = tc.download
+		if err := cfg.validate(); (err == nil) != tc.ok {
+			t.Errorf("%+v: %v", tc, err)
+		}
+		if tc.ok && tc.cc == "brutal" && cfg.proxyBrutalMbps() != tc.want {
+			t.Errorf("%+v: rate %g", tc, cfg.proxyBrutalMbps())
 		}
 	}
 }
@@ -181,40 +209,37 @@ func TestBrutalLineRates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Proxy.Enabled = true
-	cfg.Proxy.MaxMbps = 80
-	if up, down, _ := cfg.brutalRates(); up != 0 || down != 80 {
-		t.Fatal("proxy fallback", up, down)
-	}
-	cfg.Proxy.PeerMbps = 60
-	if _, down, _ := cfg.brutalRates(); down != 60 {
-		t.Fatal("peer fallback", down)
-	}
 	cfg.Congestion.Type = "brutal"
 	b := &cfg.Congestion.Brutal
 	b.ServerUpload = 1000
-	down := 80.0
-	b.ClientDownload = &down
+	b.ClientDownload = 80
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
 	}
-	if u, d, target := cfg.brutalRates(); u != 1000 || d != 80 || target != 80 {
-		t.Fatal(u, d, target)
+	if target := cfg.brutalTarget(); target != 80 {
+		t.Fatal("download target", target)
 	}
 	b.Target = 50
-	if _, _, target := cfg.brutalRates(); target != 50 {
+	if target := cfg.brutalTarget(); target != 50 {
 		t.Fatal(target)
 	}
-	down = 0
-	if _, d, _ := cfg.brutalRates(); d != 0 {
-		t.Fatal("explicit zero ignored")
+	b.Target, b.ClientDownload = 0, 0
+	if target := cfg.brutalTarget(); target != 1000 {
+		t.Fatal("upload target", target)
+	}
+	// Proxy ceilings are not line rates.
+	b.ServerUpload = 0
+	cfg.Proxy.Enabled = true
+	cfg.Proxy.MaxMbps = 80
+	if cfg.validate() == nil {
+		t.Fatal("proxy ceiling used as Brutal target")
 	}
 	for _, rate := range []float64{-1, 0.49, 1000001} {
-		down = rate
+		b.ClientDownload = rate
 		if cfg.validate() == nil {
 			t.Fatalf("accepted download %v", rate)
 		}
-		down = 80
+		b.ClientDownload = 80
 		b.ServerUpload = rate
 		if cfg.validate() == nil {
 			t.Fatalf("accepted upload %v", rate)
@@ -240,8 +265,8 @@ proxy:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u, d, _ := cfg.brutalRates(); u != 1000 || d != 80 {
-		t.Fatal(u, d)
+	if b := cfg.Congestion.Brutal; b.ServerUpload != 1000 || b.ClientDownload != 80 {
+		t.Fatal(b)
 	}
 }
 
@@ -253,7 +278,7 @@ func TestWarpReceiveQueueDefault(t *testing.T) {
 	if q := cfg.warpReceiveQueue(); q != defaultWarpReceiveQueue {
 		t.Fatalf("example config receive queue = %d", q)
 	}
-	cfg.Warp.ReceiveQueue = 64
+	cfg.Egress.Warp.ReceiveQueue = 64
 	if q := cfg.warpReceiveQueue(); q != 64 {
 		t.Fatalf("explicit receive queue = %d", q)
 	}

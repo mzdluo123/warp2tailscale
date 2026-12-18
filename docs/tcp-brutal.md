@@ -15,15 +15,16 @@
 ```yaml
 runtime:
   max_procs: 6
-tailscale:
-  tcp_send_buffer_bytes: 1048576
 congestion:
   type: brutal
   brutal:
+    server_upload_mbps: 0  # historical runs used no line limits
+    client_download_mbps: 0
     target_mbps_per_peer: 500
     cwnd_gain: 2.0
 tcp:
   receive_buffer_bytes: 262144
+  client_send_buffer_bytes: 1048576
 ```
 
 | 出口 | RTT ms | 每方向丢包 % | 目标 Mbps | 并发流 | Go 并行度 | 种子 | 秒 | 平均 Mbps | 10 秒窗口 Mbps | 出口 CPU | RTT P95 ms |
@@ -55,7 +56,7 @@ tcp:
 - 独立 Linux 7.0.0-14 虚拟机加载固定提交的上游模块。对 loopback TCP socket 设置 100 Mbps 和同一组 ID，预热 2 秒后测量 10 秒，单流得到 100.06 Mbps，四流合计得到 99.95 Mbps。gVisor 的确定性测试另外覆盖上游 50 包样本门槛、80% 确认率下限、1 ms RTT 下限、窗口增益、样本过期、组预约退款与最后一个成员退出。[上游 TCP Brutal v2.0.1](https://github.com/HyNetworks/tcp-brutal/tree/d2397ff8bca04a29fd2de01cf7d2d4b825224de8)
 - 三台 tsnet 设备的测试中，A 的 IPv4 短流结束后，IPv6 长流继续使用共享预算；B 同时使用独立预算。测试检查设备组、成员数、完整字节数和完成时间。另有包级测试丢弃首个发送窗口，等待 RTO 重传及接收方通告零窗口，然后恢复读取并逐字节核对载荷。带发送积压的 TCP 半关闭分别覆盖 Brutal 和 BBR。
 - 对一条保持打开的 HTTP/TCP 连接，先从直连发送请求，再临时阻断对端 UDP，经过 DERP 完成第二次请求，恢复 UDP 后在同一源端口完成第三次请求。发送组保持同一节点 ID。
-- 回退演练保留节点状态目录和客户端的出口选择，将 YAML 改为 `type: bbr` 和 `bbrProfile: standard` 后重启。客户端成功收到源站正文，新连接的 gVisor 诊断报告 `cc=bbr`。
+- 回退演练保留节点状态目录和客户端的出口选择，将 YAML 改为 `type: bbr` 和 `bbr.profile: standard` 后重启。客户端成功收到源站正文，新连接的 gVisor 诊断报告 `cc=bbr`。
 
 ## 复测
 

@@ -181,6 +181,27 @@ func TestCONNECT(t *testing.T) {
 	}
 }
 
+func TestDefaultCongestionControl(t *testing.T) {
+	f := serveTest(t, &Server{DialTCP: echoDial, DefaultCC: "cubic"})
+	c := f.connect(t)
+	io.WriteString(c, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n")
+	expect(t, c, []byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	f.expectSetting(t, setting{key: "cubic"})
+
+	// Default Brutal shares the device budget with speed:<rate> requests.
+	f = serveTest(t, &Server{DialTCP: echoDial, DefaultCC: "brutal", DefaultBrutalRate: 10000000, MaxMbps: 100})
+	c = f.connect(t)
+	c.Write([]byte{5, 1, 0})
+	expect(t, c, []byte{5, 0})
+	f.expectSetting(t, setting{"127.0.0.1#speed=10000000", 10000000, 20})
+	busy := f.connect(t)
+	token := base64.StdEncoding.EncodeToString([]byte("speed:30"))
+	fmt.Fprintf(busy, "CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\nProxy-Authorization: Basic %s\r\n\r\n", token)
+	if resp, err := http.ReadResponse(bufio.NewReader(busy), nil); err != nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("budget not shared: %v %v", resp, err)
+	}
+}
+
 func TestHTTPForward(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once

@@ -118,7 +118,7 @@ s2 全部服务线程固定在 CPU 1。生产版本使用软件 UDP GSO、内层
 
 端点相同仍有公网抖动。24 并发的空闲节点 RTT 中位数逐轮落在 180–277 ms；负数表示该轮传输期间 RTT 回落。表中纳入了丢 ping 的轮次。单独去掉复制在两个并发级别均节省了每 MiB 的 CPU 时间；环形队列消除了自身的分配，整条链路的吞吐和队列丢弃次数仍有波动。
 
-上传交叉测试共四轮，每轮 4 条连接各 POST 8 MiB，接收端完整确认 128 MiB。基线两轮均为 3.49 MB/s；两项同开为 3.43 和 3.76 MB/s。s2 生产采用去重复制，YAML 中 `warp.http3_receive_ring: false`。需要复查环形队列时可改为 `true` 并重启。
+上传交叉测试共四轮，每轮 4 条连接各 POST 8 MiB，接收端完整确认 128 MiB。基线两轮均为 3.49 MB/s；两项同开为 3.43 和 3.76 MB/s。s2 生产采用去重复制，YAML 中 `egress.warp.http3_receive_ring: false`。需要复查环形队列时可改为 `true` 并重启。
 
 **生产版本直连验收。** s2 固定使用一个逻辑 CPU，本地客户端通过同一 IPv6 直连端点使用出口。下表使用关闭试验计数的二进制。升级前每档测一轮，升级后每档测两轮，以相反顺序复测。每轮节点空闲 RTT 中位数均为 184 ms。
 
@@ -210,7 +210,7 @@ go -C third_party/quic-go test . -run '^$' -bench '^BenchmarkParseEnqueueReceive
 
 服务端在 SACK 恢复中复用当前 ACK 的确认区间，缓存待重传 TCP 段的载荷长度；对可用拥塞窗口内的新数据使用 GSO。TUN 读取时将已排队的小包合批，并为放不下的 GSO 包保留下一次读取的位置。根模块中 Tailscale 的加密和发送使用 `github.com/tailscale/wireguard-go/device`。仓库 `third_party/wireguard/device` 的同对端发送合批属于另一个模块，前述 tsnet 下载吞吐不应归因于该处改动。
 
-**配置选择。** 下载应用已有数百条并发 TCP 连接时，可在现有 YAML 的 `tailscale` 段设置 `tcp_send_buffer_bytes: 131072` 复测 384 连接配置。服务器接收缓冲使用 4 MiB，客户端沿用 Linux TCP 接收窗口自动调节。此覆盖项只作用于 Tailscale 栈，省略或设为 0 时继承 `tcp.send_buffer_bytes`。维持示例中的 BBR、初始拥塞窗口 32 包、pacing 突发上限 24 包、1 ms 突发窗口与 UDP GSO。
+**配置选择。** 下载应用已有数百条并发 TCP 连接时，可在现有 YAML 的 `tcp` 段设置 `client_send_buffer_bytes: 131072` 复测 384 连接配置。服务器接收缓冲使用 4 MiB，客户端沿用 Linux TCP 接收窗口自动调节。此覆盖项只作用于 Tailscale 栈，省略或设为 0 时继承 `tcp.send_buffer_bytes`。维持示例中的 BBR、初始拥塞窗口 32 包、pacing 突发上限 24 包、1 ms 突发窗口与 UDP GSO。
 
 单流跑 500 Mbit/s、RTT 180 ms 需要约 10.73 MiB 的未确认有效数据。128 KiB 的单流发送缓冲即使没有丢包，窗口上限也只有约 5.8 Mbit/s。该小缓冲配置适合高并发汇总；普通单连接下载请保留较大的缓冲。扩大到 32 MiB 后本次单流测试仍受丢包恢复限制。客户端应用需要自行提供并发请求。
 
@@ -282,7 +282,7 @@ go test gvisor.dev/gvisor/pkg/tcpip/transport/tcp -run '^TestNextSegSkipsAcknowl
 
 `tcp.rack_loss_detection` 在客户端一侧的出口 TCP 栈上启用 RACK，利用发包时间和接收方的确认识别丢包。当前版本中，只要双方协商了 SACK，BBR 就按累计 ACK 和 SACK 新确认的字节采样，后续补齐缺口时会扣除已经计数的字节。部分 GSO 段可以贡献已确认字节；RACK 在整个段得到确认后才给它加上整段交付标记。收到与当前最小 RTT 相等的新样本会刷新采样时间。
 
-复测时，复制示例配置并在对应 YAML 节点修改参数。单流配置使用 `egress.mode: direct`、`congestion.type: bbr`、`congestion.bbrProfile: standard` 和 `tcp.rack_loss_detection: true`。对照组关闭 RACK，使用初始拥塞窗口 32 MSS、24 MSS / 1 ms 的发包突发限制和 32 MiB 的 Tailscale TCP 发送缓冲。两组的 TCP 接收缓冲均为 128 KiB。
+复测时，复制示例配置并在对应 YAML 节点修改参数。单流配置使用 `egress.mode: direct`、`congestion.type: bbr`、`congestion.bbr.profile: standard` 和 `tcp.rack_loss_detection: true`。对照组关闭 RACK，使用初始拥塞窗口 32 MSS、24 MSS / 1 ms 的发包突发限制和 32 MiB 的 Tailscale TCP 发送缓冲。两组的 TCP 接收缓冲均为 128 KiB。
 
 筛选中，RACK 配合 64 MSS 初始拥塞窗口、16 MSS / 2 ms 发包突发限制、16 MiB 发送缓冲，在种子 49、53、57 的三轮 60 秒测量中分别得到 27.83、42.06、40.46 Mbit/s。这三轮用的是加入 SACK 交付采样的中间版本。最终配置可在示例 YAML 的对应节点覆盖以下字段：
 
@@ -291,15 +291,15 @@ egress:
   mode: direct
 congestion:
   type: bbr
-  bbrProfile: standard
-  initial_cwnd_packets: 64
-  pacing_burst_packets: 16
-  pacing_burst_window: 2ms
-tailscale:
-  tcp_send_buffer_bytes: 16777216
+  bbr:
+    profile: standard
+    initial_cwnd_packets: 64
+    pacing_burst_packets: 16
+    pacing_burst_window: 2ms
 tcp:
   rack_loss_detection: true
   receive_buffer_bytes: 131072
+  client_send_buffer_bytes: 16777216
 ```
 
 把合并了这些字段的完整配置保存为 `$bench/profile.yaml`，使用上文构建的三个测试二进制。下例固定 CPU 12、发送缓冲 16 MiB、并发 1、种子 49、测量 120 秒：
@@ -368,7 +368,7 @@ scripts/bench-tailscale-download.sh "$bench/control" /path/to/tailscale-bin 12 1
 
 基线（`b4afecb`）在没有注入任何丢包的 WARP 路径上，源站 TCP 重传了 32% 的段。临时计数显示，一轮 30 秒内 HTTP/3 流的 32 槽队列丢弃 56.6 万个数据报，QUIC 连接的 128 槽队列丢弃 1.8 万个。出口 CPU 只有 127%，没有任何一个 goroutine 跑满。数据报一次到达一批，读取方要经过两次 goroutine 交接才被调度，队列在这段时间内溢出。
 
-现在两级队列的深度由 `warp.receive_queue_datagrams` 设置，默认 1024。转发 goroutine 每次取出所有已就绪的数据报（最多 64 个），一起写入 WARP 侧 gVisor 栈，同一流的连续 TCP 段先经 GRO 合并。gVisor 的 NIC 原先按链路能力重置 `RXChecksumValidated`，GRO 合并后长度已变、校验和未重算的包因此被判为畸形；现在已校验的包保留这一状态。Tailscale 侧链路本来就声明校验和卸载，不受影响。
+现在两级队列的深度由 `egress.warp.receive_queue_datagrams` 设置，默认 1024。转发 goroutine 每次取出所有已就绪的数据报（最多 64 个），一起写入 WARP 侧 gVisor 栈，同一流的连续 TCP 段先经 GRO 合并。gVisor 的 NIC 原先按链路能力重置 `RXChecksumValidated`，GRO 合并后长度已变、校验和未重算的包因此被判为畸形；现在已校验的包保留这一状态。Tailscale 侧链路本来就声明校验和卸载，不受影响。
 
 ### 结果
 

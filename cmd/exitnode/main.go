@@ -35,21 +35,64 @@ const (
 )
 
 type config struct {
-	Proxy struct {
-		Enabled     bool
-		Listen      string
-		MaxMbps     float64        `yaml:"max_brutal_mbps"`
-		CopyMode    proxy.CopyMode `yaml:"brutal_copy_mode"`
-		PeerMbps    float64        `yaml:"max_brutal_mbps_per_peer"`
-		PeerGroups  int            `yaml:"max_brutal_groups_per_peer"`
-		IdleTimeout time.Duration  `yaml:"idle_timeout"`
+	Tailscale struct {
+		Hostname string
+		Port     uint16
+		StateDir string `yaml:"state_dir"`
 	}
 	Egress struct {
 		Mode string
+		Warp struct {
+			ConfigPath       string `yaml:"config_path"`
+			PacketQueue      int    `yaml:"packet_queue_packets"`
+			ReceiveQueue     int    `yaml:"receive_queue_datagrams"`
+			HTTP3ReceiveRing bool   `yaml:"http3_receive_ring"`
+		}
 	}
 	DNS struct {
 		Upstreams    []string
 		CacheEntries int `yaml:"cache_entries"`
+	}
+	// Congestion applies to client-facing TCP of Exit Node flows.
+	Congestion struct {
+		Type string
+		BBR  struct {
+			Profile     string
+			InitialCwnd int           `yaml:"initial_cwnd_packets"`
+			PacingBurst int           `yaml:"pacing_burst_packets"`
+			BurstWindow time.Duration `yaml:"pacing_burst_window"`
+			MaxPacing   float64       `yaml:"max_pacing_mbps"`
+		}
+		Brutal struct {
+			ServerUpload   float64  `yaml:"server_upload_mbps"`
+			ClientDownload float64  `yaml:"client_download_mbps"`
+			Target         float64  `yaml:"target_mbps_per_peer"`
+			Gain           *float64 `yaml:"cwnd_gain"`
+		}
+	}
+	TCP struct {
+		RACKLossDetection bool          `yaml:"rack_loss_detection"`
+		Send              int           `yaml:"send_buffer_bytes"`
+		Receive           int           `yaml:"receive_buffer_bytes"`
+		ClientSend        int           `yaml:"client_send_buffer_bytes"`
+		IdleTimeout       time.Duration `yaml:"idle_timeout"`
+		ShutdownGrace     time.Duration `yaml:"shutdown_grace_period"`
+	}
+	Policy struct {
+		UDP          string
+		BlockQUIC443 bool `yaml:"block_quic_443"`
+		ICMP         bool
+	}
+	Proxy struct {
+		Enabled        bool
+		Listen         string
+		Congestion     string
+		BrutalMbps     float64        `yaml:"brutal_mbps"`
+		CopyMode       proxy.CopyMode `yaml:"brutal_copy_mode"`
+		MaxMbps        float64        `yaml:"max_brutal_mbps"`
+		PeerMbps       float64        `yaml:"max_brutal_mbps_per_peer"`
+		PeerGroups     int            `yaml:"max_brutal_groups_per_peer"`
+		UDPIdleTimeout time.Duration  `yaml:"udp_idle_timeout"`
 	}
 	Logging struct {
 		QuietFlows bool `yaml:"quiet_flows"`
@@ -57,49 +100,6 @@ type config struct {
 	Runtime struct {
 		MaxProcs int   `yaml:"max_procs"`
 		UDPGSO   *bool `yaml:"udp_gso"`
-	}
-	TCP struct {
-		RACKLossDetection bool          `yaml:"rack_loss_detection"`
-		Send              int           `yaml:"send_buffer_bytes"`
-		Receive           int           `yaml:"receive_buffer_bytes"`
-		ShutdownGrace     time.Duration `yaml:"shutdown_grace_period"`
-		IdleTimeout       time.Duration `yaml:"idle_timeout"`
-	}
-	Tailscale struct {
-		Hostname      string
-		Port          uint16
-		StateDir      string `yaml:"state_dir"`
-		TCPSendBuffer int    `yaml:"tcp_send_buffer_bytes"`
-	}
-	Warp struct {
-		ConfigPath       string `yaml:"config_path"`
-		Transport        string
-		PacketQueue      int  `yaml:"packet_queue_packets"`
-		ReceiveQueue     int  `yaml:"receive_queue_datagrams"`
-		HTTP3ReceiveRing bool `yaml:"http3_receive_ring"`
-		MTU              int
-		ReconnectDelay   time.Duration `yaml:"reconnect_delay"`
-		FailClosed       bool          `yaml:"fail_closed"`
-	}
-	Congestion struct {
-		Brutal struct {
-			ServerUpload   float64  `yaml:"server_upload_mbps"`
-			ClientDownload *float64 `yaml:"client_download_mbps"`
-			Target         float64  `yaml:"target_mbps_per_peer"`
-			Gain           *float64 `yaml:"cwnd_gain"`
-		}
-		Type        string
-		Profile     string        `yaml:"bbrProfile"`
-		InitialCwnd int           `yaml:"initial_cwnd_packets"`
-		PacingBurst int           `yaml:"pacing_burst_packets"`
-		RateLimit   int64         `yaml:"max_pacing_bytes_per_second"`
-		BurstWindow time.Duration `yaml:"pacing_burst_window"`
-	}
-	Policy struct {
-		UDP          string
-		BlockQUIC443 bool `yaml:"block_quic_443"`
-		ICMP         bool
-		IPv4, IPv6   bool
 	}
 }
 
@@ -116,7 +116,7 @@ func load(path string) (config, error) {
 	d := yaml.NewDecoder(f)
 	d.KnownFields(true)
 	if e = d.Decode(&cfg); e != nil {
-		return cfg, e
+		return cfg, fmt.Errorf("%s: %w (the layout changed in v0.2.0; see config.example.yaml)", path, e)
 	}
 	if e = d.Decode(new(any)); e != io.EOF {
 		return cfg, errors.New("expected one YAML document")
@@ -125,7 +125,7 @@ func load(path string) (config, error) {
 }
 func (cfg config) egressMode() string {
 	if cfg.Egress.Mode == "" {
-		return egressWarp
+		return egressDirect
 	}
 	return cfg.Egress.Mode
 }
@@ -150,34 +150,35 @@ func (cfg config) dnsUpstreams() ([]netip.AddrPort, error) {
 const defaultWarpReceiveQueue = 1024
 
 func (cfg config) warpReceiveQueue() int {
-	return cmp.Or(cfg.Warp.ReceiveQueue, defaultWarpReceiveQueue)
+	return cmp.Or(cfg.Egress.Warp.ReceiveQueue, defaultWarpReceiveQueue)
 }
 
-// brutalRates separates line capacity from the requested payload target.
-// Existing proxy-only configurations can supply just max_brutal_mbps.
-// An explicit zero download limit opts out of that fallback.
-func (cfg config) brutalRates() (upload, download, target float64) {
+// brutalTarget is the per-device payload rate of Exit Node Brutal flows.
+func (cfg config) brutalTarget() float64 {
 	b := cfg.Congestion.Brutal
-	upload = b.ServerUpload
-	if b.ClientDownload != nil {
-		download = *b.ClientDownload
-	} else if cfg.Proxy.Enabled {
-		download = cmp.Or(cfg.Proxy.PeerMbps, cfg.Proxy.MaxMbps)
-	}
-	return upload, download, cmp.Or(b.Target, download, upload)
+	return cmp.Or(b.Target, b.ClientDownload, b.ServerUpload)
+}
+
+// proxyBrutalMbps is the rate for proxy requests without speed credentials
+// when proxy.congestion is brutal. The server upload and the max_brutal_mbps
+// ceilings are line limits, never a default target.
+func (cfg config) proxyBrutalMbps() float64 {
+	b := cfg.Congestion.Brutal
+	return cmp.Or(cfg.Proxy.BrutalMbps, b.Target, b.ClientDownload)
 }
 
 func (cfg config) validate() error {
 	switch cfg.egressMode() {
 	case egressWarp:
-		if cfg.Warp.ConfigPath == "" || cfg.Warp.Transport != "masque-h3" || cfg.Warp.MTU != 1280 || cfg.Warp.ReconnectDelay != time.Second || !cfg.Warp.FailClosed {
-			return errors.New("unsupported WARP configuration; see config.example.yaml")
+		w := cfg.Egress.Warp
+		if w.ConfigPath == "" {
+			return errors.New("egress.warp.config_path is required in WARP mode")
 		}
-		if cfg.Warp.PacketQueue < 0 || cfg.Warp.PacketQueue > 256 {
-			return errors.New("WARP packet queue must be 0..256")
+		if w.PacketQueue < 0 || w.PacketQueue > 256 {
+			return errors.New("egress.warp.packet_queue_packets must be 0..256")
 		}
-		if q := cfg.Warp.ReceiveQueue; q != 0 && (q < 32 || q > 65536) {
-			return errors.New("warp.receive_queue_datagrams must be 0 or 32..65536")
+		if q := w.ReceiveQueue; q != 0 && (q < 32 || q > 65536) {
+			return errors.New("egress.warp.receive_queue_datagrams must be 0 or 32..65536")
 		}
 	case egressDirect:
 	default:
@@ -217,8 +218,28 @@ func (cfg config) validate() error {
 	default:
 		return errors.New("proxy.brutal_copy_mode must be none, repair or redundant")
 	}
-	if cfg.Proxy.IdleTimeout < 0 {
-		return errors.New("proxy.idle_timeout must be nonnegative")
+	if cfg.Proxy.UDPIdleTimeout < 0 {
+		return errors.New("proxy.udp_idle_timeout must be nonnegative")
+	}
+	switch cfg.Proxy.Congestion {
+	case "", "bbr", "cubic", "reno":
+		if cfg.Proxy.BrutalMbps != 0 {
+			return errors.New("proxy.brutal_mbps requires proxy.congestion: brutal")
+		}
+	case "brutal":
+		if !cfg.Proxy.Enabled {
+			break
+		}
+		rate := cfg.proxyBrutalMbps()
+		limit := cmp.Or(cfg.Proxy.PeerMbps, cfg.Proxy.MaxMbps, 1e6)
+		if m := cfg.Proxy.MaxMbps; m != 0 {
+			limit = min(limit, m)
+		}
+		if !(rate >= .5 && rate <= limit) {
+			return fmt.Errorf("proxy.congestion: brutal needs proxy.brutal_mbps (or congestion.brutal.target_mbps_per_peer / client_download_mbps) in 0.5..%g", limit)
+		}
+	default:
+		return fmt.Errorf("unsupported proxy.congestion %q (expected bbr, cubic, reno or brutal)", cfg.Proxy.Congestion)
 	}
 	if cfg.TCP.IdleTimeout < 0 {
 		return errors.New("tcp.idle_timeout must be nonnegative")
@@ -229,28 +250,29 @@ func (cfg config) validate() error {
 	if cfg.Runtime.MaxProcs < 0 {
 		return errors.New("runtime.max_procs must be nonnegative")
 	}
-	if iw := cfg.Congestion.InitialCwnd; iw != 0 && (iw < 4 || iw > 128) {
-		return errors.New("BBR initial cwnd must be 4..128 packets or 0 for default")
+	bbr := cfg.Congestion.BBR
+	if iw := bbr.InitialCwnd; iw != 0 && (iw < 4 || iw > 128) {
+		return errors.New("congestion.bbr.initial_cwnd_packets must be 4..128 or 0 for default")
 	}
-	if burst := cfg.Congestion.PacingBurst; burst < 0 || burst > 32 {
-		return errors.New("BBR pacing burst must be 1..32 packets or 0 for default")
+	if burst := bbr.PacingBurst; burst < 0 || burst > 32 {
+		return errors.New("congestion.bbr.pacing_burst_packets must be 1..32 or 0 for default")
 	}
-	if cfg.Congestion.RateLimit < 0 {
-		return errors.New("negative max pacing rate")
+	if m := bbr.MaxPacing; m != 0 && !(m >= .5 && m <= 1e6) {
+		return errors.New("congestion.bbr.max_pacing_mbps must be 0 or 0.5..1000000")
 	}
-	if window := cfg.Congestion.BurstWindow; window < 0 || window > 10*time.Millisecond {
-		return errors.New("BBR pacing burst window must be 0..10ms")
+	if window := bbr.BurstWindow; window < 0 || window > 10*time.Millisecond {
+		return errors.New("congestion.bbr.pacing_burst_window must be 0..10ms")
 	}
-	for _, size := range []int{cfg.TCP.Send, cfg.TCP.Receive, cfg.Tailscale.TCPSendBuffer} {
+	for _, size := range []int{cfg.TCP.Send, cfg.TCP.Receive, cfg.TCP.ClientSend} {
 		if size != 0 && (size < 4096 || size > 64<<20) {
 			return fmt.Errorf("TCP buffer must be 0 or 4096..67108864 bytes (got %d)", size)
 		}
 	}
-	upload, download, target := cfg.brutalRates()
-	if upload != 0 && !(upload >= .5 && upload <= 1e6) {
+	b := cfg.Congestion.Brutal
+	if m := b.ServerUpload; m != 0 && !(m >= .5 && m <= 1e6) {
 		return errors.New("congestion.brutal.server_upload_mbps must be 0 or 0.5..1000000")
 	}
-	if download != 0 && !(download >= .5 && download <= 1e6) {
+	if m := b.ClientDownload; m != 0 && !(m >= .5 && m <= 1e6) {
 		return errors.New("congestion.brutal.client_download_mbps must be 0 or 0.5..1000000")
 	}
 	if cfg.Congestion.Type == "brutal" || cfg.Proxy.Enabled {
@@ -258,20 +280,23 @@ func (cfg config) validate() error {
 			return errors.New("brutal.cwnd_gain must be 0.5..8.0 in tenths")
 		}
 	}
-	if _, err := tcp.ParseBBRProfile(cfg.Congestion.Profile); err != nil {
+	if _, err := tcp.ParseBBRProfile(bbr.Profile); err != nil {
 		return err
 	}
 	switch cfg.Congestion.Type {
 	case "brutal":
-		if !(target >= .5 && target <= 1e6) {
+		if t := cfg.brutalTarget(); !(t >= .5 && t <= 1e6) {
 			return errors.New("congestion.brutal requires a target or line rate of 0.5..1000000 Mbps")
 		}
 	case "bbr", "cubic", "reno":
 	default:
 		return fmt.Errorf("unsupported congestion.type %q", cfg.Congestion.Type)
 	}
-	if cfg.Tailscale.Hostname == "" || cfg.Tailscale.StateDir == "" || (cfg.Policy.UDP != "dns-only" && cfg.Policy.UDP != "all") || !cfg.Policy.IPv4 || !cfg.Policy.IPv6 {
-		return errors.New("unsupported configuration; see config.example.yaml")
+	if cfg.Tailscale.Hostname == "" || cfg.Tailscale.StateDir == "" {
+		return errors.New("tailscale.hostname and tailscale.state_dir are required")
+	}
+	if cfg.Policy.UDP != "dns-only" && cfg.Policy.UDP != "all" {
+		return errors.New("policy.udp must be all or dns-only")
 	}
 	return nil
 }
@@ -296,7 +321,7 @@ func run(ctx context.Context, cfg config) error {
 	if g := cfg.Congestion.Brutal.Gain; g != nil {
 		gain = int(math.Round(*g * 10))
 	}
-	upload, download, target := cfg.brutalRates()
+	brutal := cfg.Congestion.Brutal
 	s := &tsnet.Server{
 		Hostname:             cfg.Tailscale.Hostname,
 		Port:                 cfg.Tailscale.Port,
@@ -304,17 +329,17 @@ func run(ctx context.Context, cfg config) error {
 		AuthKey:              os.Getenv("TS_AUTHKEY"),
 		ExitTCPCC:            cfg.Congestion.Type,
 		ExitTCPRACK:          cfg.TCP.RACKLossDetection,
-		ExitBrutalUpload:     int64(math.Round(upload * 125000)),
-		ExitBrutalDownload:   int64(math.Round(download * 125000)),
-		ExitBrutalRate:       int64(math.Round(target * 125000)),
+		ExitBrutalUpload:     int64(math.Round(brutal.ServerUpload * 125000)),
+		ExitBrutalDownload:   int64(math.Round(brutal.ClientDownload * 125000)),
+		ExitBrutalRate:       int64(math.Round(cfg.brutalTarget() * 125000)),
 		ExitBrutalGain:       gain,
-		ExitBBRProfile:       cfg.Congestion.Profile,
+		ExitBBRProfile:       cfg.Congestion.BBR.Profile,
 		ExitBBRQuiet:         cfg.Logging.QuietFlows,
-		ExitBBRInitialCwnd:   cfg.Congestion.InitialCwnd,
-		ExitBBRPacingBurst:   cfg.Congestion.PacingBurst,
-		ExitBBRBurstWindow:   cfg.Congestion.BurstWindow,
-		ExitBBRRateLimit:     cfg.Congestion.RateLimit,
-		ExitTCPSendBuffer:    cmp.Or(cfg.Tailscale.TCPSendBuffer, cfg.TCP.Send),
+		ExitBBRInitialCwnd:   cfg.Congestion.BBR.InitialCwnd,
+		ExitBBRPacingBurst:   cfg.Congestion.BBR.PacingBurst,
+		ExitBBRBurstWindow:   cfg.Congestion.BBR.BurstWindow,
+		ExitBBRRateLimit:     int64(math.Round(cfg.Congestion.BBR.MaxPacing * 125000)),
+		ExitTCPSendBuffer:    cmp.Or(cfg.TCP.ClientSend, cfg.TCP.Send),
 		ExitTCPReceiveBuffer: cfg.TCP.Receive,
 	}
 	up := make(chan struct{})
@@ -383,11 +408,13 @@ func run(ctx context.Context, cfg config) error {
 				return ""
 			},
 			MaxMbps:                cfg.Proxy.MaxMbps,
+			DefaultCC:              cfg.Proxy.Congestion,
+			DefaultBrutalRate:      int64(math.Round(cfg.proxyBrutalMbps() * 125000)),
 			MaxMbpsPerPeer:         cfg.Proxy.PeerMbps,
 			MaxBrutalGroupsPerPeer: cfg.Proxy.PeerGroups,
 			CopyMode:               cfg.Proxy.CopyMode,
 			Gain:                   gain,
-			IdleTimeout:            cfg.Proxy.IdleTimeout,
+			IdleTimeout:            cfg.Proxy.UDPIdleTimeout,
 			TCPIdleTimeout:         cfg.TCP.IdleTimeout,
 			DNSOnly:                cfg.Policy.UDP == "dns-only",
 			BlockQUIC:              cfg.Policy.BlockQUIC443,
@@ -395,7 +422,11 @@ func run(ctx context.Context, cfg config) error {
 		}
 		proxyDone = make(chan error, 1)
 		go func() { defer close(proxyDone); proxyDone <- server.Serve(flowCtx, ln) }()
-		log.Printf("Tailnet HTTP/SOCKS5 proxy listening on %s", ln.Addr())
+		if cfg.Proxy.Congestion == "brutal" {
+			log.Printf("Tailnet HTTP/SOCKS5 proxy listening on %s cc=brutal brutal_mbps=%g", ln.Addr(), cfg.proxyBrutalMbps())
+		} else {
+			log.Printf("Tailnet HTTP/SOCKS5 proxy listening on %s cc=%s", ln.Addr(), cmp.Or(cfg.Proxy.Congestion, "bbr"))
+		}
 	}
 	select {
 	case <-ctx.Done():
@@ -419,9 +450,9 @@ func main() {
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "bbr-initial-cwnd":
-			cfg.Congestion.InitialCwnd = *iw
+			cfg.Congestion.BBR.InitialCwnd = *iw
 		case "bbr-pacing-burst":
-			cfg.Congestion.PacingBurst = *burst
+			cfg.Congestion.BBR.PacingBurst = *burst
 		case "cc":
 			cfg.Congestion.Type = *cc
 		case "tcp-send-buffer":

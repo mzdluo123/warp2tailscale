@@ -52,7 +52,7 @@ func configureEgress(ctx context.Context, cfg config, s *tsnet.Server, up <-chan
 			close:   fragments.Close,
 		}, nil
 	}
-	if err := os.Setenv("QUIC_GO_HTTP3_DATAGRAM_RING", strconv.FormatBool(cfg.Warp.HTTP3ReceiveRing)); err != nil {
+	if err := os.Setenv("QUIC_GO_HTTP3_DATAGRAM_RING", strconv.FormatBool(cfg.Egress.Warp.HTTP3ReceiveRing)); err != nil {
 		return egress{}, err
 	}
 	// Both the QUIC connection and its HTTP/3 stream read this when created.
@@ -85,7 +85,7 @@ func configureEgress(ctx context.Context, cfg config, s *tsnet.Server, up <-chan
 	if cfg.Policy.UDP == "all" || cfg.Policy.ICMP {
 		deliver = s.WriteExitPacket
 	}
-	warp, e := bridge.NewRouted(ctx, cfg.Warp.ConfigPath, cfg.TCP.Send, cfg.TCP.Receive, cfg.Warp.PacketQueue, clientRoutes, deliver)
+	warp, e := bridge.NewRouted(ctx, cfg.Egress.Warp.ConfigPath, cfg.TCP.Send, cfg.TCP.Receive, cfg.Egress.Warp.PacketQueue, clientRoutes, deliver)
 	if e != nil {
 		return egress{}, e
 	}

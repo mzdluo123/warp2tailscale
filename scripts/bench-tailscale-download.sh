@@ -160,13 +160,15 @@ CONFIG
   for ((i=0; i<100; i++)); do [[ -f $work/control ]] && break; sleep .1; done
   [[ -s $work/control ]]
   template=${W2_BENCH_CONFIG:-$(dirname "$0")/../config.example.yaml}
-  sed -e "s|^  config_path: .*|  config_path: $work/warp.json|" -e "s|^  state_dir: .*|  state_dir: $work/server-state|" \
-      -e 's/hostname: .*/hostname: warpbench/' -e "s/^  tcp_send_buffer_bytes: .*/  tcp_send_buffer_bytes: $buffer/" \
+  sed -e "s|^    config_path: .*|    config_path: $work/warp.json|" -e "s|^  state_dir: .*|  state_dir: $work/server-state|" \
+      -e 's/hostname: .*/hostname: warpbench/' -e "s/^  client_send_buffer_bytes: .*/  client_send_buffer_bytes: $buffer/" \
+      -e 's/^  type: .*/  type: bbr/' -e 's/^    server_upload_mbps: .*/    server_upload_mbps: 0/' \
+      -e 's/^    client_download_mbps: .*/    client_download_mbps: 0/' \
       "$template" >"$work/exit.yaml"
   if [[ -n ${W2_BRUTAL_MBPS:-} ]]; then
     [[ $W2_BRUTAL_MBPS =~ ^[0-9]+([.][0-9]+)?$ ]] || exit 2
-    sed -i -e 's/^  type: bbr.*/  type: brutal/' -e 's/^  # brutal:/  brutal:/' \
-      -e "s/^  #   target_mbps_per_peer:.*/    target_mbps_per_peer: $W2_BRUTAL_MBPS/" "$work/exit.yaml"
+    sed -i -e 's/^  type: bbr/  type: brutal/' \
+      -e "s/^    target_mbps_per_peer: .*/    target_mbps_per_peer: $W2_BRUTAL_MBPS/" "$work/exit.yaml"
   fi
   [[ ${W2_MAX_PROCS:-1} =~ ^[1-9][0-9]*$ ]] || exit 2
   sed -i "s/^  max_procs: .*/  max_procs: ${W2_MAX_PROCS:-1}/" "$work/exit.yaml"

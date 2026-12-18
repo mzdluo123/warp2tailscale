@@ -1,61 +1,57 @@
+tailscale:
+  hostname: warp2tailscale-exit
+  port: 0  # UDP listen port, 0 selects automatically
+  state_dir: ./state/tsnet
+egress:
+  mode: direct  # direct (default) / warp
+  warp:  # read only in warp mode; register first with usque (see README)
+    config_path: ./state/warp/config.json
+    packet_queue_packets: 32
+    receive_queue_datagrams: 0  # QUIC and HTTP/3 DATAGRAM receive depth, 32..65536; 0 uses 1024
+    http3_receive_ring: false  # opt in to a ring buffer for the HTTP/3 DATAGRAM queue
+dns:
+  # Exit DNS and proxy name lookups, over persistent TCP through the egress, tried in order.
+  upstreams: ["1.1.1.1:53", "1.0.0.1:53", "[2606:4700:4700::1111]:53"]
+  cache_entries: 4096  # answers cached by TTL (max 1h); 0 uses 4096, -1 disables
+congestion:  # client-facing TCP of Exit Node flows
+  type: brutal  # bbr / cubic / reno / brutal
+  bbr:
+    profile: standard  # conservative / standard / aggressive
+    initial_cwnd_packets: 32
+    pacing_burst_packets: 24
+    pacing_burst_window: 1ms  # optional time cap in addition to the packet cap
+    max_pacing_mbps: 0  # per TCP sender; 0 uses BBR estimation
+  brutal:  # line limits also apply to proxy Brutal connections
+    server_upload_mbps: 1000  # shared by all Brutal downloads on this server; 0 is unlimited
+    client_download_mbps: 80  # per device, including retransmissions and tunnel headers; 0 is unlimited
+    target_mbps_per_peer: 0  # Exit Node payload target; 0 uses client_download_mbps, then server_upload_mbps
+    cwnd_gain: 2.0  # 0.5..8.0 in tenths, shared with proxy Brutal
+tcp:
+  rack_loss_detection: true  # client-facing TCP; set false to disable
+  # Per TCP endpoint, in bytes, on the Tailscale stack and on the WARP stack when selected.
+  # 0 keeps native defaults; explicit sizes range from 4096 to 67108864.
+  send_buffer_bytes: 8388608
+  receive_buffer_bytes: 4194304
+  client_send_buffer_bytes: 0  # Tailscale stack only (client downloads); 0 inherits send_buffer_bytes
+  idle_timeout: 1h  # close a relayed TCP flow after no bytes in either direction; 0 uses 1h
+  shutdown_grace_period: 2s
+policy:
+  udp: all  # all / dns-only
+  block_quic_443: true  # drop detected QUIC to UDP/443; false allows HTTP/3
+  icmp: true
+proxy:  # single-port HTTP and SOCKS5 inside the tailnet
+  enabled: false
+  listen: ":1080"
+  # Requests without credentials use this; speed:<rate> credentials always select Brutal.
+  congestion: brutal  # bbr (default) / cubic / reno / brutal
+  brutal_mbps: 0  # rate for congestion: brutal; 0 uses congestion.brutal.target_mbps_per_peer, then client_download_mbps
+  brutal_copy_mode: none  # none, repair (retransmissions only), redundant (all data)
+  max_brutal_mbps: 1000  # per requested rate; 0 uses the global ceiling of 1,000,000 Mbps
+  max_brutal_mbps_per_peer: 0  # sum of one device's distinct active rates; 0 uses max_brutal_mbps
+  max_brutal_groups_per_peer: 0  # distinct rates one device may hold open; 0 uses 4
+  udp_idle_timeout: 5m  # SOCKS5 UDP association; 0 uses 5m
 logging:
   quiet_flows: true  # skip per-flow TCP, UDP, DNS and BBR diagnostics
 runtime:
   max_procs: 1  # Go execution parallelism; 0 follows the runtime / container limit
   udp_gso: true  # allow UDP segmentation on WireGuard and MASQUE sockets
-tailscale:
-  port: 0  # UDP listen port, 0 selects automatically
-  hostname: warp-bbr-exit-mvp
-  state_dir: ./state/tsnet
-  # Optional per-flow TCP send buffer for client downloads; 0 inherits tcp.send_buffer_bytes.
-  tcp_send_buffer_bytes: 0  # 131072 for the 384-stream WAN benchmark in docs/single-core.md
-egress:
-  mode: warp  # warp / direct; omit the warp section in direct mode
-dns:
-  # Exit DNS and proxy name lookups, over persistent TCP through the egress, tried in order.
-  upstreams: ["1.1.1.1:53", "1.0.0.1:53", "[2606:4700:4700::1111]:53"]
-  cache_entries: 4096  # answers cached by TTL (max 1h); 0 uses 4096, -1 disables
-proxy:
-  enabled: false
-  listen: ":1080"
-  # HTTP Basic and SOCKS5 use speed:<rate>. Extra copies share that rate.
-  brutal_copy_mode: none  # none, repair (retransmissions only), redundant (all data)
-  max_brutal_mbps: 1000  # per requested rate; 0 uses the global ceiling of 1,000,000 Mbps
-  max_brutal_mbps_per_peer: 0  # sum of one device's distinct active rates; 0 uses max_brutal_mbps
-  max_brutal_groups_per_peer: 0  # distinct rates one device may hold open; 0 uses 4
-  idle_timeout: 5m  # SOCKS5 UDP association; 0 uses 5m
-warp:
-  config_path: ./state/warp/config.json
-  transport: masque-h3
-  mtu: 1280
-  packet_queue_packets: 32
-  receive_queue_datagrams: 0  # QUIC and HTTP/3 DATAGRAM receive depth, 32..65536; 0 uses 1024
-  http3_receive_ring: false  # opt in to a ring buffer for the HTTP/3 DATAGRAM queue
-  reconnect_delay: 1s
-  fail_closed: true
-congestion:
-  type: bbr  # bbr / cubic / reno / brutal
-  # brutal:
-  #   server_upload_mbps: 1000  # shared by all Brutal downloads on this server
-  #   client_download_mbps: 80  # per device, including retransmissions and tunnel headers
-  #   target_mbps_per_peer: 80  # optional exit payload target, defaults to client then server rate
-  #   cwnd_gain: 2.0
-  bbrProfile: standard  # conservative / standard / aggressive
-  initial_cwnd_packets: 32
-  pacing_burst_packets: 24
-  pacing_burst_window: 1ms  # optional time cap in addition to the packet cap
-  max_pacing_bytes_per_second: 0  # per TCP sender; 0 uses BBR estimation
-tcp:
-  rack_loss_detection: true  # client-facing TCP; enabled by default, set false to disable
-  shutdown_grace_period: 2s
-  idle_timeout: 1h  # close a relayed TCP flow after no bytes in either direction; 0 uses 1h
-  # Per TCP endpoint, in bytes, on the Tailscale stack and on the WARP stack when selected.
-  # 0 keeps native defaults; explicit sizes range from 4096 to 67108864.
-  send_buffer_bytes: 8388608
-  receive_buffer_bytes: 4194304
-policy:
-  udp: all  # all / dns-only
-  block_quic_443: true  # drop detected QUIC to UDP/443; false allows HTTP/3
-  icmp: true
-  ipv4: true
-  ipv6: true

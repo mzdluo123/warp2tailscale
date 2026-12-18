@@ -17,21 +17,19 @@ func TestEgressConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	contents := string(example)
-	warpSection := contents[strings.Index(contents, "\nwarp:"):strings.Index(contents, "\ncongestion:")]
-	direct := strings.Replace(contents, warpSection, "", 1)
-	direct = strings.Replace(direct, "mode: warp", "mode: direct", 1)
 	// Permission for ICMP sockets depends on the test host.
-	direct = strings.Replace(direct, "icmp: true", "icmp: false", 1)
-	legacy := strings.Replace(contents, contents[strings.Index(contents, "\negress:"):strings.Index(contents, "\nwarp:")], "", 1)
+	contents := strings.Replace(string(example), "icmp: true", "icmp: false", 1)
+	warp := strings.Replace(contents, "mode: direct", "mode: warp", 1)
+	direct := strings.Replace(contents, contents[strings.Index(contents, "\n  warp:"):strings.Index(contents, "\ndns:")], "", 1)
+	omitted := strings.Replace(direct, direct[strings.Index(direct, "\negress:"):strings.Index(direct, "\ndns:")], "", 1)
 
 	for _, tc := range []struct {
 		name string
 		yaml string
 		mode string
 	}{
-		{"default WARP", legacy, egressWarp},
-		{"explicit WARP", contents, egressWarp},
+		{"default direct", omitted, egressDirect},
+		{"explicit WARP", warp, egressWarp},
 		{"direct without WARP settings", direct, egressDirect},
 		{"invalid mode", strings.Replace(direct, "mode: direct", "mode: unknown", 1), ""},
 	} {
@@ -58,14 +56,10 @@ func TestEgressConfiguration(t *testing.T) {
 			}
 			server := new(tsnet.Server)
 			if tc.mode == egressWarp {
-				cfg.Warp.ConfigPath = filepath.Join(t.TempDir(), "missing.json")
+				cfg.Egress.Warp.ConfigPath = filepath.Join(t.TempDir(), "missing.json")
 				t.Setenv("QUIC_GO_HTTP3_DATAGRAM_RING", "false")
 				if _, err := configureEgress(ctx, cfg, server, nil); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("WARP startup with missing credentials returned %v", err)
-				}
-				cfg.Warp.FailClosed = false
-				if err := cfg.validate(); err == nil {
-					t.Fatal("accepted WARP without fail-closed")
 				}
 				return
 			}

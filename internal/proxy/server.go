@@ -3,6 +3,7 @@ package proxy
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -45,6 +46,12 @@ type Server struct {
 	PeerID       func(context.Context, netip.AddrPort) string
 	MaxMbps      float64 // per requested rate; 0 means 1,000,000
 	CopyMode     CopyMode
+	// DefaultCC is the congestion controller for requests without speed
+	// credentials: "bbr" (when empty), "cubic", "reno" or "brutal".
+	// DefaultBrutalRate is the payload bytes per second used for "brutal";
+	// such requests share the device budget like speed:<rate> requests.
+	DefaultCC         string
+	DefaultBrutalRate int64
 	// MaxMbpsPerPeer caps the sum of one device's distinct active Brutal
 	// rates; 0 uses the effective MaxMbps. MaxBrutalGroupsPerPeer caps how many
 	// distinct rates it may hold; 0 uses DefaultMaxBrutalGroups.
@@ -170,8 +177,12 @@ func parseSpeed(password string, limit float64) (int64, error) {
 func (f *session) selectCongestionControl(ctx context.Context, user, password string) error {
 	f.releaseBrutal()
 	if user == "" && password == "" {
+		cc := cmp.Or(f.DefaultCC, "bbr")
+		if cc == "brutal" {
+			return f.setBrutal(ctx, f.DefaultBrutalRate)
+		}
 		if ep, ok := f.Conn.(interface{ SetCongestionControl(string) error }); ok {
-			return ep.SetCongestionControl("bbr")
+			return ep.SetCongestionControl(cc)
 		}
 		return nil
 	}
@@ -182,6 +193,11 @@ func (f *session) selectCongestionControl(ctx context.Context, user, password st
 	if err != nil {
 		return err
 	}
+	return f.setBrutal(ctx, rate)
+}
+
+// setBrutal reserves rate in the device budget and applies Brutal to the connection.
+func (f *session) setBrutal(ctx context.Context, rate int64) error {
 	ep, ok := f.Conn.(interface {
 		SetBrutal(string, int64, int) error
 	})

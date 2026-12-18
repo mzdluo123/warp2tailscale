@@ -1,5 +1,5 @@
 [Unit]
-Description=Tailscale exit node with in-process WARP
+Description=warp2tailscale Tailscale exit node
 After=network-online.target
 Wants=network-online.target
 

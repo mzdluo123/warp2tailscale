@@ -25,6 +25,7 @@ import (
 	"tailscale.com/tsnet"
 
 	"warp2tailscale/internal/exit"
+	"warp2tailscale/internal/kernelexit"
 	"warp2tailscale/internal/policy"
 	"warp2tailscale/internal/proxy"
 )
@@ -35,6 +36,13 @@ const (
 )
 
 type config struct {
+	Mode   string
+	Kernel struct {
+		Endpoint  string
+		CC        string
+		StateFile string `yaml:"state_file"`
+		Control   string
+	}
 	Tailscale struct {
 		Hostname string
 		Port     uint16
@@ -167,7 +175,30 @@ func (cfg config) proxyBrutalMbps() float64 {
 	return cmp.Or(cfg.Proxy.BrutalMbps, b.Target, b.ClientDownload)
 }
 
+func (cfg config) kernelConfig() kernelexit.Config {
+	return kernelexit.Config{
+		Endpoint: cfg.Kernel.Endpoint, CC: cmp.Or(cfg.Kernel.CC, "bbr"),
+		State:    cmp.Or(cfg.Kernel.StateFile, "./state/kernel.json"),
+		Control:  cmp.Or(cfg.Kernel.Control, kernelexit.DefaultControl),
+		Hostname: cfg.Tailscale.Hostname, Port: cfg.Tailscale.Port,
+		Idle: cmp.Or(cfg.TCP.IdleTimeout, exit.DefaultTCPIdleTimeout),
+	}
+}
+
 func (cfg config) validate() error {
+	switch cfg.Mode {
+	case "", "userspace":
+	case "kernel":
+		if cfg.egressMode() != egressDirect || cfg.Proxy.Enabled {
+			return errors.New("kernel mode requires direct egress and proxy.enabled=false")
+		}
+		if cfg.Runtime.MaxProcs < 0 {
+			return errors.New("runtime.max_procs must be non-negative")
+		}
+		return cfg.kernelConfig().Validate()
+	default:
+		return fmt.Errorf("mode must be userspace or kernel, got %q", cfg.Mode)
+	}
 	switch cfg.egressMode() {
 	case egressWarp:
 		w := cfg.Egress.Warp
@@ -306,6 +337,9 @@ func run(ctx context.Context, cfg config) error {
 	}
 	if cfg.Runtime.MaxProcs > 0 {
 		runtime.GOMAXPROCS(cfg.Runtime.MaxProcs)
+	}
+	if cfg.Mode == "kernel" {
+		return kernelexit.Run(ctx, cfg.kernelConfig())
 	}
 	if cfg.Runtime.UDPGSO != nil {
 		// Both libraries probe each socket and handle unsupported interfaces.
@@ -455,6 +489,7 @@ func main() {
 			cfg.Congestion.BBR.PacingBurst = *burst
 		case "cc":
 			cfg.Congestion.Type = *cc
+			cfg.Kernel.CC = *cc
 		case "tcp-send-buffer":
 			cfg.TCP.Send = *send
 		case "tcp-receive-buffer":
@@ -464,7 +499,7 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
-	if e := run(ctx, cfg); e != nil {
+	if e := run(ctx, cfg); e != nil && !errors.Is(e, context.Canceled) {
 		log.Fatal(e)
 	}
 }

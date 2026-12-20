@@ -1,0 +1,186 @@
+//go:build linux && cgo
+
+package kernelexit
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/ipproto"
+	"tailscale.com/types/key"
+	"tailscale.com/types/netmap"
+	"tailscale.com/types/views"
+	"tailscale.com/wgengine/filter"
+)
+
+func testMap() *netmap.NetworkMap {
+	all := netip.MustParsePrefix("0.0.0.0/0")
+	src := netip.MustParsePrefix("100.64.0.2/32")
+	peer := &tailcfg.Node{Key: key.NewNode().Public(), DiscoKey: key.NewDisco().Public(), MachineAuthorized: true, Addresses: []netip.Prefix{src}, AllowedIPs: []netip.Prefix{src, all}}
+	self := &tailcfg.Node{Key: key.NewNode().Public(), MachineAuthorized: true, AllowedIPs: []netip.Prefix{all}}
+	return &netmap.NetworkMap{NodeKey: self.Key, SelfNode: self.View(), Peers: []tailcfg.NodeView{peer.View()}, PacketFilter: []filter.Match{{
+		IPProto: views.SliceOf([]ipproto.Proto{ipproto.TCP}), Srcs: []netip.Prefix{src},
+		Dsts: []filter.NetPortRange{{Net: all, Ports: filter.PortRange{First: 443, Last: 443}}},
+	}}}
+}
+
+func TestExitPolicy(t *testing.T) {
+	nm := testMap()
+	s, cfg, err := buildSnapshot(nm, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cfg, "AllowedIPs = 100.64.0.2/32\n") || strings.Contains(cfg, "0.0.0.0/0") {
+		t.Fatal(cfg)
+	}
+	for _, tc := range []struct {
+		src, dst string
+		want     bool
+	}{
+		{"100.64.0.2", "1.1.1.1:443", true},
+		{"100.64.0.2", "1.1.1.1:80", false},
+		{"100.64.0.3", "1.1.1.1:443", false},
+		{"100.64.0.2", "10.1.2.3:443", false},
+		{"100.64.0.2", "169.254.169.254:443", false},
+		{"100.64.0.2", "[2606:4700:4700::1111]:443", false},
+	} {
+		if got := s.allowed(netip.MustParseAddr(tc.src), netip.MustParseAddrPort(tc.dst)); got != tc.want {
+			t.Errorf("%v: got %v", tc, got)
+		}
+	}
+	for _, kind := range []string{"expired", "unsigned", "unauthorized", "unapproved", "wrong prefix"} {
+		nm := testMap()
+		peer := nm.Peers[0].AsStruct()
+		switch kind {
+		case "expired":
+			peer.KeyExpiry = time.Now().Add(-time.Minute)
+		case "unsigned":
+			peer.UnsignedPeerAPIOnly = true
+		case "unauthorized":
+			peer.MachineAuthorized = false
+		case "unapproved":
+			self := nm.SelfNode.AsStruct()
+			self.AllowedIPs = nil
+			nm.SelfNode = self.View()
+		case "wrong prefix":
+			peer.AllowedIPs = peer.AllowedIPs[1:]
+		}
+		nm.Peers[0] = peer.View()
+		s, cfg, err := buildSnapshot(nm, time.Now())
+		if err != nil || cfg != "" || len(s.disco) != 0 {
+			t.Errorf("%s: %q %v", kind, cfg, err)
+		}
+	}
+	nm.TKAEnabled = true
+	if _, _, err := buildSnapshot(nm, time.Now()); err == nil {
+		t.Fatal("accepted unsupported network lock")
+	}
+}
+
+func TestPolicyRevocation(t *testing.T) {
+	nm := testMap()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	d := &device{updates: make(chan string, 2), applied: make(chan struct{}, 2)}
+	d.applied <- struct{}{}
+	d.applied <- struct{}{}
+	n := &node{ctx: ctx, fail: cancel, dev: d, public: nm.NodeKey}
+	n.UpdateFullNetmap(nm)
+	flowCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	f := &flow{netip.MustParseAddr("100.64.0.2"), netip.MustParseAddrPort("1.1.1.1:443"), stop}
+	n.flows = map[*flow]bool{f: true}
+	nm.PacketFilter = nil
+	n.UpdateFullNetmap(nm)
+	if ctx.Err() != nil || flowCtx.Err() == nil || n.state.Load().allowed(f.src, f.dst) {
+		t.Fatal("removed ACL grant left flow active")
+	}
+}
+
+func pair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	a, err := net.DialTCP("tcp4", nil, l.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+	b, err := l.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	return a, b
+}
+
+func TestRelay(t *testing.T) {
+	for _, mode := range []string{"half-close", "cancel", "idle"} {
+		t.Run(mode, func(t *testing.T) {
+			client, a := pair(t)
+			b, origin := pair(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			idle := time.Minute
+			if mode == "idle" {
+				idle = 100 * time.Millisecond
+			}
+			done := make(chan struct{})
+			go func() { relay(ctx, a, b, idle); close(done) }()
+			switch mode {
+			case "half-close":
+				for _, end := range []*net.TCPConn{client, origin} {
+					end.SetDeadline(time.Now().Add(2 * time.Second))
+				}
+				for _, p := range [][2]*net.TCPConn{{client, origin}, {origin, client}} {
+					if _, err := p[0].Write([]byte("body")); err != nil {
+						t.Fatal(err)
+					}
+					if err := p[0].CloseWrite(); err != nil {
+						t.Fatal(err)
+					}
+					if data, err := io.ReadAll(p[1]); err != nil || string(data) != "body" {
+						t.Fatalf("got %q %v", data, err)
+					}
+				}
+			case "cancel":
+				cancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("stuck relay")
+			}
+		})
+	}
+}
+
+func TestPeerExpiration(t *testing.T) {
+	nm := testMap()
+	p := nm.Peers[0].AsStruct()
+	p.KeyExpiry = time.Now().Add(time.Minute)
+	nm.Peers[0] = p.View()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	d := &device{updates: make(chan string, 2), applied: make(chan struct{}, 2)}
+	d.applied <- struct{}{}
+	d.applied <- struct{}{}
+	n := &node{ctx: ctx, fail: cancel, dev: d, public: nm.NodeKey}
+	n.UpdateFullNetmap(nm)
+	if len(n.state.Load().peers) != 1 {
+		t.Fatal("missing live peer")
+	}
+	n.expire(p.KeyExpiry)
+	if ctx.Err() != nil || len(n.state.Load().peers) != 0 || <-d.updates == "" || <-d.updates != "" {
+		t.Fatal("expired peer was not removed")
+	}
+}

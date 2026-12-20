@@ -1,3 +1,9 @@
+mode: userspace  # userspace (default) / kernel (experimental Linux IPv4 TCP)
+kernel:  # only used in kernel mode; see docs/kernel-exit.md
+  endpoint: ""  # required in kernel mode, local public IPv4 address
+  cc: bbr  # bbr / cubic, independent of userspace congestion settings
+  state_file: ./state/kernel.json
+
 tailscale:
   hostname: warp2tailscale-exit
   port: 0  # UDP listen port, 0 selects automatically

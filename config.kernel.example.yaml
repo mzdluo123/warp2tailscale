@@ -1,0 +1,24 @@
+# Experimental Linux direct-only IPv4 TCP exit. No DNS, UDP or IPv6.
+# Replace the documentation address with the server's local public IPv4.
+mode: kernel
+tailscale:
+  hostname: w2-kernel
+  port: 0  # random UDP port
+  state_dir: ./state/tsnet  # userspace identity only
+kernel:
+  endpoint: 192.0.2.1
+  cc: bbr  # bbr / cubic
+  state_file: ./state/kernel.json
+  control: https://controlplane.tailscale.com
+egress:
+  mode: direct
+tcp:
+  idle_timeout: 1h
+runtime:
+  max_procs: 1
+# Defaults for switching this file back to userspace mode.
+congestion:
+  type: bbr
+policy:
+  udp: all
+  icmp: true

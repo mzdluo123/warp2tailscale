@@ -71,6 +71,7 @@ import (
 
 // Direct is the client that connects to a tailcontrol server for a node.
 type Direct struct {
+	nodeVersion       tailcfg.CapabilityVersion
 	httpc             *http.Client // HTTP client used to do TLS requests to control (just https://controlplane.tailscale.com/key?v=123)
 	interceptedDial   *atomic.Bool // if non-nil, pointer to bool whether ScreenTime intercepted our dial
 	dialer            *tsdial.Dialer
@@ -136,6 +137,10 @@ type Observer interface {
 }
 
 type Options struct {
+	// KernelWireGuard identifies a native Linux WireGuard endpoint. Its wire
+	// protocol is distinct from the userspace engine introduced at cap 152.
+	KernelWireGuard bool
+
 	Persist              persist.Persist                    // initial persistent data
 	GetMachinePrivateKey func() (key.MachinePrivate, error) // returns the machine key to use
 	ServerURL            string                             // URL of the tailcontrol server
@@ -367,7 +372,12 @@ func NewDirect(opts Options) (*Direct, error) {
 		httpc = &http.Client{Transport: tr}
 	}
 
+	nodeVersion := tailcfg.CurrentCapabilityVersion
+	if opts.KernelWireGuard {
+		nodeVersion = 151
+	}
 	c := &Direct{
+		nodeVersion:       nodeVersion,
 		httpc:             httpc,
 		interceptedDial:   interceptedDial,
 		controlKnobs:      opts.ControlKnobs,
@@ -805,7 +815,7 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 
 	// URL and httpc are protocol specific.
 
-	request.Version = tailcfg.CurrentCapabilityVersion
+	request.Version = c.nodeVersion
 	httpc, err := c.getNoiseClient()
 	if err != nil {
 		return regen, opt.URL, nil, fmt.Errorf("getNoiseClient: %w", err)
@@ -1093,7 +1103,7 @@ func (c *Direct) sendMapRequest(ctx context.Context, isStreaming bool, nu Netmap
 	nodeKey := persist.PublicNodeKey()
 
 	request := &tailcfg.MapRequest{
-		Version:                 tailcfg.CurrentCapabilityVersion,
+		Version:                 c.nodeVersion,
 		KeepAlive:               true,
 		NodeKey:                 nodeKey,
 		DiscoKey:                discoKey,

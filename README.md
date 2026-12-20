@@ -2,6 +2,15 @@
 
 一个单进程、零内核模块、不改宿主机路由的 **Tailscale 出口节点（Exit Node）+ 内置 HTTP/SOCKS5 代理**。它在进程内用 gVisor 用户态 TCP 栈接管客户端流量，提供针对高延迟/高丢包链路优化的 **BBR** 与 **TCP Brutal** 拥塞控制。默认经宿主机网络**直接出站**，也可切换为内置 **Cloudflare WARP（MASQUE）** 出站。
 
+通过配置文件顶层的 `mode` 选择工作模式，修改后重启生效。旧配置默认使用 `userspace`。工作模式与 `egress.mode`（出站方式）分别设置。
+
+| 工作模式 | 配置示例 | 适用范围 |
+|---|---|---|
+| `userspace` | [config.example.yaml](config.example.yaml) | 默认用户态出口，支持 direct 和 WARP |
+| `kernel` | [config.kernel.example.yaml](config.kernel.example.yaml) | [Linux 内核出口实验](docs/kernel-exit.md)，仅直连 IPv4 TCP，需填写 `kernel.endpoint`，暂不支持 DNS、UDP 和 IPv6 |
+
+内核模式需要用 `CGO_ENABLED=1 go build -o exitnode ./cmd/exitnode` 编译，并具备创建网络命名空间和配置网络的权限。
+
 ```text
 Tailscale 客户端 ⇄ WireGuard ⇄ warp2tailscale (tsnet + gVisor BBR/Brutal + RACK)
                                    ├─ egress: direct ──► 宿主机网络直接出站（默认）──► 公网

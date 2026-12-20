@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run a local Linux stock-client download through a per-datagram WAN emulator.
 # W2_WARP_BIN_DIR selects the full-exit benchmark (w2-exit and w2-peer).
+# W2_KERNEL_EXIT selects the experimental IPv4 TCP binary (direct full exit only).
 # W2_BENCH_CONFIG selects a local template for congestion and TCP settings.
 # W2_EGRESS selects warp/direct. W2_BRUTAL_MBPS selects a per-peer target.
 # W2_ONE_WAY_MS and W2_LOSS_PERCENT apply to both WAN directions.
@@ -21,7 +22,7 @@ if (( $# < 5 || $# > 7 )); then
 fi
 if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
   exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 \
-    W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
+    W2_KERNEL_EXIT="${W2_KERNEL_EXIT:-}" W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
     W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
     W2_ONE_WAY_MS="${W2_ONE_WAY_MS:-90}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" \
     W2_DOWN_LOSS_PERCENT="${W2_DOWN_LOSS_PERCENT:-}" W2_UP_LOSS_PERCENT="${W2_UP_LOSS_PERCENT:-}" \
@@ -60,6 +61,11 @@ cleanup() {
   if [[ -n ${client_pid:-} ]]; then kill "$client_pid" 2>/dev/null || true; fi
   if [[ -n ${server_pid:-} ]]; then kill "$server_pid" 2>/dev/null || true; fi
   for pid in ${gateway_pid:-} ${control_pid:-}; do kill "$pid" 2>/dev/null || true; done
+  if [[ -n ${W2_KERNEL_EXIT:-} && -n ${client_pid:-} ]]; then
+    # The direct-only peer has no DERP fallback during client shutdown.
+    for ((i=0; i<20; i++)); do kill -0 "$client_pid" 2>/dev/null || break; sleep .1; done
+    kill -KILL "$client_pid" 2>/dev/null || true
+  fi
   wait || true
   rm -rf "$work"
 }
@@ -110,10 +116,13 @@ elif [[ -n ${W2_NFT_LOSS_PERMILLE:-} ]]; then
 fi
 
 target=""
+if [[ -n ${W2_KERNEL_EXIT:-} ]]; then
+  [[ -x $W2_KERNEL_EXIT && -n ${W2_WARP_BIN_DIR:-} && ${W2_EGRESS:-warp} == direct && -z ${W2_BRUTAL_MBPS:-} ]] || exit 2
+fi
 if [[ -n ${W2_WARP_BIN_DIR:-} ]]; then
   mode=${W2_EGRESS:-warp}
   [[ $mode == warp || $mode == direct ]] || exit 2
-  [[ -x $W2_WARP_BIN_DIR/w2-peer && -x $W2_WARP_BIN_DIR/w2-exit ]]
+  [[ -x $W2_WARP_BIN_DIR/w2-peer && ( -x $W2_WARP_BIN_DIR/w2-exit || -n ${W2_KERNEL_EXIT:-} ) ]]
   receive=${W2_RECEIVE_BYTES:-4194304}
   [[ $receive =~ ^[0-9]+$ ]] && (( receive >= 4096 && receive <= 67108864 )) || exit 2
   # The client cannot route directly to this isolated HTTP origin.
@@ -159,21 +168,26 @@ CONFIG
   control_pid=$!
   for ((i=0; i<100; i++)); do [[ -f $work/control ]] && break; sleep .1; done
   [[ -s $work/control ]]
-  template=${W2_BENCH_CONFIG:-$(dirname "$0")/../config.example.yaml}
-  sed -e "s|^    config_path: .*|    config_path: $work/warp.json|" -e "s|^  state_dir: .*|  state_dir: $work/server-state|" \
-      -e 's/hostname: .*/hostname: warpbench/' -e "s/^  client_send_buffer_bytes: .*/  client_send_buffer_bytes: $buffer/" \
-      -e 's/^  type: .*/  type: bbr/' -e 's/^    server_upload_mbps: .*/    server_upload_mbps: 0/' \
-      -e 's/^    client_download_mbps: .*/    client_download_mbps: 0/' \
-      "$template" >"$work/exit.yaml"
-  if [[ -n ${W2_BRUTAL_MBPS:-} ]]; then
-    [[ $W2_BRUTAL_MBPS =~ ^[0-9]+([.][0-9]+)?$ ]] || exit 2
-    sed -i -e 's/^  type: bbr/  type: brutal/' \
-      -e "s/^    target_mbps_per_peer: .*/    target_mbps_per_peer: $W2_BRUTAL_MBPS/" "$work/exit.yaml"
+  if [[ -n ${W2_KERNEL_EXIT:-} ]]; then
+    GOMAXPROCS=${W2_MAX_PROCS:-1} taskset -c "$cpu" "$W2_KERNEL_EXIT" -control "$(cat "$work/control")" \
+      -hostname warpbench -endpoint 192.0.2.1 -state "$work/kernel.json" >"$work/server.log" 2>&1 &
+  else
+    template=${W2_BENCH_CONFIG:-$(dirname "$0")/../config.example.yaml}
+    sed -e "s|^    config_path: .*|    config_path: $work/warp.json|" -e "s|^  state_dir: .*|  state_dir: $work/server-state|" \
+        -e 's/hostname: .*/hostname: warpbench/' -e "s/^  client_send_buffer_bytes: .*/  client_send_buffer_bytes: $buffer/" \
+        -e 's/^  type: .*/  type: bbr/' -e 's/^    server_upload_mbps: .*/    server_upload_mbps: 0/' \
+        -e 's/^    client_download_mbps: .*/    client_download_mbps: 0/' \
+        "$template" >"$work/exit.yaml"
+    if [[ -n ${W2_BRUTAL_MBPS:-} ]]; then
+      [[ $W2_BRUTAL_MBPS =~ ^[0-9]+([.][0-9]+)?$ ]] || exit 2
+      sed -i -e 's/^  type: bbr/  type: brutal/' \
+        -e "s/^    target_mbps_per_peer: .*/    target_mbps_per_peer: $W2_BRUTAL_MBPS/" "$work/exit.yaml"
+    fi
+    [[ ${W2_MAX_PROCS:-1} =~ ^[1-9][0-9]*$ ]] || exit 2
+    sed -i "s/^  max_procs: .*/  max_procs: ${W2_MAX_PROCS:-1}/" "$work/exit.yaml"
+    sed -i "s/^  mode: .*/  mode: $mode/" "$work/exit.yaml"
+    TS_CONTROL_URL="$(cat "$work/control")" GOMAXPROCS=${W2_MAX_PROCS:-1} taskset -c "$cpu" "$W2_WARP_BIN_DIR/w2-exit" -config "$work/exit.yaml" -tcp-receive-buffer "$receive" >"$work/server.log" 2>&1 &
   fi
-  [[ ${W2_MAX_PROCS:-1} =~ ^[1-9][0-9]*$ ]] || exit 2
-  sed -i "s/^  max_procs: .*/  max_procs: ${W2_MAX_PROCS:-1}/" "$work/exit.yaml"
-  sed -i "s/^  mode: .*/  mode: $mode/" "$work/exit.yaml"
-  TS_CONTROL_URL="$(cat "$work/control")" GOMAXPROCS=${W2_MAX_PROCS:-1} taskset -c "$cpu" "$W2_WARP_BIN_DIR/w2-exit" -config "$work/exit.yaml" -tcp-receive-buffer "$receive" >"$work/server.log" 2>&1 &
   server_pid=$!
   target=11.0.0.1
 else
@@ -186,14 +200,18 @@ fi
 client_pid=$!
 for ((i=0; i<300; i++)); do
   [[ -f $work/ready ]] && break
+  kill -0 "$server_pid" 2>/dev/null || break
   sleep .1
 done
 if [[ ! -f $work/ready ]]; then cat "$work/server.log" >&2; exit 1; fi
 mapfile -t info <"$work/ready"
 ts=("${client[@]}" "$client_bin/tailscale" --socket="$work/sock")
 "${ts[@]}" up --login-server="${info[0]}" --accept-dns=false --netfilter-mode=off --hostname=stock --timeout=30s
-"${ts[@]}" ping --until-direct=true --c=20 --timeout=1s "${info[1]}" | tee "$work/ping"
-grep -q 'via 192.0.2.1:' "$work/ping"
+# Exercise cold direct discovery on the first TCP request in kernel mode.
+if [[ -z ${W2_KERNEL_EXIT:-} ]]; then
+  "${ts[@]}" ping --until-direct=true --c=20 --timeout=1s "${info[1]}" | tee "$work/ping"
+  grep -q 'via 192.0.2.1:' "$work/ping"
+fi
 if [[ -z $target ]]; then
   if (( netem )); then
     "${router[@]}" tc filter add dev east parent 1: protocol ip prio 2 u32 match ip protocol 6 0xff match ip sport "${info[2]}" 0xffff action drop
@@ -221,11 +239,17 @@ else
     grep 'MASQUE connected ready=true' "$work/server.log"
   fi
   origins=(11.0.0.1)
-  [[ ! -d /proc/sys/net/ipv6 ]] || origins+=('[2001:4860:ffff::1]')
+  [[ -n ${W2_KERNEL_EXIT:-} || ! -d /proc/sys/net/ipv6 ]] || origins+=('[2001:4860:ffff::1]')
   for origin in "${origins[@]}"; do
     [[ $("${client[@]}" curl -gsSf --retry 2 --max-time 15 "http://$origin:8080/probe") == warpbench-origin ]]
   done
-  grep 'advertised exit routes' "$work/server.log"
+  if [[ -n ${W2_KERNEL_EXIT:-} ]]; then
+    "${ts[@]}" status | grep 'direct 192.0.2.1:'
+    grep 'kernel TCP exit' "$work/server.log"
+    echo "CPU and RSS below cover the process only, excluding kernel WG workers and socket memory."
+  else
+    grep 'advertised exit routes' "$work/server.log"
+  fi
 fi
 result=0
 "${client[@]}" python3 - "${target:-${info[1]}}" "$server_pid" "$flows" "$seconds" "$target" <<'PY' || result=$?

@@ -48,6 +48,14 @@ func run(parent context.Context, cfg Config) error {
 	} else if json.Unmarshal(data, &id) != nil || id.Control != cfg.Control || id.Machine.IsZero() {
 		return errors.New("invalid identity or control server mismatch")
 	}
+	if id.Persist.PrivateNodeKey.IsZero() {
+		// Save the node key before interactive login so an approval granted
+		// after an auth URL expires or the process restarts still applies.
+		id.Persist.PrivateNodeKey = key.NewNode()
+		if err := saveIdentity(cfg.State, id); err != nil {
+			return err
+		}
+	}
 	auth := os.Getenv("TS_AUTHKEY")
 	os.Unsetenv("TS_AUTHKEY")
 	bus := eventbus.New()
@@ -86,7 +94,17 @@ func run(parent context.Context, cfg Config) error {
 	url, err := cl.TryLogin(ctx, controlclient.LoginDefault)
 	for err == nil && url != "" {
 		log.Printf("Authenticate at %s", url)
-		url, err = cl.WaitLoginURL(ctx, url)
+		if url, err = cl.WaitLoginURL(ctx, url); err != nil && ctx.Err() == nil {
+			// The control server drops idle auth URLs; register the saved key
+			// again to pick up an approval or obtain a fresh URL.
+			log.Printf("login wait: %v; retrying", err)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+			url, err = cl.TryLogin(ctx, controlclient.LoginDefault)
+		}
 	}
 	if err != nil {
 		return err
@@ -132,7 +150,7 @@ func run(parent context.Context, cfg Config) error {
 			})
 			return
 		},
-		IdleTimeout: cfg.ProxyIdle, TCPIdleTimeout: cfg.Idle, DNSOnly: cfg.DNSOnly, BlockQUIC: cfg.BlockQUIC, Quiet: cfg.Quiet, DefaultCC: cfg.CC,
+		IdleTimeout: cfg.ProxyIdle, TCPIdleTimeout: cfg.Idle, DNSOnly: cfg.DNSOnly, BlockQUIC: cfg.BlockQUIC, Quiet: cfg.Quiet,
 	}
 	if err := n.startDatagrams(); err != nil {
 		return err
@@ -144,11 +162,25 @@ func run(parent context.Context, cfg Config) error {
 		go n.serve(ln)
 	}
 	go func() {
+		// Keep the device and port across control stream drops, e.g. when
+		// the address the stream used disappears; reconnect with backoff.
+		delay := time.Second
 		for ctx.Err() == nil {
-			if err := cl.PollNetMap(ctx, n); err != nil {
-				fail(fmt.Errorf("control map: %w", err))
+			start := time.Now()
+			err := cl.PollNetMap(ctx, n)
+			if ctx.Err() != nil {
 				return
 			}
+			if time.Since(start) > time.Minute {
+				delay = time.Second
+			}
+			log.Printf("control map: %v; reconnecting in %v", err, delay)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			delay = min(2*delay, 30*time.Second)
 		}
 	}()
 	ticker := time.NewTicker(time.Second)

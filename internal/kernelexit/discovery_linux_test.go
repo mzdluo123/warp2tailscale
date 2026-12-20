@@ -79,7 +79,7 @@ func TestProbeTargets(t *testing.T) {
 	p := nm.Peers[0].AsStruct()
 	p.Endpoints = []netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:1234"), netip.MustParseAddrPort("1.1.1.1:43102")}
 	for _, allow := range []bool{true, false} {
-		p.MachineAuthorized = allow
+		p.Expired = !allow
 		nm.Peers[0] = p.View()
 		s, _, err := buildSnapshot(nm, time.Now())
 		if err != nil {

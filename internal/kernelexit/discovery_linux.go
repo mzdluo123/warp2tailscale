@@ -24,6 +24,7 @@ import (
 
 type endpointPublisher interface {
 	SetEndpoints([]tailcfg.Endpoint) bool
+	SetNetInfo(*tailcfg.NetInfo) bool
 	SendUpdate(context.Context) error
 }
 
@@ -112,11 +113,50 @@ func (d *discovery) endpoints(explicit string, local []netip.Addr, now time.Time
 	return out
 }
 
-func publish(ctx context.Context, cl endpointPublisher, eps []tailcfg.Endpoint, force bool) error {
+// netInfo summarizes the STUN results the way netcheck reports them, so the
+// control plane shows UDP, IPv6 and mapping behavior. No home DERP is set:
+// this node cannot be reached through DERP.
+func (d *discovery) netInfo(now time.Time) *tailcfg.NetInfo {
+	ni := &tailcfg.NetInfo{}
+	ni.OSHasIPv6.Set(d.sockets[1] != nil)
+	var v4, v6 []netip.AddrPort
+	d.mu.Lock()
+	for _, m := range d.mapped {
+		if now.Sub(m.seen) > 90*time.Second {
+			continue
+		}
+		if m.endpoint.Addr().Is4() {
+			v4 = append(v4, m.endpoint)
+		} else {
+			v6 = append(v6, m.endpoint)
+		}
+	}
+	d.mu.Unlock()
+	if len(v4)+len(v6) == 0 {
+		return ni
+	}
+	ni.WorkingUDP.Set(true)
+	ni.WorkingIPv6.Set(len(v6) > 0)
+	if len(v4) > 1 || len(v6) > 1 {
+		varies := slices.ContainsFunc(v4, func(a netip.AddrPort) bool { return a != v4[0] }) ||
+			slices.ContainsFunc(v6, func(a netip.AddrPort) bool { return a != v6[0] })
+		ni.MappingVariesByDestIP.Set(varies)
+	}
+	return ni
+}
+
+func publish(ctx context.Context, cl endpointPublisher, eps []tailcfg.Endpoint, ni *tailcfg.NetInfo, force bool) error {
 	if len(eps) == 0 {
 		return errors.New("no usable UDP endpoints")
 	}
-	if !cl.SetEndpoints(eps) && !force {
+	changed := cl.SetEndpoints(eps)
+	if changed {
+		log.Printf("endpoints=%v", eps)
+	}
+	if cl.SetNetInfo(ni) {
+		changed = true
+	}
+	if !changed && !force {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -136,7 +176,7 @@ func (n *node) startDiscovery(cl endpointPublisher, dk key.DiscoPrivate) error {
 	}
 	eps := d.endpoints(n.cfg.Endpoint, local, time.Now())
 	d.start(n)
-	if err = publish(n.ctx, cl, eps, true); err != nil {
+	if err = publish(n.ctx, cl, eps, d.netInfo(time.Now()), true); err != nil {
 		d.close()
 		return err
 	}
@@ -218,7 +258,8 @@ func (n *node) maintainDiscovery(cl endpointPublisher, d *discovery, local []net
 }
 
 func (n *node) updateEndpoints(cl endpointPublisher, d *discovery, local []netip.Addr, retry bool) bool {
-	err := publish(n.ctx, cl, d.endpoints(n.cfg.Endpoint, local, time.Now()), retry)
+	now := time.Now()
+	err := publish(n.ctx, cl, d.endpoints(n.cfg.Endpoint, local, now), d.netInfo(now), retry)
 	if err != nil {
 		log.Printf("refresh endpoints: %v", err)
 	}
@@ -287,11 +328,13 @@ func (n *node) rotateDiscovery(cl endpointPublisher, old *discovery, local []net
 			}
 		}
 	}
-	eps := next.endpoints(n.cfg.Endpoint, local, time.Now())
-	if err = publish(n.ctx, cl, eps, true); err != nil {
+	now := time.Now()
+	eps := next.endpoints(n.cfg.Endpoint, local, now)
+	if err = publish(n.ctx, cl, eps, next.netInfo(now), true); err != nil {
 		next.close()
 		rollback()
-		if restore := publish(n.ctx, cl, old.endpoints(n.cfg.Endpoint, local, time.Now()), true); restore != nil {
+		now = time.Now()
+		if restore := publish(n.ctx, cl, old.endpoints(n.cfg.Endpoint, local, now), old.netInfo(now), true); restore != nil {
 			log.Printf("will retry restoring endpoints: %v", restore)
 		}
 		return nil, err

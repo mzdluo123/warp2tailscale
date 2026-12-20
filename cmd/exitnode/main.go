@@ -188,7 +188,14 @@ func (cfg config) kernelConfig() kernelexit.Config {
 		_, str, _ := net.SplitHostPort(cfg.Proxy.Listen)
 		port, _ = strconv.ParseUint(str, 10, 16)
 	}
+	// kernel.cc brutal: per-device rate and gain for the tcp-brutal module.
+	b := cfg.Congestion.Brutal
+	gain := uint32(20)
+	if b.Gain != nil {
+		gain = uint32(math.Round(*b.Gain * 10))
+	}
 	return kernelexit.Config{
+		BrutalRate: uint64(math.Round(cmp.Or(b.Target, b.ClientDownload) * 125000)), BrutalGain: gain,
 		PortRotation: cfg.Kernel.PortRotation, HolePunch: cfg.Kernel.HolePunch,
 		Sockmap: cfg.Kernel.Sockmap, NAT: cfg.Kernel.NAT,
 		DNS: dns, CacheEntries: cfg.DNS.CacheEntries,

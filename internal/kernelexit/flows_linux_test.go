@@ -26,7 +26,7 @@ import (
 func testMap() *netmap.NetworkMap {
 	all := netip.MustParsePrefix("0.0.0.0/0")
 	src := netip.MustParsePrefix("100.64.0.2/32")
-	peer := &tailcfg.Node{Key: key.NewNode().Public(), DiscoKey: key.NewDisco().Public(), MachineAuthorized: true, Addresses: []netip.Prefix{src}, AllowedIPs: []netip.Prefix{src, all}}
+	peer := &tailcfg.Node{Key: key.NewNode().Public(), DiscoKey: key.NewDisco().Public(), Addresses: []netip.Prefix{src}, AllowedIPs: []netip.Prefix{src, all}}
 	self := &tailcfg.Node{Key: key.NewNode().Public(), MachineAuthorized: true, AllowedIPs: []netip.Prefix{all}}
 	return &netmap.NetworkMap{NodeKey: self.Key, SelfNode: self.View(), Peers: []tailcfg.NodeView{peer.View()}, PacketFilter: []filter.Match{{
 		IPProto: views.SliceOf([]ipproto.Proto{ipproto.TCP}), Srcs: []netip.Prefix{src},
@@ -58,7 +58,7 @@ func TestExitPolicy(t *testing.T) {
 			t.Errorf("%v: got %v", tc, got)
 		}
 	}
-	for _, kind := range []string{"expired", "unsigned", "unauthorized", "unapproved", "wrong prefix"} {
+	for _, kind := range []string{"expired", "unsigned", "unapproved", "wrong prefix"} {
 		nm := testMap()
 		peer := nm.Peers[0].AsStruct()
 		switch kind {
@@ -66,8 +66,6 @@ func TestExitPolicy(t *testing.T) {
 			peer.KeyExpiry = time.Now().Add(-time.Minute)
 		case "unsigned":
 			peer.UnsignedPeerAPIOnly = true
-		case "unauthorized":
-			peer.MachineAuthorized = false
 		case "unapproved":
 			self := nm.SelfNode.AsStruct()
 			self.AllowedIPs = nil

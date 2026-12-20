@@ -2,7 +2,7 @@
 
 `cmd/exitnode` 通过 YAML 顶层 `mode: kernel` 选择 Linux 内核出口。它让官方客户端通过直连 UDP 使用 Linux WireGuard，在出口本机终结 IPv4 和 IPv6 TCP，再连接公网目的地址。省略 `mode` 或设为 `userspace` 时沿用原有出口。更改后需要重启。
 
-**实验功能。** 仅支持 UDP 直连。客户端必须能访问配置的端点，UDP 被封锁时没有 DERP 回退。暂不支持 WARP、Brutal、限速、双发和 Tailnet Lock。请先用独立客户端验证。
+**实验功能。** 仅支持 UDP 直连。客户端必须能访问配置的端点，UDP 被封锁时没有 DERP 回退。暂不支持 WARP、按线路容量限速、双发和 Tailnet Lock。Brutal 需要宿主机安装 tcp-brutal 内核模块，见下文。请先用独立客户端验证。
 
 ## 数据路径
 
@@ -41,6 +41,24 @@ kernel:
 - `kernel.port_rotation` 是额外的本地选项，仅在 `tailscale.port: 0` 时生效。显式设置 `6h` 可恢复每 6 小时轮换，非零周期至少 10 秒。旧配置若已写明 `6h`，请改为 `0s` 或删除该项以使用新默认值。
 - 轮换保留 wg0、节点密钥和对端配置。发布失败会尝试恢复原端口。新旧 WireGuard 端口不同时收包，控制面同步和 NAT 重新建映射期间可能短暂断流。静态端口转发环境建议固定端口。
 - 仅实现部分 Tailscale 直连发现，未实现 DERP 中继、经 DERP 的 CallMeMaybe 协调或路由器端口映射。对称 NAT、严格防火墙和禁用 UDP 的网络仍可能无法直连。
+
+## TCP Brutal
+
+`kernel.cc: brutal` 让客户端方向的 TCP 使用 [tcp-brutal](https://github.com/HyNetworks/tcp-brutal) 内核模块，需要 v2 及以上版本（支持分组）。先在宿主机安装并加载模块，确认 `cat /proc/sys/net/ipv4/tcp_available_congestion_control` 含 `brutal`。
+
+```yaml
+kernel:
+  cc: brutal
+congestion:
+  brutal:
+    client_download_mbps: 80  # 单台设备的总速率
+    cwnd_gain: 2.0            # 可选，默认 2.0
+```
+
+- 速率取 `congestion.brutal.target_mbps_per_peer`，未设置时取 `client_download_mbps`。按设备节点密钥分组，同一设备的 IPv4、IPv6 透明 TCP、代理和 PeerAPI DNS 连接共享这个速率。
+- 速率直接交给内核模块，不计入 WireGuard 封装开销，与用户态模式按线路计算的速率略有差别。不支持 `server_upload_mbps` 和代理的 `speed` 凭据。
+- 透明监听器设为 brutal，连接建立后由程序设置速率和分组。设置失败（例如 v1 模块）时该连接改用 bbr，日志只提示一次。
+- 模块的 `brutalctl` 目的地址规则对所有网络命名空间生效。若宿主机有覆盖客户端地址的 locked 规则（例如 `brutalctl add 0.0.0.0/0 75`），IPv4 客户端连接会加入该规则的分组并拒绝程序设置速率，此时按规则速率发送，日志提示一次。需要按设备限速时，再添加更具体的 nolock 规则，例如 `brutalctl add 100.64.0.0/10 75 nolock noroute`。
 
 ## 减少系统调用
 
@@ -95,9 +113,9 @@ sudo ./bin/exitnode -config config.yaml
 
 按日志中的登录链接授权，也可通过进程环境提供 `TS_AUTHKEY`。管理员需要在控制面批准出口路由。身份文件默认写入 `./state/kernel.json`，权限 0600，包含私钥。使用独立的、受保护的目录，勿与其他节点共享身份。
 
-两种模式共用 `tailscale.hostname`、`tailscale.port`、`tcp.idle_timeout` 和 `runtime.max_procs`。内核模式使用 `kernel.state_file`、`kernel.control` 和 `kernel.cc`（默认 bbr，可选 cubic），要求 `egress.mode: direct`。用户态的拥塞控制参数和缓冲区不应用于内核模式。命令行 `-cc` 优先于配置文件。原有无 CGO 构建仅支持用户态，选择内核模式时会报错。现有安装脚本和非特权 systemd 服务不会自动配置内核模式所需权限。
+两种模式共用 `tailscale.hostname`、`tailscale.port`、`tcp.idle_timeout` 和 `runtime.max_procs`。内核模式使用 `kernel.state_file`、`kernel.control` 和 `kernel.cc`（默认 bbr，可选 cubic 或 brutal），要求 `egress.mode: direct`。除 brutal 的速率和 `cwnd_gain` 外，用户态的拥塞控制参数和缓冲区不应用于内核模式。命令行 `-cc` 优先于配置文件。原有无 CGO 构建仅支持用户态，选择内核模式时会报错。现有安装脚本和非特权 systemd 服务不会自动配置内核模式所需权限。
 
-仍可单独构建 `cmd/kernel-exit` 供测试脚本调用，可用命令行参数 `-nat`、`-sockmap`、`-endpoint`、`-hole-punch=false`、`-port` 和 `-port-rotation`。只在本地测试控制面与 Linux 客户端上验证过，未接入真实账号或验证其他平台。
+仍可单独构建 `cmd/kernel-exit` 供测试脚本调用，可用命令行参数 `-nat`、`-sockmap`、`-endpoint`、`-hole-punch=false`、`-port`、`-port-rotation`，以及配合 `-cc brutal` 的 `-brutal-mbps` 和 `-brutal-gain`。只在本地测试控制面与 Linux 客户端上验证过，未接入真实账号或验证其他平台。
 
 ## 隔离测试
 

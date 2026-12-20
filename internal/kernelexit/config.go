@@ -25,6 +25,10 @@ type Config struct {
 	Control                  string
 	Idle                     time.Duration
 	CC                       string
+	// BrutalRate (bytes/s) and BrutalGain (tenths) apply per device when CC
+	// is brutal; all flows of one device share the rate.
+	BrutalRate               uint64
+	BrutalGain               uint32
 	DNS                      []netip.AddrPort
 	CacheEntries             int
 	DNSOnly, BlockQUIC, ICMP bool
@@ -46,8 +50,15 @@ func (c Config) Validate() error {
 	if c.ProxyPort == peerAPIPort || c.ProxyIdle < 0 {
 		return errors.New("invalid proxy settings or reserved PeerAPI port")
 	}
-	if c.CC != "bbr" && c.CC != "cubic" {
-		return errors.New("kernel.cc must be bbr or cubic")
+	switch c.CC {
+	case "bbr", "cubic":
+	case "brutal":
+		// 0.5 Mbps to 1 Tbps, gain 0.5x to 8x as in userspace mode.
+		if c.BrutalRate < 62500 || c.BrutalRate > 125e9 || c.BrutalGain < 5 || c.BrutalGain > 80 {
+			return errors.New("kernel.cc brutal needs congestion.brutal.client_download_mbps 0.5..1000000 and cwnd_gain 0.5..8.0")
+		}
+	default:
+		return errors.New("kernel.cc must be bbr, cubic or brutal")
 	}
 	if c.Idle < time.Second {
 		return errors.New("kernel TCP idle timeout must be at least one second")

@@ -36,7 +36,8 @@ func TestKernelConfig(t *testing.T) {
 	for _, edit := range []func(*config){
 		func(c *config) { c.Proxy.Enabled = true; c.Proxy.Listen = "127.0.0.1:1080" },
 		func(c *config) { c.Egress.Mode = "warp" },
-		func(c *config) { c.Kernel.CC = "brutal" },
+		func(c *config) { c.Kernel.CC = "brutal"; c.Congestion.Brutal.ClientDownload = 0 },
+		func(c *config) { c.Kernel.CC = "reno" },
 		func(c *config) { c.Kernel.Endpoint = "::1" },
 		func(c *config) { c.Kernel.PortRotation = time.Second },
 		func(c *config) { c.Kernel.PortRotation = -time.Hour },
@@ -47,6 +48,14 @@ func TestKernelConfig(t *testing.T) {
 		if bad.validate() == nil {
 			t.Errorf("accepted invalid configuration: %+v", bad)
 		}
+	}
+	gain := 1.5
+	c.Kernel.CC, c.Congestion.Brutal.ClientDownload, c.Congestion.Brutal.Gain = "brutal", 80, &gain
+	if err := c.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if k := c.kernelConfig(); k.CC != "brutal" || k.BrutalRate != 10_000_000 || k.BrutalGain != 15 {
+		t.Fatalf("brutal options: rate=%d gain=%d", k.BrutalRate, k.BrutalGain)
 	}
 }
 

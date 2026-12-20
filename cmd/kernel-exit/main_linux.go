@@ -25,7 +25,9 @@ func main() {
 	state := flag.String("state", "./state/kernel.json", "private identity file")
 	control := flag.String("control", kernelexit.DefaultControl, "coordination server")
 	idle := flag.Duration("idle", time.Hour, "TCP idle timeout")
-	cc := flag.String("cc", "bbr", "Linux TCP congestion control (bbr or cubic)")
+	cc := flag.String("cc", "bbr", "Linux TCP congestion control (bbr, cubic or brutal)")
+	brutalMbps := flag.Float64("brutal-mbps", 80, "per-device rate with -cc brutal (tcp-brutal v2 module)")
+	brutalGain := flag.Uint("brutal-gain", 20, "brutal cwnd gain in tenths")
 	nat := flag.Bool("nat", false, "route UDP and ping through a host veth and nftables NAT")
 	sockmap := flag.Bool("sockmap", false, "use eBPF SOCKHASH for TCP tunnels")
 	icmp := flag.Bool("icmp", true, "relay echo requests")
@@ -37,7 +39,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := kernelexit.Config{PortRotation: *rotation, HolePunch: *punch, NAT: *nat, Sockmap: *sockmap, ICMP: *icmp, ProxyPort: uint16(*proxyPort), Quiet: true, Endpoint: *endpoint, Port: uint16(*port), Hostname: *host, State: *state, Control: *control, Idle: *idle, CC: *cc}
+	cfg := kernelexit.Config{PortRotation: *rotation, HolePunch: *punch, NAT: *nat, Sockmap: *sockmap, ICMP: *icmp, ProxyPort: uint16(*proxyPort), Quiet: true, Endpoint: *endpoint, Port: uint16(*port), Hostname: *host, State: *state, Control: *control, Idle: *idle, CC: *cc, BrutalRate: uint64(*brutalMbps * 125000), BrutalGain: uint32(*brutalGain)}
 	if err := kernelexit.Run(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}

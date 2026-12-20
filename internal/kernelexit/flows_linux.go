@@ -99,6 +99,8 @@ type node struct {
 	mu       sync.Mutex
 	flows    map[*flow]bool
 	latest   *netmap.NetworkMap
+	// brutalWarned limits the brutal fallback warning to one log line.
+	brutalWarned atomic.Bool
 }
 
 func buildSnapshot(nm *netmap.NetworkMap, now time.Time) (*snapshot, string, error) {
@@ -135,7 +137,9 @@ func buildSnapshot(nm *netmap.NetworkMap, now time.Time) (*snapshot, string, err
 	v4, v6 := slices.Contains(approved, all), slices.Contains(approved, tsaddr.AllIPv6())
 	for _, p := range nm.Peers {
 		exp := p.KeyExpiry()
-		if !p.MachineAuthorized() || p.Expired() || p.UnsignedPeerAPIOnly() || p.Key().IsZero() || p.DiscoKey().IsZero() || (!exp.IsZero() && !now.Before(exp)) {
+		// Control sets MachineAuthorized only on the self node; peers it sends
+		// are already authorized.
+		if p.Expired() || p.UnsignedPeerAPIOnly() || p.Key().IsZero() || p.DiscoKey().IsZero() || (!exp.IsZero() && !now.Before(exp)) {
 			continue
 		}
 		var ips []string
@@ -316,6 +320,9 @@ func (n *node) serve(ln net.Listener) {
 				delete(n.flows, f)
 				n.mu.Unlock()
 			}()
+			if n.cfg.CC == "brutal" {
+				n.setBrutal(c.(*net.TCPConn), state.peers[src])
+			}
 			if state.local[dst.Addr()] {
 				stop := context.AfterFunc(ctx, func() { c.Close() })
 				defer stop()

@@ -8,7 +8,7 @@ kernel:
   endpoint: auto  # optionally advertise an extra IP
   hole_punch: true  # active disco and STUN
   port_rotation: 0s  # optional timer (e.g. 6h) with tailscale.port: 0
-  cc: bbr  # bbr / cubic
+  cc: bbr  # bbr / cubic / brutal (tcp-brutal v2 module, rate from congestion.brutal)
   sockmap: false  # eBPF TCP redirects, requires BPF privileges
   nat: false  # adds host veth + nftables rules, requires host forwarding
   state_file: ./state/kernel.json
@@ -29,6 +29,8 @@ proxy:
 # Defaults for switching this file back to userspace mode.
 congestion:
   type: bbr
+  brutal:
+    client_download_mbps: 80  # per-device rate for kernel.cc: brutal
 policy:
   udp: all  # all / dns-only
   block_quic_443: true  # false allows HTTP/3

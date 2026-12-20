@@ -5,6 +5,8 @@ package kernelexit
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -15,21 +17,38 @@ import (
 	"time"
 
 	"github.com/Diniboy1123/usque/bridge/destination"
+	"tailscale.com/atomicfile"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/netmap"
 )
 
 // Never flush another application's firewall. Host forwarding that was off
-// is turned on for the NAT link only and restored on exit (restore).
+// is turned on for the NAT link only and restored on exit. The host changes
+// are recorded before they happen, so a run that died without cleanup is
+// undone at the next start (recoverNAT).
 type natLink struct {
 	name  string
 	six   bool
 	rules string
 	epoch uint32
-	// restore holds host sysctls (relative to /proc/sys/net) and the values
-	// to write back, in order.
-	restore [][2]string
+	// changes are host sysctls this run turns on; the first applied of them
+	// are in effect. record is the file describing them.
+	changes []sysctlChange
+	applied int
+	record  string
 }
+
+// sysctlChange is a host sysctl relative to /proc/sys/net.
+type sysctlChange struct{ Path, Old, New string }
+
+// natRecord is what a crashed run leaves for its successor to clean.
+type natRecord struct {
+	Link    string
+	Sysctls []sysctlChange
+}
+
+// sysctlRoot is a variable for tests.
+var sysctlRoot = "/proc/sys/net/"
 
 func (l *natLink) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -38,61 +57,114 @@ func (l *natLink) close() {
 	if _, err := net.InterfaceByName(l.name); err == nil {
 		_, _ = command(ctx, "", "ip", "link", "del", l.name)
 	}
-	// Turn forwarding off before the guard rules disappear.
-	for i := len(l.restore) - 1; i >= 0; i-- {
-		if err := writeNetSysctl(l.restore[i][0], l.restore[i][1]); err != nil {
+	// Turn forwarding off before the guard rules disappear. A value someone
+	// else changed since is theirs now.
+	for i := l.applied - 1; i >= 0; i-- {
+		c := l.changes[i]
+		if readNetSysctl(c.Path) != c.New {
+			continue
+		}
+		if err := writeNetSysctl(c.Path, c.Old); err != nil {
 			log.Printf("NAT cleanup: %v", err)
 		}
 	}
-	if _, err := command(ctx, "", "nft", "delete", "table", "inet", l.name); err != nil {
+	// Adding first makes the deletion succeed when the table is already gone.
+	if _, err := command(ctx, fmt.Sprintf("add table inet %[1]s\ndelete table inet %[1]s\n", l.name), "nft", "-f", "-"); err != nil {
 		log.Printf("NAT cleanup: %v", err)
+	}
+	if l.record != "" {
+		if err := os.Remove(l.record); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("NAT cleanup: %v", err)
+		}
 	}
 }
 
+// natRecordPath keeps the record next to the node identity.
+func natRecordPath(state string) string { return state + ".nat" }
+
+// recoverNAT undoes the host changes of a previous run that did not exit
+// cleanly: sysctls it turned on, its nftables table and its veth.
+func recoverNAT(path string) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	var r natRecord
+	if err == nil {
+		err = json.Unmarshal(data, &r)
+	}
+	// The name goes into nft and ip commands: w2 and 12 hex digits.
+	if err == nil && (len(r.Link) != 14 || !strings.HasPrefix(r.Link, "w2") || strings.Trim(r.Link[2:], "0123456789abcdef") != "") {
+		err = fmt.Errorf("bad link name %q", r.Link)
+	}
+	if err != nil {
+		log.Printf("ignoring invalid NAT record %s: %v", path, err)
+		os.Remove(path)
+		return
+	}
+	l := &natLink{name: r.Link, changes: r.Sysctls, applied: len(r.Sysctls), record: path}
+	l.close()
+	log.Printf("cleaned up NAT state of a previous run: link=%s sysctls=%d", r.Link, len(r.Sysctls))
+}
+
 func readNetSysctl(path string) string {
-	b, _ := os.ReadFile("/proc/sys/net/" + path)
+	b, _ := os.ReadFile(sysctlRoot + path)
 	return strings.TrimSpace(string(b))
 }
 
 func writeNetSysctl(path, value string) error {
-	if err := os.WriteFile("/proc/sys/net/"+path, []byte(value), 0); err != nil {
+	if err := os.WriteFile(sysctlRoot+path, []byte(value), 0); err != nil {
 		return fmt.Errorf("sysctl net/%s=%s: %w", path, value, err)
 	}
 	return nil
 }
 
-// enableForwarding turns on the host forwarding the caller found off and
-// records how to undo it. IPv6 forwarding makes interfaces ignore router
-// advertisements, so interfaces that accept them switch to accept_ra=2 first.
-func (l *natLink) enableForwarding(four, six bool) error {
-	set := func(path, value string) error {
-		old := readNetSysctl(path)
-		if err := writeNetSysctl(path, value); err != nil {
-			return err
-		}
-		l.restore = append(l.restore, [2]string{path, old})
-		return nil
-	}
+// forwardingPlan lists the sysctls that turn on the host forwarding found
+// off. IPv6 forwarding makes interfaces ignore router advertisements, so
+// interfaces that accept them switch to accept_ra=2 first.
+func forwardingPlan(four, six bool, link string) ([]sysctlChange, error) {
+	var plan []sysctlChange
+	add := func(path, value string) { plan = append(plan, sysctlChange{path, readNetSysctl(path), value}) }
 	if four {
-		if err := set("ipv4/ip_forward", "1"); err != nil {
-			return err
-		}
+		add("ipv4/ip_forward", "1")
 	}
 	if !six {
-		return nil
+		return plan, nil
 	}
-	dirs, err := os.ReadDir("/proc/sys/net/ipv6/conf")
+	dirs, err := os.ReadDir(sysctlRoot + "ipv6/conf")
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range dirs {
+		if p := "ipv6/conf/" + d.Name() + "/accept_ra"; d.Name() != "all" && d.Name() != link && readNetSysctl(p) == "1" {
+			add(p, "2")
+		}
+	}
+	add("ipv6/conf/all/forwarding", "1")
+	return plan, nil
+}
+
+// writeRecord saves the link name and planned sysctls before any host change.
+func (l *natLink) writeRecord(path string) error {
+	data, err := json.Marshal(natRecord{Link: l.name, Sysctls: l.changes})
 	if err != nil {
 		return err
 	}
-	for _, d := range dirs {
-		if p := "ipv6/conf/" + d.Name() + "/accept_ra"; d.Name() != "all" && d.Name() != l.name && readNetSysctl(p) == "1" {
-			if err := set(p, "2"); err != nil {
-				return err
-			}
-		}
+	if err := atomicfile.WriteFile(path, data, 0600); err != nil {
+		return err
 	}
-	return set("ipv6/conf/all/forwarding", "1")
+	l.record = path
+	return nil
+}
+
+func (l *natLink) enableForwarding() error {
+	for _, c := range l.changes {
+		if err := writeNetSysctl(c.Path, c.New); err != nil {
+			return err
+		}
+		l.applied++
+	}
+	return nil
 }
 
 func (n *node) setupNAT() error {
@@ -111,9 +183,15 @@ func (n *node) setupNAT() error {
 			return fmt.Errorf("NAT transit address conflicts with %s", a)
 		}
 	}
-	ctx := n.ctx
-	if _, err = command(ctx, "", "ip", "link", "add", l.name, "type", "veth", "peer", "name", "uplink", "netns", n.dev.path); err != nil {
-		return err
+	// Forwarding this program turns on carries only the NAT link's traffic;
+	// the guard is in place before forwarding starts.
+	four := readNetSysctl("ipv4/ip_forward") != "1"
+	six := l.six && readNetSysctl("ipv6/conf/all/forwarding") != "1"
+	if l.changes, err = forwardingPlan(four, six, l.name); err != nil {
+		return fmt.Errorf("host forwarding: %w", err)
+	}
+	if err = l.writeRecord(natRecordPath(n.cfg.State)); err != nil {
+		return fmt.Errorf("NAT record: %w", err)
 	}
 	ok := false
 	defer func() {
@@ -121,10 +199,10 @@ func (n *node) setupNAT() error {
 			l.close()
 		}
 	}()
-	// Forwarding this program turns on carries only the NAT link's traffic;
-	// the guard is in place before forwarding starts.
-	four := readNetSysctl("ipv4/ip_forward") != "1"
-	six := l.six && readNetSysctl("ipv6/conf/all/forwarding") != "1"
+	ctx := n.ctx
+	if _, err = command(ctx, "", "ip", "link", "add", l.name, "type", "veth", "peer", "name", "uplink", "netns", n.dev.path); err != nil {
+		return err
+	}
 	var guard string
 	for family, on := range map[string]bool{"ipv4": four, "ipv6": six} {
 		if on {
@@ -154,7 +232,7 @@ table inet %[1]s {
 	if _, err = command(ctx, host, "nft", "-f", "-"); err != nil {
 		return err
 	}
-	if err = l.enableForwarding(four, six); err != nil {
+	if err = l.enableForwarding(); err != nil {
 		return fmt.Errorf("host forwarding: %w", err)
 	}
 	hostCmds := []string{"addr add " + v4.String() + "/30 dev " + l.name, "link set " + l.name + " up"}

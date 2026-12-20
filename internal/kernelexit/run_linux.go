@@ -133,6 +133,8 @@ func run(parent context.Context, cfg Config) error {
 			log.Printf("QUIC filter: eBPF tc unavailable, checking UDP/443 in userspace: %v", err)
 		}
 	}
+	// Before reading host forwarding state: undo what a crashed run left.
+	recoverNAT(natRecordPath(cfg.State))
 	if cfg.NAT {
 		if err := n.setupNAT(); err != nil {
 			return fmt.Errorf("kernel.nat: %w", err)

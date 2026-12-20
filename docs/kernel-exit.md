@@ -84,9 +84,9 @@ policy:
 
 需要内核允许创建 SOCKHASH、加载和挂载 SK_SKB 程序（含流解析器）。容器的 seccomp 可能禁止 BPF。显式启用后初始化失败会退出，此时可关闭 `kernel.sockmap` 使用 splice。单个连接在启用重定向前注册失败会回退到 splice，已开始重定向后若另一方向注册失败则关闭连接。短连接会增加 BPF 注册和清理调用。降低调用次数不一定能降低整机 CPU。
 
-**UDP 与 ping。** 宿主机的 `net.ipv4.ip_forward` 或 `net.ipv6.conf.all.forwarding` 为 0 时，程序启动时自动开启，并在自己的 nftables 表中只放行经 NAT veth 的转发，正常退出时恢复原值。开启 IPv6 转发前，原先 `accept_ra=1` 的接口改为 2，以免 IPv6 默认路由随路由通告过期，退出时一并恢复。已经开启的转发保持不变，由原有配置负责过滤。程序不覆盖现有防火墙的拒绝规则，宿主机防火墙也须允许 veth 转发。被强制终止后转发保持开启，请按日志核对。仅在允许这类网络变化的机器上启用。
+**UDP 与 ping。** 宿主机的 `net.ipv4.ip_forward` 或 `net.ipv6.conf.all.forwarding` 为 0 时，程序启动时自动开启，并在自己的 nftables 表中只放行经 NAT veth 的转发，正常退出时恢复原值。开启 IPv6 转发前，原先 `accept_ra=1` 的接口改为 2，以免 IPv6 默认路由随路由通告过期，退出时一并恢复。已经开启的转发保持不变，由原有配置负责过滤。程序不覆盖现有防火墙的拒绝规则，宿主机防火墙也须允许 veth 转发。开启前先把要改的值和 NAT 表名写入身份文件旁的 `<state_file>.nat`。进程被强制终止或崩溃时，下次启动会据此恢复转发与 `accept_ra`、删除残留的表，日志显示 `cleaned up NAT state of a previous run`；期间被他人改过的值保持不变。仅在允许这类网络变化的机器上启用。
 
-- 创建随机命名的 `w2` 前缀 veth、IPv4 链路本地 /30 和可选 IPv6 ULA /126 直连路由，以及同名宿主机 nftables 表。私有命名空间和宿主机分别做一次 masquerade。宿主机默认路由保持原样。正常退出清理接口和表，强制终止后如有残留表，请按日志的 `kernel NAT link=` 核对名称。
+- 创建随机命名的 `w2` 前缀 veth、IPv4 链路本地 /30 和可选 IPv6 ULA /126 直连路由，以及同名宿主机 nftables 表。私有命名空间和宿主机分别做一次 masquerade。宿主机默认路由保持原样。正常退出清理接口和表，强制终止后残留的表在下次启动时删除。
 - 只放行已授权设备和公网目的地。UDP 按控制面地址、协议和端口匹配，ping 遵循 Tailscale 的目标地址授权。授权变更时暂停转发并替换规则，回包也要符合当前授权。内核会话寿命与容量取决于两个命名空间的 conntrack 设置。
 - `policy.block_quic_443: true` 时，wg0 入口的 eBPF tc 程序丢弃发往 UDP/443 的 QUIC v1/v2 Initial、0-RTT 和 Handshake 包，判定与用户态一致，其余 UDP/443 留在 NAT 路径。启动日志 `quic=eBPF` 表示已加载；内核不支持时显示 `quic=userspace`，UDP/443 改由 Go 检查。IPv4 分片和带扩展头的 IPv6 包不检查，直接放行。`policy.udp: dns-only` 始终限制为目的端口 53。
 

@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const DefaultPortRotation = 6 * time.Hour
+const DefaultPortRotation time.Duration = 0
 
 const peerAPIPort = 52525
 

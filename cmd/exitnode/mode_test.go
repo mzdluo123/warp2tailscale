@@ -30,7 +30,7 @@ func TestKernelConfig(t *testing.T) {
 	}
 	c.Tailscale.Port = 51820
 	k := c.kernelConfig()
-	if c.Mode != "kernel" || k.Hostname != "w2-kernel" || k.Port != 51820 || k.Idle != time.Hour || k.State != "./state/kernel.json" || k.Endpoint != "auto" || k.PortRotation != 6*time.Hour || !k.HolePunch || k.CC != "bbr" {
+	if c.Mode != "kernel" || k.Hostname != "w2-kernel" || k.Port != 51820 || k.Idle != time.Hour || k.State != "./state/kernel.json" || k.Endpoint != "auto" || k.PortRotation != 0 || !k.HolePunch || k.CC != "bbr" {
 		t.Fatalf("unexpected kernel options: %+v", k)
 	}
 	for _, edit := range []func(*config){
@@ -79,7 +79,8 @@ func TestKernelDiscoveryDefaults(t *testing.T) {
 		enabled  bool
 		interval time.Duration
 	}{
-		{"{}", true, 6 * time.Hour},
+		{"{}", true, 0},
+		{"{port_rotation: 6h}", true, 6 * time.Hour},
 		{"{hole_punch: false, port_rotation: 0s}", false, 0},
 	} {
 		path := t.TempDir() + "/config.yaml"

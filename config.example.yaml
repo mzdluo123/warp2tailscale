@@ -2,7 +2,7 @@ mode: userspace  # userspace (default) / kernel (experimental Linux dual-stack)
 kernel:  # only used in kernel mode; see docs/kernel-exit.md
   endpoint: auto  # optionally advertise an extra IP
   hole_punch: true  # active disco and STUN
-  port_rotation: 6h  # 0s disables rotation, nonzero tailscale.port pins the port
+  port_rotation: 0s  # optional timer (e.g. 6h) with tailscale.port: 0
   cc: bbr  # bbr / cubic, independent of userspace congestion settings
   sockmap: false  # eBPF TCP redirects, requires BPF privileges
   nat: false  # adds host veth + nftables rules, requires host forwarding

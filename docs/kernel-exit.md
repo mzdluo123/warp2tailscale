@@ -30,13 +30,15 @@ tailscale:
 kernel:
   endpoint: auto
   hole_punch: true
-  port_rotation: 6h
+  port_rotation: 0s
 ```
 
 - WireGuard 和发现服务在所有接口上共用同一个 UDP 端口，支持 IPv4 和系统已启用的 IPv6。代理端口仍只面向 Tailnet。每 25 秒更新本机候选地址，排除回环、链路本地、Tailscale 地址和本程序的 NAT 接口。局域网、ULA 和其他虚拟网卡地址可能通过控制面分享给对端。`endpoint` 留空或填 `auto` 均可。填写单个 IP 会额外公布该地址，不能限制绑定接口。
 - 发现服务优先加载 eBPF socket filter，失败时回退到 classic BPF。可在启动日志中查看 `discovery=`。过滤器只将当前端口的 disco 和 STUN 响应候选包送到 Go。WireGuard 数据包由内核处理。与 TCP 转发的 `kernel.sockmap` 开关无关。
 - Go 对已授权对端的 disco Ping 解密并回复 Pong，按收到请求的本地地址选择回复源 IP。开启主动探测时，还会向控制面提供的对端公网候选地址发送加密 Ping，并通过 DERP 地图中的数字 IP 发出 STUN 请求。响应须匹配请求来源、事务 ID、地址族和 10 秒时间窗。公网映射 90 秒未刷新就停止公布。每轮最多探测 256 个对端地址，每个对端最多 4 个，每个地址族最多 2 个 STUN 服务器。`hole_punch: false` 关闭主动探测，保留 Ping 应答。
-- `tailscale.port: 0` 在启动和轮换时从 UDP 49152–65535 随机选择端口。若要允许任意客户端主动直连，请确保所选端口可达。固定非零端口优先于轮换周期。`port_rotation: 0s` 仅在启动时随机选择，非零周期至少 10 秒。
+- 默认关闭定时轮换。`tailscale.port: 0` 让 Linux WireGuard 自动分配 UDP 端口。非零值指定首选端口，启动时绑定失败则尝试自动分配。
+- 控制面向本节点下发 [`randomize-client-port`](https://tailscale.com/docs/reference/syntax/policy-file) 时，自动分配优先于本地指定的端口。策略撤销后重新尝试绑定本地指定的端口。重复下发相同策略不会触发换端口。若防火墙或端口映射只允许单个端口，请同时确认该策略未应用到本节点。
+- `kernel.port_rotation` 是额外的本地选项，仅在 `tailscale.port: 0` 时生效。显式设置 `6h` 可恢复每 6 小时轮换，非零周期至少 10 秒。旧配置若已写明 `6h`，请改为 `0s` 或删除该项以使用新默认值。
 - 轮换保留 wg0、节点密钥和对端配置。发布失败会尝试恢复原端口。新旧 WireGuard 端口不同时收包，控制面同步和 NAT 重新建映射期间可能短暂断流。静态端口转发环境建议固定端口。
 - 仅实现部分 Tailscale 直连发现，未实现 DERP 中继、经 DERP 的 CallMeMaybe 协调或路由器端口映射。对称 NAT、严格防火墙和禁用 UDP 的网络仍可能无法直连。
 

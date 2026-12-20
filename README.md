@@ -7,7 +7,7 @@
 | 工作模式 | 配置示例 | 适用范围 |
 |---|---|---|
 | `userspace` | [config.example.yaml](config.example.yaml) | 默认用户态出口，支持 direct 和 WARP |
-| `kernel` | [config.kernel.example.yaml](config.kernel.example.yaml) | [Linux 内核出口实验](docs/kernel-exit.md)，仅直连，支持双栈 TCP/UDP、DNS、ping 和 HTTP/SOCKS5 代理，默认全接口双栈监听、主动打洞，每 6 小时随机换端口 |
+| `kernel` | [config.kernel.example.yaml](config.kernel.example.yaml) | [Linux 内核出口实验](docs/kernel-exit.md)，仅直连，支持双栈 TCP/UDP、DNS、ping 和 HTTP/SOCKS5 代理，默认全接口双栈监听、主动打洞，端口遵循控制面策略 |
 
 内核模式需要用 `CGO_ENABLED=1 go build -o exitnode ./cmd/exitnode` 编译，并具备创建网络命名空间和配置网络的权限。透明 TCP、HTTP CONNECT 和 SOCKS5 CONNECT 默认使用 splice。可选的 `kernel.sockmap` 启用 eBPF 转发，`kernel.nat` 让内核转发 UDP 和 ping。开启 NAT 将在宿主机创建 veth、直连路由和独立的 nftables 表，详见[配置与权限](docs/kernel-exit.md)。
 

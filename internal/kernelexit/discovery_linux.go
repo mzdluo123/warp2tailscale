@@ -5,7 +5,6 @@ package kernelexit
 import (
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -161,42 +160,55 @@ func (n *node) maintainDiscovery(cl endpointPublisher, d *discovery, local []net
 	}
 	refresh := time.NewTicker(25 * time.Second)
 	defer refresh.Stop()
+	preferred := n.cfg.Port
 	var retry bool
 	// Coalesce rapid netmap changes without losing the last peer update.
 	// Repeat once after a port change while peers learn the new endpoint.
 	var followup <-chan time.Time
 	for {
+		timed := false
 		select {
 		case <-n.ctx.Done():
 			return
 		case <-rotate:
-			next, err := n.rotateDiscovery(cl, d, local)
-			if err != nil {
-				log.Printf("port rotation: %v", err)
-				retry = true
-				continue
-			}
-			d = next
-			retry = false
-			if n.cfg.HolePunch {
-				followup = time.After(2 * time.Second)
-			}
-			continue
+			timed = true
 		case <-refresh.C:
 			if ips, err := n.localIPs(); err == nil && len(ips) > 0 {
 				local = ips
 			}
 		case <-n.probe:
-			if followup != nil {
+			if followup != nil && preferred == n.preferredPort() {
 				continue
 			}
-			followup = time.After(2 * time.Second)
+			if n.cfg.HolePunch {
+				followup = time.After(2 * time.Second)
+			}
 		case <-followup:
 			followup = nil
 		case <-d.changed:
 			// Publish a mapping without triggering another round of probes.
 			retry = n.updateEndpoints(cl, d, local, retry)
 			continue
+		}
+		want := n.preferredPort()
+		if timed || want != preferred {
+			if want != d.port {
+				next, err := n.rotateDiscovery(cl, d, local, want)
+				if err != nil {
+					log.Printf("port change: %v", err)
+					retry = true
+				} else {
+					d = next
+					preferred = want
+					retry = false
+					if n.cfg.HolePunch {
+						followup = time.After(2 * time.Second)
+					}
+					continue
+				}
+			} else {
+				preferred = want
+			}
 		}
 		if n.cfg.HolePunch {
 			d.probe(n.state.Load(), n.public, local)
@@ -213,73 +225,80 @@ func (n *node) updateEndpoints(cl endpointPublisher, d *discovery, local []netip
 	return err != nil
 }
 
-func (d *device) setPort(port uint16) error {
-	return d.inside(func() error {
-		_, err := command(d.ctx, "", "wg", "set", "wg0", "listen-port", strconv.Itoa(int(port)))
-		if err == nil {
+// Compare preferences, not the assigned port: repeated maps with :0
+// must not trigger another rebind.
+func (n *node) preferredPort() uint16 {
+	if s := n.state.Load(); s != nil && s.randomizePort {
+		return 0
+	}
+	return n.cfg.Port
+}
+
+func (d *device) setPort(port uint16) (uint16, error) {
+	var actual uint16
+	err := d.inside(func() error {
+		if _, err := command(d.ctx, "", "wg", "set", "wg0", "listen-port", strconv.Itoa(int(port))); err != nil {
+			return err
+		}
+		if port == 0 {
+			if err := d.readPort(d.ctx); err != nil {
+				return err
+			}
+		} else {
 			d.port = port
 		}
-		return err
+		actual = d.port
+		return nil
 	})
+	return actual, err
 }
 
-func randomPort() uint16 {
-	var b [2]byte
-	rand.Read(b[:])
-	return binary.BigEndian.Uint16(b[:]) | 0xc000
-}
-
-func (n *node) rotateDiscovery(cl endpointPublisher, old *discovery, local []netip.Addr) (*discovery, error) {
-	// Stage filters first. Only the dedicated thread changes the live WG
-	// listener and its syncconf port. No private key or wg0 recreation.
-	var last error
-	for range 5 {
-		port := randomPort()
-		if port == old.port {
-			continue
+func (n *node) rotateDiscovery(cl endpointPublisher, old *discovery, local []netip.Addr, preferred uint16) (*discovery, error) {
+	// Ask Linux WireGuard to choose the ephemeral port, then attach the
+	// discovery filters to the actual port. Keep the old filters for rollback.
+	rollback := func() {
+		if _, err := n.dev.setPort(old.port); err != nil {
+			n.fail(fmt.Errorf("restore WireGuard port: %w", err))
 		}
-		next, err := n.openDiscovery(port, old.key)
-		if err != nil {
-			return nil, err
-		}
-		if err = n.dev.setPort(port); err != nil {
-			next.close()
-			last = err
-			continue
-		}
-		next.start(n)
-		if n.cfg.HolePunch {
-			next.probe(n.state.Load(), n.public, local)
-			// If STUN was in use, give the new mapping a chance to be
-			// included in the first update instead of advertising only LAN IPs.
-			old.mu.Lock()
-			hadMapping := len(old.mapped) > 0
-			old.mu.Unlock()
-			if hadMapping {
-				select {
-				case <-next.changed:
-				case <-time.After(750 * time.Millisecond):
-				case <-n.ctx.Done():
-				}
-			}
-		}
-		eps := next.endpoints(n.cfg.Endpoint, local, time.Now())
-		if err = publish(n.ctx, cl, eps, true); err != nil {
-			next.close()
-			if rollback := n.dev.setPort(old.port); rollback != nil {
-				n.fail(fmt.Errorf("restore WireGuard port: %w", rollback))
-				return nil, rollback
-			}
-			if restore := publish(n.ctx, cl, old.endpoints(n.cfg.Endpoint, local, time.Now()), true); restore != nil {
-				log.Printf("will retry restoring endpoints: %v", restore)
-			}
-			return nil, err
-		}
-		old.close()
-		log.Printf("kernel port rotated old=%d new=%d endpoints=%v", old.port, port, eps)
-		return next, nil
 	}
-	return nil, fmt.Errorf("cannot bind new WireGuard port: %v", last)
+	port, err := n.dev.setPort(preferred)
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+	next, err := n.openDiscovery(port, old.key)
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+	next.start(n)
+	if n.cfg.HolePunch {
+		next.probe(n.state.Load(), n.public, local)
+		// If STUN was in use, give the new mapping a chance to be
+		// included in the first update instead of advertising only LAN IPs.
+		old.mu.Lock()
+		hadMapping := len(old.mapped) > 0
+		old.mu.Unlock()
+		if hadMapping {
+			select {
+			case <-next.changed:
+			case <-time.After(750 * time.Millisecond):
+			case <-n.ctx.Done():
+			}
+		}
+	}
+	eps := next.endpoints(n.cfg.Endpoint, local, time.Now())
+	if err = publish(n.ctx, cl, eps, true); err != nil {
+		next.close()
+		rollback()
+		if restore := publish(n.ctx, cl, old.endpoints(n.cfg.Endpoint, local, time.Now()), true); restore != nil {
+			log.Printf("will retry restoring endpoints: %v", restore)
+		}
+		return nil, err
+	}
+	old.close()
+	log.Printf("kernel port rotated old=%d new=%d endpoints=%v", old.port, port, eps)
+	return next, nil
 }
 
 type punchTarget struct {

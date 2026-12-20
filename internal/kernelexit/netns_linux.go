@@ -107,17 +107,13 @@ func startDevice(ctx context.Context, private key.NodePrivate, port uint16, cc s
 func (d *device) setup(ctx context.Context, private key.NodePrivate, port uint16, cc string) error {
 	raw := private.Raw32()
 	// WireGuard only binds the UDP port once the interface is up.
-	for attempt := 1; ; attempt++ {
-		candidate := port
-		if candidate == 0 {
-			candidate = randomPort()
-		}
+	for candidate := port; ; candidate = 0 {
 		if _, err := command(ctx, base64.StdEncoding.EncodeToString(raw[:])+"\n", "wg", "set", "wg0", "private-key", "/dev/stdin", "listen-port", strconv.Itoa(int(candidate))); err != nil {
 			return err
 		}
 		if _, err := command(ctx, "", "ip", "link", "set", "wg0", "mtu", "1280", "up"); err == nil {
 			break
-		} else if port != 0 || attempt == 5 {
+		} else if candidate == 0 {
 			return err
 		}
 	}
@@ -173,15 +169,9 @@ func (d *device) setup(ctx context.Context, private key.NodePrivate, port uint16
 	if _, err := command(ctx, rules, "nft", "-f", "-"); err != nil {
 		return err
 	}
-	s, err := command(ctx, "", "wg", "show", "wg0", "listen-port")
-	if err != nil {
+	if err := d.readPort(ctx); err != nil {
 		return err
 	}
-	p, err := strconv.ParseUint(s, 10, 16)
-	if err != nil || p == 0 {
-		return fmt.Errorf("invalid WireGuard port %q", s)
-	}
-	d.port = uint16(p)
 	name := append([]byte(cc), 0)
 	for v := 0; v <= 1; v++ {
 		if v == 1 && !d.v6 {
@@ -232,4 +222,18 @@ func (d *device) inside(f func() error) error {
 	case d.jobs <- func() { done <- f() }:
 	}
 	return <-done
+}
+
+// Called only on the device namespace thread, including after a :0 bind.
+func (d *device) readPort(ctx context.Context) error {
+	s, err := command(ctx, "", "wg", "show", "wg0", "listen-port")
+	if err != nil {
+		return err
+	}
+	p, err := strconv.ParseUint(s, 10, 16)
+	if err != nil || p == 0 {
+		return fmt.Errorf("invalid WireGuard port %q", s)
+	}
+	d.port = uint16(p)
+	return nil
 }

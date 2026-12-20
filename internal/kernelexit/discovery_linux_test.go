@@ -113,3 +113,28 @@ func TestSTUNServerSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestPreferredPortFromNetmap(t *testing.T) {
+	for _, configured := range []uint16{0, 41641} {
+		n := &node{cfg: Config{Port: configured}}
+		nm := testMap()
+		for _, randomize := range []bool{false, true, true, false} {
+			self := nm.SelfNode.AsStruct()
+			self.CapMap = tailcfg.NodeCapMap{}
+			want := configured
+			if randomize {
+				self.CapMap["randomize-client-port"] = nil
+				want = 0
+			}
+			nm.SelfNode = self.View()
+			s, _, err := buildSnapshot(nm, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			n.state.Store(s)
+			if got := n.preferredPort(); got != want {
+				t.Fatalf("configured=%d randomize=%v got=%d want=%d", configured, randomize, got, want)
+			}
+		}
+	}
+}

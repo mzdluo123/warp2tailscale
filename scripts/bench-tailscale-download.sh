@@ -180,7 +180,7 @@ CONFIG
       sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv4.ping_group_range="65534 65534"
     fi
     fixture="$(dirname "$0")/kernel-smoke.py"
-    rotation=6h
+    rotation=0s
     if [[ ${W2_KERNEL_ROTATE:-false} == true ]]; then rotation=20s; fi
     "${gateway[@]}" python3 "$fixture" origin &
     fixture_pid=$!

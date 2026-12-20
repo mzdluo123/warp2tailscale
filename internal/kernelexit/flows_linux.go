@@ -22,6 +22,7 @@ import (
 	"go4.org/netipx"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/netmap"
@@ -32,15 +33,16 @@ import (
 )
 
 type snapshot struct {
-	servers   []netip.AddrPort
-	targets   []punchTarget
-	local     map[netip.Addr]bool
-	filtered  []string
-	proxyPort uint16
-	peers     map[netip.Addr]key.NodePublic
-	disco     map[[32]byte]key.DiscoPublic
-	acl       *filter.Filter
-	expires   time.Time
+	randomizePort bool
+	servers       []netip.AddrPort
+	targets       []punchTarget
+	local         map[netip.Addr]bool
+	filtered      []string
+	proxyPort     uint16
+	peers         map[netip.Addr]key.NodePublic
+	disco         map[[32]byte]key.DiscoPublic
+	acl           *filter.Filter
+	expires       time.Time
 }
 
 func (s *snapshot) allowed(src netip.Addr, dst netip.AddrPort) bool {
@@ -107,6 +109,7 @@ func buildSnapshot(nm *netmap.NetworkMap, now time.Time) (*snapshot, string, err
 	if !s.expires.IsZero() && !now.Before(s.expires) {
 		return nil, "", errors.New("expired self key")
 	}
+	s.randomizePort = nm.SelfNode.Valid() && nm.SelfNode.CapMap().Contains(nodecap.RandomizeClientPort)
 	s.filtered = nm.DNS.ExitNodeFilteredSet
 	s.local = make(map[netip.Addr]bool)
 	for _, a := range nm.GetAddresses().All() {
@@ -271,7 +274,7 @@ func (n *node) applyLocked(nm *netmap.NetworkMap, now time.Time) {
 		n.nat.rules = grants
 	}
 	n.state.Store(s)
-	if n.cfg.HolePunch && (old == nil || !slices.Equal(old.targets, s.targets) || !slices.Equal(old.servers, s.servers)) {
+	if old == nil || old.randomizePort != s.randomizePort || n.cfg.HolePunch && (!slices.Equal(old.targets, s.targets) || !slices.Equal(old.servers, s.servers)) {
 		select {
 		case n.probe <- struct{}{}:
 		default:

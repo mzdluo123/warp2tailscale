@@ -34,7 +34,7 @@ kernel:
 ```
 
 - WireGuard 和发现服务在所有接口上共用同一个 UDP 端口，支持 IPv4 和系统已启用的 IPv6。代理端口仍只面向 Tailnet。每 25 秒更新本机候选地址，排除回环、链路本地、Tailscale 地址和本程序的 NAT 接口。局域网、ULA 和其他虚拟网卡地址可能通过控制面分享给对端。`endpoint` 留空或填 `auto` 均可。填写单个 IP 会额外公布该地址，不能限制绑定接口。
-- 发现服务优先加载 eBPF socket filter，失败时回退到 classic BPF。可在启动日志中查看 `discovery=`。过滤器只将当前端口的 disco 和 STUN 响应候选包送到 Go。WireGuard 数据包由内核处理。与 TCP 转发的 `kernel.sockmap` 开关无关。
+- 发现服务优先加载 eBPF socket filter，失败时回退到 classic BPF。可在启动日志中查看 `discovery=`。过滤器只将当前端口的 disco 和 STUN 响应候选包送到 Go。WireGuard 数据包由内核处理。
 - Go 对已授权对端的 disco Ping 解密并回复 Pong，按收到请求的本地地址选择回复源 IP。开启主动探测时，还会向控制面提供的对端公网候选地址发送加密 Ping，并通过 DERP 地图中的数字 IP 发出 STUN 请求。响应须匹配请求来源、事务 ID、地址族和 10 秒时间窗。公网映射 90 秒未刷新就停止公布。每轮最多探测 256 个对端地址，每个对端最多 4 个，每个地址族最多 2 个 STUN 服务器。`hole_punch: false` 关闭主动探测，保留 Ping 应答。
 - 默认关闭定时轮换。`tailscale.port: 0` 让 Linux WireGuard 自动分配 UDP 端口。非零值指定首选端口，启动时绑定失败则尝试自动分配。
 - 控制面向本节点下发 [`randomize-client-port`](https://tailscale.com/docs/reference/syntax/policy-file) 时，自动分配优先于本地指定的端口。策略撤销后重新尝试绑定本地指定的端口。重复下发相同策略不会触发换端口。若防火墙或端口映射只允许单个端口，请同时确认该策略未应用到本节点。
@@ -62,7 +62,7 @@ congestion:
 
 ## 减少系统调用
 
-TCP 默认使用普通 splice，`kernel.io_uring` 和 `kernel.sockmap` 是两种互斥的可选转发方式。UDP 和 ping 的 `kernel.nat` 可独立开启。以下配置合并到 `config.kernel.example.yaml` 已有的同名段中。
+TCP 默认使用普通 splice，可用 `kernel.io_uring` 启用异步 splice。UDP 和 ping 的 `kernel.nat` 可独立开启。以下配置合并到 `config.kernel.example.yaml` 已有的同名段中。
 
 ```yaml
 kernel:
@@ -80,13 +80,7 @@ policy:
 | ICMP Echo | Go ping socket | 内核转发，本节点由内核应答 |
 | 普通 HTTP 正向代理、SOCKS5 UDP、PeerAPI DNS | Go | Go |
 
-**io_uring。** 代理先处理认证、解析、拨号与预读数据，再把两个原始 TCP socket 交给透明出口共用的转发逻辑。启用后，各连接共用一个 io_uring，按需分配最多 512 个非阻塞管道，每个最多 64 KiB。管道内待转发数据合计最多 32 MiB，不包括 TCP 缓冲区，也不是整机内存上限。内核不支持或安全策略禁止 io_uring 时，启动日志会提示并回退到普通 splice。首次实际使用时日志显示 `io_uring splice active`。
-
-**sockmap（有 OOM 风险）。** 接收端过慢时，内核积压的数据可能耗尽宿主机内存，建议保持关闭。`kernel.sockmap: true` 使用 eBPF SOCKHASH、SK_SKB 流解析器和重定向程序，按 socket cookie 选择对端。握手后如有排队数据，先通过 splice 转发最多 64 KiB，避免部分读取过的报文导致流解析器停等。如果积压超过该值或转发后仍有积压，该连接继续走 splice。Go 仍负责连接建立、空闲检查、撤权与半关闭。收到 FIN 后，先核对已重定向字节与目标 TCP 发送进度，防止异步转发尚未完成就关闭写端。
-
-透明出口的连接放入 SOCKHASH 前，客户端常已发来首包（如 TLS ClientHello），服务端先发的协议也可能已发来欢迎信息。流解析器只在新数据到达时运行，这些已排队的数据会一直等待，而对端在等回复。放入后程序对两个 socket 设置 `SO_RCVLOWAT`，由内核立即触发一次解析。不依赖上游 6.4 起在读取时处理队列的修复（“bpf, sockmap: TCP data stall on recv before accept”），已在 Rocky Linux 9 的 5.14.0-687 和 6.1.196 上验证。
-
-需要内核允许创建 SOCKHASH、加载和挂载 SK_SKB 程序（含流解析器）。容器的 seccomp 可能禁止 BPF。显式启用后初始化失败会退出，此时可关闭 `kernel.sockmap` 使用 splice。单个连接在启用重定向前注册失败会回退到 splice，已开始重定向后若另一方向注册失败则关闭连接。短连接会增加 BPF 注册和清理调用。降低调用次数不一定能降低整机 CPU。
+**io_uring。** 代理先处理认证、解析、拨号与预读数据，再把两个原始 TCP socket 交给透明出口共用的转发逻辑。各连接共用一个 io_uring。持续传输时管道按需扩至 256 KiB、512 KiB 或 1 MiB，受系统限制时使用较小容量。最多保留 512 个管道，使用中和缓存的管道按内核实际容量合计不超过 32 MiB。预算用尽时排队等候；目标端写不动时暂停读取源端。该预算不包含 TCP 缓冲区或普通 splice 的管道，不是整机内存上限。内核不支持或安全策略禁止 io_uring 时，启动日志会提示并回退到普通 splice。首次使用时日志显示 `io_uring splice active`。
 
 **UDP 与 ping。** 宿主机的 `net.ipv4.ip_forward` 或 `net.ipv6.conf.all.forwarding` 为 0 时，程序启动时自动开启，并在自己的 nftables 表中只放行经 NAT veth 的转发，正常退出时恢复原值。开启 IPv6 转发前，原先 `accept_ra=1` 的接口改为 2，以免 IPv6 默认路由随路由通告过期，退出时一并恢复。已经开启的转发保持不变，由原有配置负责过滤。程序不覆盖现有防火墙的拒绝规则，宿主机防火墙也须允许 veth 转发。开启前先把要改的值和 NAT 表名写入身份文件旁的 `<state_file>.nat`。进程被强制终止或崩溃时，下次启动会据此恢复转发与 `accept_ra`、删除残留的表，日志显示 `cleaned up NAT state of a previous run`；期间被他人改过的值保持不变。仅在允许这类网络变化的机器上启用。
 
@@ -121,7 +115,7 @@ sudo ./bin/exitnode -config config.yaml
 
 两种模式共用 `tailscale.hostname`、`tailscale.port`、`tcp.idle_timeout` 和 `runtime.max_procs`。内核模式使用 `kernel.state_file`、`kernel.control` 和 `kernel.cc`（默认 bbr，可选 cubic 或 brutal），要求 `egress.mode: direct`。除 brutal 的速率和 `cwnd_gain` 外，用户态的拥塞控制参数和缓冲区不应用于内核模式。命令行 `-cc` 优先于配置文件。原有无 CGO 构建仅支持用户态，选择内核模式时会报错。现有安装脚本和非特权 systemd 服务不会自动配置内核模式所需权限。
 
-`cmd/exitnode` 可用 `-io-uring` 或 `-io-uring=false` 覆盖配置。仍可单独构建 `cmd/kernel-exit` 供测试脚本调用，可用命令行参数 `-io-uring`、`-nat`、`-sockmap`、`-endpoint`、`-hole-punch=false`、`-port`、`-port-rotation`，以及配合 `-cc brutal` 的 `-brutal-mbps` 和 `-brutal-gain`。只在本地测试控制面与 Linux 客户端上验证过，未接入真实账号或验证其他平台。
+`cmd/exitnode` 可用 `-io-uring` 或 `-io-uring=false` 覆盖配置。仍可单独构建 `cmd/kernel-exit` 供测试脚本调用，可用命令行参数 `-io-uring`、`-nat`、`-endpoint`、`-hole-punch=false`、`-port`、`-port-rotation`，以及配合 `-cc brutal` 的 `-brutal-mbps` 和 `-brutal-gain`。只在本地测试控制面与 Linux 客户端上验证过，未接入真实账号或验证其他平台。
 
 ## 隔离测试
 
@@ -154,9 +148,10 @@ scripts/bench-tailscale-download.sh "$d/control" "$d" 0 8388608 1 49 10
 
 上述下载和功能测试均可加 `W2_KERNEL_IO_URING=true`。脚本会在探测源站后检查 `io_uring splice active` 日志，未实际启用则报错，避免把回退结果当成 io_uring 性能。
 
-功能测试还可加 `W2_KERNEL_NAT=true` 或 `W2_KERNEL_SOCKMAP=true`（后者不能与 io_uring 同开）。加上 `W2_KERNEL_ROTATE=true` 可将周期缩短为 20 秒，换端口后再请求源站并检查客户端报告的直连地址。测试脚本只在隔离网络内打开转发。可单独验证跨网络命名空间的 IPv4 和 IPv6 sockmap 转发、背压及 FIN。
+功能测试还可加 `W2_KERNEL_NAT=true`。加上 `W2_KERNEL_ROTATE=true` 可将周期缩短为 20 秒，换端口后再请求源站并检查客户端报告的直连地址。测试脚本只在隔离网络内打开转发。以下命令单独验证 io_uring 的跨网络命名空间转发、背压和半关闭，并在单核上比较两种转发方式：
 
 ```bash
 CGO_ENABLED=1 go test -c -o "$d/relay.test" ./internal/kernelexit
-sudo env W2_TEST_SOCKMAP=1 "$d/relay.test" -test.run '^TestSockmap$' -test.v
+sudo env W2_TEST_IO_URING=1 W2_TEST_IO_URING_NETNS=1 "$d/relay.test" -test.run '^TestIOUring$' -test.v
+GOMAXPROCS=1 taskset -c 0 "$d/relay.test" -test.run '^$' -test.bench '^BenchmarkTCPRelay$' -test.benchtime=256x
 ```

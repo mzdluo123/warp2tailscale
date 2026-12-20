@@ -85,7 +85,6 @@ type flow struct {
 type node struct {
 	probe    chan struct{}
 	nat      *natLink
-	fast     *socketRelay
 	ring     *uringRelay
 	cfg      Config
 	resolver *exit.Resolver
@@ -351,6 +350,13 @@ func (n *node) serve(ln net.Listener) {
 			n.tunnel(ctx, c.(*net.TCPConn), out.(*net.TCPConn))
 		}()
 	}
+}
+
+func (n *node) tunnel(ctx context.Context, a, b *net.TCPConn) {
+	if n.ring != nil && n.ring.run(ctx, a, b, n.idle) {
+		return
+	}
+	relay(ctx, a, b, n.idle)
 }
 
 // Keep both endpoints as TCPConn so Go can splice on Linux.

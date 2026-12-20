@@ -3,18 +3,14 @@
 package kernelexit
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"net"
 	"net/netip"
-	"os"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
@@ -110,7 +106,7 @@ func pair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
 	return loopbackPair(t, "tcp4", net.IPv4(127, 0, 0, 1))
 }
 
-func loopbackPair(t *testing.T, network string, ip net.IP) (*net.TCPConn, *net.TCPConn) {
+func loopbackPair(t testing.TB, network string, ip net.IP) (*net.TCPConn, *net.TCPConn) {
 	t.Helper()
 	l, err := net.ListenTCP(network, &net.TCPAddr{IP: ip})
 	if err != nil {
@@ -232,150 +228,6 @@ func TestDualStackPolicy(t *testing.T) {
 	s.proxyPort = 1080
 	if !s.allowed(v6.Addr(), proxy) || s.allowed(v6.Addr(), netip.AddrPortFrom(local.Addr(), 1081)) {
 		t.Fatal("proxy port mismatch")
-	}
-}
-
-// Run explicitly on Linux with BPF and network administration privileges.
-func TestSockmap(t *testing.T) {
-	if os.Getenv("W2_TEST_SOCKMAP") != "1" {
-		t.Skip("set W2_TEST_SOCKMAP=1 on a BPF-capable host")
-	}
-	for _, network := range []string{"tcp4", "tcp6"} {
-		t.Run(network, func(t *testing.T) { testSockmap(t, network, false) })
-		t.Run(network+"-proxy-prefix", func(t *testing.T) { testSockmap(t, network, true) })
-		t.Run(network+"-queued", func(t *testing.T) { testSockmapQueued(t, network) })
-	}
-}
-
-// Data both peers sent before the attach must flow without any further data
-// and without a read on the relay sockets: a TLS client waits for the reply
-// to its ClientHello, a server-first protocol for the reply to its banner.
-func testSockmapQueued(t *testing.T, network string) {
-	s, err := newSocketRelay()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.close()
-	ip := net.IPv4(127, 0, 0, 1)
-	if network == "tcp6" {
-		ip = net.IPv6loopback
-	}
-	client, a := loopbackPair(t, network, ip)
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := command(t.Context(), "", "ip", "link", "set", "lo", "up"); err != nil {
-		t.Fatal(err)
-	}
-	b, origin := loopbackPair(t, network, ip)
-	hello, banner := []byte("client-hello"), []byte("server-banner")
-	if _, err := client.Write(hello); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := origin.Write(banner); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(50 * time.Millisecond) // Both payloads are queued before the attach.
-	att, ok, _ := s.attach(a, b)
-	defer att.detach()
-	if !ok {
-		t.Fatal("attach failed")
-	}
-	for _, c := range []struct {
-		conn *net.TCPConn
-		want []byte
-	}{{origin, hello}, {client, banner}} {
-		c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-		got := make([]byte, len(c.want))
-		if _, err := io.ReadFull(c.conn, got); err != nil || !bytes.Equal(got, c.want) {
-			t.Fatalf("queued %q not relayed: got %q, %v", c.want, got, err)
-		}
-	}
-}
-
-func testSockmap(t *testing.T, network string, partial bool) {
-	s, err := newSocketRelay()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer s.close()
-	defer cancel()
-	ip := net.IPv4(127, 0, 0, 1)
-	if network == "tcp6" {
-		ip = net.IPv6loopback
-	}
-	client, a := loopbackPair(t, network, ip)
-	// The production sockets belong to different namespaces. Retire this
-	// goroutine's OS thread on return so no other test inherits the new one.
-	runtime.LockOSThread()
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := command(ctx, "", "ip", "link", "set", "lo", "up"); err != nil {
-		t.Fatal(err)
-	}
-	b, origin := loopbackPair(t, network, ip)
-	if err := b.SetWriteBuffer(65536); err != nil {
-		t.Fatal(err)
-	}
-	// A partially consumed segment can follow the proxy handshake. Only
-	// its unread suffix belongs to the tunnel.
-	var prefix []byte
-	if partial {
-		prefix = []byte("handshake|")
-	}
-	early := bytes.Repeat([]byte("early"), 1024)
-	if _, err := client.Write(append(prefix, early...)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.ReadFull(a, make([]byte, len(prefix))); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan bool, 1)
-	go func() {
-		if partial {
-			n := node{fast: s, idle: time.Minute}
-			n.proxyTunnel(ctx, a, b)
-			done <- true
-			return
-		}
-		done <- s.run(ctx, a, b, time.Minute)
-	}()
-	for _, c := range []*net.TCPConn{client, origin} {
-		c.SetDeadline(time.Now().Add(10 * time.Second))
-	}
-	initial := make([]byte, len(early))
-	if _, err := io.ReadFull(origin, initial); err != nil || !bytes.Equal(early, initial) {
-		t.Fatalf("prequeued payload: %.12q %v", initial, err)
-	}
-	data := bytes.Repeat([]byte("test-data-0123456789"), 1<<17)
-	for _, p := range [][2]*net.TCPConn{{client, origin}, {origin, client}} {
-		writer := make(chan error, 1)
-		go func() {
-			_, err := p[0].Write(data)
-			if err == nil {
-				err = p[0].CloseWrite()
-			}
-			writer <- err
-		}()
-		time.Sleep(100 * time.Millisecond) // Backpressure before reading.
-		got, err := io.ReadAll(p[1])
-		if err != nil || !bytes.Equal(data, got) {
-			t.Fatalf("received %d of %d: %v", len(got), len(data), err)
-		}
-		if err := <-writer; err != nil {
-			t.Fatal(err)
-		}
-	}
-	select {
-	case active := <-done:
-		if !active {
-			t.Fatal("unexpected fallback")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("relay failed to close")
 	}
 }
 

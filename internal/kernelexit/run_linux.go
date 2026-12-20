@@ -141,13 +141,6 @@ func run(parent context.Context, cfg Config) error {
 		}
 		defer n.nat.close()
 	}
-	if cfg.Sockmap {
-		n.fast, err = newSocketRelay()
-		if err != nil {
-			return fmt.Errorf("sockmap: %w", err)
-		}
-		defer n.fast.close()
-	}
 	if cfg.IOUring {
 		n.ring, err = newUringRelay()
 		if err != nil {
@@ -159,7 +152,7 @@ func run(parent context.Context, cfg Config) error {
 	// Cancel every relay before waiting for active transfers on shutdown.
 	defer fail(nil)
 	n.proxy = &proxy.Server{
-		Tunnel:  n.proxyTunnel,
+		Tunnel:  n.tunnel,
 		DialTCP: exit.DialDirectTCP, DialUDP: exit.DialDirectUDP,
 		DNS: n.exchange, Ready: func() bool { return ctx.Err() == nil },
 		ListenPacket: func(network, address string) (pc net.PacketConn, err error) {

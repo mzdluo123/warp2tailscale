@@ -4,7 +4,7 @@ kernel:  # only used in kernel mode; see docs/kernel-exit.md
   hole_punch: true  # active disco and STUN
   port_rotation: 0s  # optional timer (e.g. 6h) with tailscale.port: 0
   cc: bbr  # bbr / cubic, independent of userspace congestion settings
-  sockmap: false  # eBPF TCP redirects, requires BPF privileges
+  io_uring: false  # async TCP splice; falls back to ordinary splice if unavailable
   nat: false  # adds host veth + nftables rules, requires host forwarding
   state_file: ./state/kernel.json
 

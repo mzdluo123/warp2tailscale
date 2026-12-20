@@ -18,7 +18,7 @@ type Config struct {
 	PortRotation time.Duration
 	HolePunch    bool
 	IOUring      bool
-	Sockmap, NAT bool
+	NAT          bool
 	// FullCone translates UDP from devices with eBPF instead of the two
 	// masquerades: endpoint-independent mapping and filtering on the host's
 	// public address, external ports in FullConePorts, idle mappings expire
@@ -46,9 +46,6 @@ type Config struct {
 }
 
 func (c Config) Validate() error {
-	if c.IOUring && c.Sockmap {
-		return errors.New("kernel.io_uring and kernel.sockmap are mutually exclusive")
-	}
 	if c.PortRotation < 0 || c.PortRotation > 0 && c.PortRotation < 10*time.Second {
 		return errors.New("kernel.port_rotation must be 0 or at least 10s")
 	}

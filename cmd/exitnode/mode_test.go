@@ -65,7 +65,7 @@ func TestKernelServices(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Kernel.Endpoint = "2001:db8::1"
-	c.Kernel.NAT, c.Kernel.Sockmap = true, true
+	c.Kernel.NAT, c.Kernel.IOUring = true, true
 	c.Proxy.Enabled = true
 	c.Policy.UDP = "dns-only"
 	c.DNS.Upstreams = []string{"[2606:4700:4700::1111]:53"}
@@ -73,30 +73,12 @@ func TestKernelServices(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := c.kernelConfig()
-	if !k.NAT || !k.Sockmap || !k.ICMP || !k.DNSOnly || k.ProxyPort != 1080 || len(k.DNS) != 1 || k.DNS[0].String() != c.DNS.Upstreams[0] {
+	if !k.NAT || !k.IOUring || !k.ICMP || !k.DNSOnly || k.ProxyPort != 1080 || len(k.DNS) != 1 || k.DNS[0].String() != c.DNS.Upstreams[0] {
 		t.Fatalf("service options: %+v", k)
 	}
 	c.Proxy.Listen = ":52525"
 	if c.validate() == nil {
 		t.Fatal("accepted reserved PeerAPI port")
-	}
-}
-
-func TestKernelIOUringConflict(t *testing.T) {
-	path := t.TempDir() + "/config.yaml"
-	if err := os.WriteFile(path, []byte("mode: kernel\ntailscale: {hostname: test}\nkernel: {io_uring: true}\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	c, err := load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c.validate(); err != nil {
-		t.Fatal(err)
-	}
-	c.Kernel.Sockmap = true
-	if c.validate() == nil {
-		t.Fatal("accepted kernel.io_uring and kernel.sockmap together")
 	}
 }
 

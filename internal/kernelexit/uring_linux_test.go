@@ -18,8 +18,57 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Check the kernel's actual pipe sizes, not just the requested growth steps.
+// Hosts with a low pipe-max-size must keep forwarding with smaller pipes.
+func TestUringPipeBudget(t *testing.T) {
+	var pool pipePool
+	defer pool.close()
+	var live []*relayPipe
+	defer func() {
+		for _, r := range live {
+			pool.put(r, true)
+		}
+	}()
+	total := 0
+	for pool.available() {
+		r, err := pool.get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		live = append(live, r)
+		for range 3 {
+			pool.grow(r)
+		}
+		size, err := unix.FcntlInt(uintptr(r.fd[0]), unix.F_GETPIPE_SZ, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += size
+		if total > pipeBudget || total != pool.bytes || size != r.size || size > maxPipe {
+			t.Fatalf("pipe=%d actual=%d total=%d charged=%d", r.size, size, total, pool.bytes)
+		}
+		if len(live) == 1 {
+			t.Logf("maximum negotiated capacity: %d", size)
+		}
+	}
+	last := live[len(live)-1]
+	live = live[:len(live)-1]
+	pool.put(last, false)
+	if !pool.available() || pool.bytes != total {
+		t.Fatal("cached pipe is unavailable or uncharged")
+	}
+	reused, err := pool.get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.put(reused, true)
+	if !pool.available() || pool.bytes != total-last.size {
+		t.Fatal("discarded pipe did not restore capacity")
+	}
+}
+
 func TestIOUring(t *testing.T) {
-	for _, mode := range []string{"resume", "idle", "cancel", "shutdown", "duplex"} {
+	for _, mode := range []string{"resume", "idle", "cancel", "shutdown", "duplex", "reuse"} {
 		t.Run(mode, func(t *testing.T) { testIOUring(t, mode) })
 	}
 	if os.Getenv("W2_TEST_IO_URING_NETNS") == "1" {
@@ -48,6 +97,37 @@ func testIOUring(t *testing.T, mode string) {
 		}
 	}
 	defer shutdown()
+	if mode == "reuse" {
+		// Reuse the same slots after a partial handshake and simultaneous
+		// prequeued data in both directions. Neither peer sends a second byte.
+		for i := range 16 {
+			client, a := pair(t)
+			b, origin := pair(t)
+			client.SetDeadline(time.Now().Add(3 * time.Second))
+			origin.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := client.Write([]byte{0, byte(i)}); err != nil {
+				t.Fatal(err)
+			}
+			var prefix [1]byte
+			if _, err := io.ReadFull(a, prefix[:]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := origin.Write([]byte{byte(i + 1)}); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan bool, 1)
+			go func() { done <- u.run(t.Context(), a, b, time.Minute) }()
+			for j, c := range []*net.TCPConn{origin, client} {
+				var got [1]byte
+				if _, err := io.ReadFull(c, got[:]); err != nil || got[0] != byte(i+j) {
+					t.Fatalf("stream %d direction %d: got %v, %v", i, j, got, err)
+				}
+				c.CloseWrite()
+			}
+			uringWait(t, done)
+		}
+		return
+	}
 	if mode == "duplex" {
 		// Cross the SQ/CQ wrap boundaries with simultaneous, distinct streams
 		// to catch stale completions or reuse of a pipe with bytes left in it.

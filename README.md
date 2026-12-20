@@ -9,7 +9,7 @@
 | `userspace` | [config.example.yaml](config.example.yaml) | 默认用户态出口，支持 direct 和 WARP |
 | `kernel` | [config.kernel.example.yaml](config.kernel.example.yaml) | [Linux 内核出口实验](docs/kernel-exit.md)，仅直连，支持双栈 TCP/UDP、DNS、ping 和 HTTP/SOCKS5 代理，默认全接口双栈监听、主动打洞，端口遵循控制面策略 |
 
-内核模式需要用 `CGO_ENABLED=1 go build -o exitnode ./cmd/exitnode` 编译，并具备创建网络命名空间和配置网络的权限。透明 TCP、HTTP CONNECT 和 SOCKS5 CONNECT 默认使用普通 splice；可设 `kernel.io_uring: true` 使用异步 splice，不可用时自动回退。它与 `kernel.sockmap` 互斥，后者在接收端过慢时有内存耗尽（OOM）风险。`kernel.nat` 让内核转发 UDP 和 ping，会在宿主机创建 veth、直连路由和独立的 nftables 表，详见[配置与权限](docs/kernel-exit.md)。
+内核模式需要用 `CGO_ENABLED=1 go build -o exitnode ./cmd/exitnode` 编译，并具备创建网络命名空间和配置网络的权限。透明 TCP、HTTP CONNECT 和 SOCKS5 CONNECT 默认使用普通 splice；可设 `kernel.io_uring: true` 使用异步 splice，不可用时自动回退。`kernel.nat` 让内核转发 UDP 和 ping，会在宿主机创建 veth、直连路由和独立的 nftables 表，详见[配置与权限](docs/kernel-exit.md)。
 
 ```text
 Tailscale 客户端 ⇄ WireGuard ⇄ warp2tailscale (tsnet + gVisor BBR/Brutal + RACK)

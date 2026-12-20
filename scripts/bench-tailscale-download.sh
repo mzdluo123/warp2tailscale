@@ -24,14 +24,14 @@ if (( $# < 5 || $# > 7 )); then
 fi
 io_uring=${W2_KERNEL_IO_URING:-false}
 [[ $io_uring =~ ^(true|false)$ ]] || exit 2
-if [[ $io_uring == true && ( -z ${W2_KERNEL_EXIT:-} || ${W2_KERNEL_SOCKMAP:-false} != false ) ]]; then
-  echo "W2_KERNEL_IO_URING=true requires W2_KERNEL_EXIT and conflicts with W2_KERNEL_SOCKMAP" >&2
+if [[ $io_uring == true && -z ${W2_KERNEL_EXIT:-} ]]; then
+  echo "W2_KERNEL_IO_URING=true requires W2_KERNEL_EXIT" >&2
   exit 2
 fi
 if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
   exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 \
     W2_KERNEL_IO_URING="$io_uring" \
-    W2_KERNEL_ROTATE="${W2_KERNEL_ROTATE:-false}" W2_KERNEL_NAT="${W2_KERNEL_NAT:-false}" W2_KERNEL_SOCKMAP="${W2_KERNEL_SOCKMAP:-false}" \
+    W2_KERNEL_ROTATE="${W2_KERNEL_ROTATE:-false}" W2_KERNEL_NAT="${W2_KERNEL_NAT:-false}" \
     W2_KERNEL_SMOKE="${W2_KERNEL_SMOKE:-}" W2_KERNEL_EXIT="${W2_KERNEL_EXIT:-}" W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
     W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
     W2_ONE_WAY_MS="${W2_ONE_WAY_MS:-90}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" \
@@ -182,7 +182,7 @@ CONFIG
   for ((i=0; i<100; i++)); do [[ -f $work/control ]] && break; sleep .1; done
   [[ -s $work/control ]]
   if [[ ${W2_KERNEL_SMOKE:-} == 1 ]]; then
-    [[ ${W2_KERNEL_NAT:-false} =~ ^(true|false)$ && ${W2_KERNEL_SOCKMAP:-false} =~ ^(true|false)$ ]] || exit 2
+    [[ ${W2_KERNEL_NAT:-false} =~ ^(true|false)$ ]] || exit 2
     if [[ ${W2_KERNEL_NAT:-false} == true ]]; then
       # Isolated benchmark namespace only. Disable host ping sockets to catch fallback.
       sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv4.ping_group_range="65534 65534"
@@ -195,7 +195,7 @@ CONFIG
     cat >"$work/kernel.yaml" <<EOF
 mode: kernel
 tailscale: {hostname: warpbench}
-kernel: {nat: ${W2_KERNEL_NAT:-false}, sockmap: ${W2_KERNEL_SOCKMAP:-false}, io_uring: $io_uring, endpoint: auto, port_rotation: $rotation, control: "$(cat "$work/control")", state_file: "$work/kernel.json"}
+kernel: {nat: ${W2_KERNEL_NAT:-false}, io_uring: $io_uring, endpoint: auto, port_rotation: $rotation, control: "$(cat "$work/control")", state_file: "$work/kernel.json"}
 dns: {upstreams: ["11.0.0.1:53"]}
 proxy: {enabled: true, listen: ":1080"}
 policy: {udp: all, icmp: true}
@@ -300,7 +300,6 @@ else
     fi
     if [[ ${W2_KERNEL_SMOKE:-} == 1 ]]; then
       if [[ ${W2_KERNEL_NAT:-false} == true ]]; then grep 'kernel NAT .*IPv6=true' "$work/server.log"; fi
-      if [[ ${W2_KERNEL_SOCKMAP:-false} == true ]]; then grep 'sockmap bidirectional redirect active' "$work/server.log"; fi
       node6=$("${ts[@]}" status --json | python3 -c '
 import json, sys
 print(next(ip for p in json.load(sys.stdin)["Peer"].values() for ip in p["TailscaleIPs"] if ":" in ip))')

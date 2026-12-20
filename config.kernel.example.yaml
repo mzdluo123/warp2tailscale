@@ -1,5 +1,5 @@
-# Experimental Linux direct-only IPv4 TCP exit. No DNS, UDP or IPv6.
-# Replace the documentation address with the server's local public IPv4.
+# Experimental Linux direct-only dual-stack exit.
+# Replace the documentation address with the server's local public IPv4 or IPv6.
 mode: kernel
 tailscale:
   hostname: w2-kernel
@@ -16,9 +16,17 @@ tcp:
   idle_timeout: 1h
 runtime:
   max_procs: 1
+dns:
+  upstreams: ["1.1.1.1:53", "1.0.0.1:53", "[2606:4700:4700::1111]:53"]
+  cache_entries: 4096
+proxy:
+  enabled: false  # enable HTTP, CONNECT, SOCKS5 and UDP ASSOCIATE on Tailnet addresses
+  listen: ":1080"
+  udp_idle_timeout: 5m
 # Defaults for switching this file back to userspace mode.
 congestion:
   type: bbr
 policy:
-  udp: all
-  icmp: true
+  udp: all  # all / dns-only
+  block_quic_443: true  # false allows HTTP/3
+  icmp: true  # requires host ping sockets (net.ipv4.ping_group_range)

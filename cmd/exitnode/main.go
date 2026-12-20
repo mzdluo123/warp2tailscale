@@ -176,7 +176,16 @@ func (cfg config) proxyBrutalMbps() float64 {
 }
 
 func (cfg config) kernelConfig() kernelexit.Config {
+	dns, _ := cfg.dnsUpstreams()
+	var port uint64
+	if cfg.Proxy.Enabled {
+		_, str, _ := net.SplitHostPort(cfg.Proxy.Listen)
+		port, _ = strconv.ParseUint(str, 10, 16)
+	}
 	return kernelexit.Config{
+		DNS: dns, CacheEntries: cfg.DNS.CacheEntries,
+		DNSOnly: cfg.Policy.UDP == "dns-only", BlockQUIC: cfg.Policy.BlockQUIC443, ICMP: cfg.Policy.ICMP,
+		ProxyPort: uint16(port), ProxyIdle: cfg.Proxy.UDPIdleTimeout, Quiet: cfg.Logging.QuietFlows,
 		Endpoint: cfg.Kernel.Endpoint, CC: cmp.Or(cfg.Kernel.CC, "bbr"),
 		State:    cmp.Or(cfg.Kernel.StateFile, "./state/kernel.json"),
 		Control:  cmp.Or(cfg.Kernel.Control, kernelexit.DefaultControl),
@@ -189,11 +198,30 @@ func (cfg config) validate() error {
 	switch cfg.Mode {
 	case "", "userspace":
 	case "kernel":
-		if cfg.egressMode() != egressDirect || cfg.Proxy.Enabled {
-			return errors.New("kernel mode requires direct egress and proxy.enabled=false")
+		if cfg.egressMode() != egressDirect {
+			return errors.New("kernel mode requires direct egress")
 		}
 		if cfg.Runtime.MaxProcs < 0 {
 			return errors.New("runtime.max_procs must be non-negative")
+		}
+		if _, err := cfg.dnsUpstreams(); err != nil {
+			return err
+		}
+		if cfg.DNS.CacheEntries < -1 || cfg.DNS.CacheEntries > 1<<20 {
+			return errors.New("invalid dns.cache_entries")
+		}
+		if cfg.Policy.UDP != "" && cfg.Policy.UDP != "all" && cfg.Policy.UDP != "dns-only" {
+			return errors.New("policy.udp must be all or dns-only")
+		}
+		if cfg.Proxy.Enabled {
+			host, port, err := net.SplitHostPort(cfg.Proxy.Listen)
+			num, e := strconv.ParseUint(port, 10, 16)
+			if err != nil || host != "" || e != nil || num == 0 {
+				return errors.New("kernel proxy.listen must be :port")
+			}
+			if cfg.Proxy.CopyMode != "" && cfg.Proxy.CopyMode != proxy.CopyNone {
+				return errors.New("kernel mode does not support proxy data copies")
+			}
 		}
 		return cfg.kernelConfig().Validate()
 	default:

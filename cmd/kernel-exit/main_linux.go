@@ -1,6 +1,6 @@
 //go:build linux && cgo
 
-// Command kernel-exit runs an experimental direct-only Linux IPv4 TCP exit.
+// Command kernel-exit runs an experimental direct-only Linux dual-stack exit.
 package main
 
 import (
@@ -17,21 +17,23 @@ import (
 )
 
 func main() {
-	endpoint := flag.String("endpoint", "", "local public IPv4 address advertised for direct UDP")
+	endpoint := flag.String("endpoint", "", "local public IP address advertised for direct UDP")
 	port := flag.Uint("port", 0, "WireGuard UDP port (0 selects a random port)")
 	host := flag.String("hostname", "w2-kernel", "tailnet node name")
 	state := flag.String("state", "./state/kernel.json", "private identity file")
 	control := flag.String("control", kernelexit.DefaultControl, "coordination server")
 	idle := flag.Duration("idle", time.Hour, "TCP idle timeout")
 	cc := flag.String("cc", "bbr", "Linux TCP congestion control (bbr or cubic)")
+	icmp := flag.Bool("icmp", true, "relay echo requests")
+	proxyPort := flag.Uint("proxy-port", 0, "tailnet HTTP/SOCKS5 port (0 disables)")
 	flag.Parse()
 
-	if *port > 65535 {
+	if *port > 65535 || *proxyPort > 65535 {
 		log.Fatal("-port must be 0..65535")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := kernelexit.Config{Endpoint: *endpoint, Port: uint16(*port), Hostname: *host, State: *state, Control: *control, Idle: *idle, CC: *cc}
+	cfg := kernelexit.Config{ICMP: *icmp, ProxyPort: uint16(*proxyPort), Quiet: true, Endpoint: *endpoint, Port: uint16(*port), Hostname: *host, State: *state, Control: *control, Idle: *idle, CC: *cc}
 	if err := kernelexit.Run(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}

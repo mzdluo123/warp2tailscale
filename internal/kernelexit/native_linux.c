@@ -15,18 +15,19 @@ int enter_private_net(void) {
     return unshare(CLONE_NEWNET);
 }
 
-int transparent_listener(const char *cc) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+int transparent_listener(const char *cc, int v6) {
+    int family = v6 ? AF_INET6 : AF_INET;
+    int fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     const int one = 1;
-    struct sockaddr_in addr = {
-        .sin_family = AF_INET,
-        .sin_port = htons(15001),
-        .sin_addr.s_addr = htonl(INADDR_ANY),
-    };
-    if (setsockopt(fd, SOL_IP, IP_TRANSPARENT, &one, sizeof(one)) ||
+    struct sockaddr_in v4addr = {.sin_family = AF_INET, .sin_port = htons(15001)};
+    struct sockaddr_in6 v6addr = {.sin6_family = AF_INET6, .sin6_port = htons(15001)};
+    if ((v6 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one))) ||
+        setsockopt(fd, v6 ? IPPROTO_IPV6 : SOL_IP,
+                   v6 ? IPV6_TRANSPARENT : IP_TRANSPARENT, &one, sizeof(one)) ||
         setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, cc, strlen(cc)) ||
-        bind(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
+        (v6 ? bind(fd, (struct sockaddr *)&v6addr, sizeof(v6addr))
+            : bind(fd, (struct sockaddr *)&v4addr, sizeof(v4addr))) ||
         listen(fd, SOMAXCONN)) {
         int saved = errno;
         close(fd);

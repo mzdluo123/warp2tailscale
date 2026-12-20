@@ -1,6 +1,6 @@
-mode: userspace  # userspace (default) / kernel (experimental Linux IPv4 TCP)
+mode: userspace  # userspace (default) / kernel (experimental Linux dual-stack)
 kernel:  # only used in kernel mode; see docs/kernel-exit.md
-  endpoint: ""  # required in kernel mode, local public IPv4 address
+  endpoint: ""  # required in kernel mode, local public IPv4 or IPv6 address
   cc: bbr  # bbr / cubic, independent of userspace congestion settings
   state_file: ./state/kernel.json
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run a local Linux stock-client download through a per-datagram WAN emulator.
 # W2_WARP_BIN_DIR selects the full-exit benchmark (w2-exit and w2-peer).
-# W2_KERNEL_EXIT selects the experimental IPv4 TCP binary (direct full exit only).
+# W2_KERNEL_SMOKE=1 uses cmd/exitnode as W2_KERNEL_EXIT and tests dual-stack services instead of throughput.
+# W2_KERNEL_EXIT selects the experimental kernel binary (direct full exit only).
 # W2_BENCH_CONFIG selects a local template for congestion and TCP settings.
 # W2_EGRESS selects warp/direct. W2_BRUTAL_MBPS selects a per-peer target.
 # W2_ONE_WAY_MS and W2_LOSS_PERCENT apply to both WAN directions.
@@ -22,7 +23,7 @@ if (( $# < 5 || $# > 7 )); then
 fi
 if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
   exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 \
-    W2_KERNEL_EXIT="${W2_KERNEL_EXIT:-}" W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
+    W2_KERNEL_SMOKE="${W2_KERNEL_SMOKE:-}" W2_KERNEL_EXIT="${W2_KERNEL_EXIT:-}" W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
     W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
     W2_ONE_WAY_MS="${W2_ONE_WAY_MS:-90}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" \
     W2_DOWN_LOSS_PERCENT="${W2_DOWN_LOSS_PERCENT:-}" W2_UP_LOSS_PERCENT="${W2_UP_LOSS_PERCENT:-}" \
@@ -60,7 +61,7 @@ cleanup() {
   touch "$work/done"
   if [[ -n ${client_pid:-} ]]; then kill "$client_pid" 2>/dev/null || true; fi
   if [[ -n ${server_pid:-} ]]; then kill "$server_pid" 2>/dev/null || true; fi
-  for pid in ${gateway_pid:-} ${control_pid:-}; do kill "$pid" 2>/dev/null || true; done
+  for pid in ${fixture_pid:-} ${gateway_pid:-} ${control_pid:-}; do kill "$pid" 2>/dev/null || true; done
   if [[ -n ${W2_KERNEL_EXIT:-} && -n ${client_pid:-} ]]; then
     # The direct-only peer has no DERP fallback during client shutdown.
     for ((i=0; i<20; i++)); do kill -0 "$client_pid" 2>/dev/null || break; sleep .1; done
@@ -116,6 +117,9 @@ elif [[ -n ${W2_NFT_LOSS_PERMILLE:-} ]]; then
 fi
 
 target=""
+if [[ ${W2_KERNEL_SMOKE:-} == 1 ]]; then
+  [[ -n ${W2_KERNEL_EXIT:-} && -d /proc/sys/net/ipv6 ]] || exit 2
+fi
 if [[ -n ${W2_KERNEL_EXIT:-} ]]; then
   [[ -x $W2_KERNEL_EXIT && -n ${W2_WARP_BIN_DIR:-} && ${W2_EGRESS:-warp} == direct && -z ${W2_BRUTAL_MBPS:-} ]] || exit 2
 fi
@@ -168,7 +172,20 @@ CONFIG
   control_pid=$!
   for ((i=0; i<100; i++)); do [[ -f $work/control ]] && break; sleep .1; done
   [[ -s $work/control ]]
-  if [[ -n ${W2_KERNEL_EXIT:-} ]]; then
+  if [[ ${W2_KERNEL_SMOKE:-} == 1 ]]; then
+    fixture="$(dirname "$0")/kernel-smoke.py"
+    "${gateway[@]}" python3 "$fixture" origin &
+    fixture_pid=$!
+    cat >"$work/kernel.yaml" <<EOF
+mode: kernel
+tailscale: {hostname: warpbench}
+kernel: {endpoint: 192.0.2.1, control: "$(cat "$work/control")", state_file: "$work/kernel.json"}
+dns: {upstreams: ["11.0.0.1:53"]}
+proxy: {enabled: true, listen: ":1080"}
+policy: {udp: all, icmp: true}
+EOF
+    GOMAXPROCS=1 taskset -c "$cpu" "$W2_KERNEL_EXIT" -config "$work/kernel.yaml" >"$work/server.log" 2>&1 &
+  elif [[ -n ${W2_KERNEL_EXIT:-} ]]; then
     GOMAXPROCS=${W2_MAX_PROCS:-1} taskset -c "$cpu" "$W2_KERNEL_EXIT" -control "$(cat "$work/control")" \
       -hostname warpbench -endpoint 192.0.2.1 -state "$work/kernel.json" >"$work/server.log" 2>&1 &
   else
@@ -195,7 +212,21 @@ else
     -exitbench-download-dir="$work" -exitbench-download-send-bytes="$buffer" >"$work/server.log" 2>&1 &
   server_pid=$!
 fi
-"${client[@]}" "$client_bin/tailscaled" --state=mem: --statedir="$work/state" \
+accept_dns=false
+daemon=("${client[@]}")
+if [[ ${W2_KERNEL_SMOKE:-} == 1 ]]; then
+  # tailscaled can rename resolv.conf. Isolate the directory, not just the file.
+  mkdir "$work/etc"
+  touch "$work/etc/resolv.conf"
+  accept_dns=true
+  daemon+=(unshare --mount --propagation private bash -ec '
+    mount --bind "$1" /etc
+    mount -t tmpfs tmpfs /run
+    shift
+    exec env TS_DEBUG_DNS_MODE=direct "$@"
+  ' bash "$work/etc")
+fi
+"${daemon[@]}" "$client_bin/tailscaled" --state=mem: --statedir="$work/state" \
   --socket="$work/sock" --port=43102 >"$work/client.log" 2>&1 &
 client_pid=$!
 for ((i=0; i<300; i++)); do
@@ -206,7 +237,7 @@ done
 if [[ ! -f $work/ready ]]; then cat "$work/server.log" >&2; exit 1; fi
 mapfile -t info <"$work/ready"
 ts=("${client[@]}" "$client_bin/tailscale" --socket="$work/sock")
-"${ts[@]}" up --login-server="${info[0]}" --accept-dns=false --netfilter-mode=off --hostname=stock --timeout=30s
+"${ts[@]}" up --login-server="${info[0]}" --accept-dns="$accept_dns" --netfilter-mode=off --hostname=stock --timeout=30s
 # Exercise cold direct discovery on the first TCP request in kernel mode.
 if [[ -z ${W2_KERNEL_EXIT:-} ]]; then
   "${ts[@]}" ping --until-direct=true --c=20 --timeout=1s "${info[1]}" | tee "$work/ping"
@@ -239,13 +270,20 @@ else
     grep 'MASQUE connected ready=true' "$work/server.log"
   fi
   origins=(11.0.0.1)
-  [[ -n ${W2_KERNEL_EXIT:-} || ! -d /proc/sys/net/ipv6 ]] || origins+=('[2001:4860:ffff::1]')
+  [[ ! -d /proc/sys/net/ipv6 ]] || origins+=('[2001:4860:ffff::1]')
   for origin in "${origins[@]}"; do
     [[ $("${client[@]}" curl -gsSf --retry 2 --max-time 15 "http://$origin:8080/probe") == warpbench-origin ]]
   done
   if [[ -n ${W2_KERNEL_EXIT:-} ]]; then
     "${ts[@]}" status | grep 'direct 192.0.2.1:'
-    grep 'kernel TCP exit' "$work/server.log"
+    grep 'kernel exit' "$work/server.log"
+    if [[ ${W2_KERNEL_SMOKE:-} == 1 ]]; then
+      node6=$("${ts[@]}" status --json | python3 -c '
+import json, sys
+print(next(ip for p in json.load(sys.stdin)["Peer"].values() for ip in p["TailscaleIPs"] if ":" in ip))')
+      "${client[@]}" python3 -u "$fixture" "${info[1]}" "$node6"
+      exit 0
+    fi
     echo "CPU and RSS below cover the process only, excluding kernel WG workers and socket memory."
   else
     grep 'advertised exit routes' "$work/server.log"

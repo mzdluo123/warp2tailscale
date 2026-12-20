@@ -124,6 +124,10 @@ func (f *session) releaseBrutal() {
 	}
 }
 
+// ServeConn handles an already authorized tailnet connection. The caller
+// owns the socket and must close it on context cancellation and return.
+func (s *Server) ServeConn(ctx context.Context, c net.Conn) { s.handle(ctx, c) }
+
 func (s *Server) handle(ctx context.Context, c net.Conn) {
 	c.SetDeadline(time.Now().Add(handshakeTimeout))
 	reader := bufio.NewReader(c)

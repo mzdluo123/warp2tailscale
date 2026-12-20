@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -19,27 +20,56 @@ import (
 	"time"
 
 	"go4.org/netipx"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/netmap"
 	"tailscale.com/wgengine/filter"
-
+	"warp2tailscale/internal/exit"
 	"warp2tailscale/internal/policy"
+	"warp2tailscale/internal/proxy"
 )
 
 type snapshot struct {
-	peers   map[netip.Addr]key.NodePublic
-	disco   map[[32]byte]key.DiscoPublic
-	acl     *filter.Filter
-	expires time.Time
+	local     map[netip.Addr]bool
+	filtered  []string
+	proxyPort uint16
+	peers     map[netip.Addr]key.NodePublic
+	disco     map[[32]byte]key.DiscoPublic
+	acl       *filter.Filter
+	expires   time.Time
 }
 
 func (s *snapshot) allowed(src netip.Addr, dst netip.AddrPort) bool {
-	if s == nil || !dst.Addr().Is4() || !policy.Allowed(dst) {
+	return s.permits(src, dst, ipproto.TCP)
+}
+
+func (s *snapshot) permits(src netip.Addr, dst netip.AddrPort, proto ipproto.Proto) bool {
+	if s == nil || src.Is4() != dst.Addr().Is4() {
 		return false
 	}
-	_, ok := s.peers[src]
-	return ok && s.acl.CheckTCP(src, dst.Addr(), dst.Port()) == filter.Accept
+	if _, ok := s.peers[src]; !ok {
+		return false
+	}
+	if s.local[dst.Addr()] {
+		switch {
+		case proto == ipproto.TCP && dst.Port() == peerAPIPort:
+			// Same internet-access probe as Tailscale's exit-node PeerAPI.
+			probe := netip.IPv4Unspecified()
+			if src.Is6() {
+				probe = netip.MustParseAddr("2000::")
+			}
+			return s.acl.CheckTCP(src, probe, 53) == filter.Accept
+		case proto == ipproto.TCP && dst.Port() != 0 && dst.Port() == s.proxyPort:
+		case proto == ipproto.ICMPv4 || proto == ipproto.ICMPv6:
+		default:
+			return false
+		}
+	} else if !policy.Allowed(dst) {
+		return false
+	}
+	return s.acl.Check(src, dst.Addr(), dst.Port(), proto) == filter.Accept
 }
 
 type flow struct {
@@ -49,18 +79,20 @@ type flow struct {
 }
 
 type node struct {
-	idle   time.Duration
-	ctx    context.Context
-	fail   context.CancelCauseFunc
-	dev    *device
-	public key.NodePublic
-	state  atomic.Pointer[snapshot]
-	mu     sync.Mutex
-	flows  map[*flow]bool
-	latest *netmap.NetworkMap
+	cfg      Config
+	resolver *exit.Resolver
+	proxy    *proxy.Server
+	udp      map[tuple]*association
+	idle     time.Duration
+	ctx      context.Context
+	fail     context.CancelCauseFunc
+	dev      *device
+	public   key.NodePublic
+	state    atomic.Pointer[snapshot]
+	mu       sync.Mutex
+	flows    map[*flow]bool
+	latest   *netmap.NetworkMap
 }
-
-var overlay = netip.MustParsePrefix("100.64.0.0/10")
 
 func buildSnapshot(nm *netmap.NetworkMap, now time.Time) (*snapshot, string, error) {
 	if nm.TKAEnabled {
@@ -70,25 +102,39 @@ func buildSnapshot(nm *netmap.NetworkMap, now time.Time) (*snapshot, string, err
 	if !s.expires.IsZero() && !now.Before(s.expires) {
 		return nil, "", errors.New("expired self key")
 	}
+	s.filtered = nm.DNS.ExitNodeFilteredSet
+	s.local = make(map[netip.Addr]bool)
+	for _, a := range nm.GetAddresses().All() {
+		if a.IsSingleIP() && tsaddr.IsTailscaleIP(a.Addr()) {
+			s.local[a.Addr()] = true
+		}
+	}
 	var nets netipx.IPSetBuilder
 	all := netip.MustParsePrefix("0.0.0.0/0")
 	nets.AddPrefix(all)
+	nets.AddPrefix(tsaddr.AllIPv6())
 	local, err := nets.IPSet()
 	if err != nil {
 		return nil, "", err
 	}
 	s.acl = filter.New(nm.PacketFilter, nil, local, nil, nil, log.Printf)
 	var entries []string
-	if nm.GetMachineStatus() != tailcfg.MachineAuthorized || nm.SelfNode.Expired() || !slices.Contains(nm.SelfNode.AllowedIPs().AsSlice(), all) {
+	if nm.GetMachineStatus() != tailcfg.MachineAuthorized || nm.SelfNode.Expired() {
 		return s, "", nil
 	}
+	approved := nm.SelfNode.AllowedIPs().AsSlice()
+	v4, v6 := slices.Contains(approved, all), slices.Contains(approved, tsaddr.AllIPv6())
 	for _, p := range nm.Peers {
 		exp := p.KeyExpiry()
 		if !p.MachineAuthorized() || p.Expired() || p.UnsignedPeerAPIOnly() || p.Key().IsZero() || p.DiscoKey().IsZero() || (!exp.IsZero() && !now.Before(exp)) {
 			continue
 		}
+		var ips []string
 		for _, a := range p.Addresses().All() {
-			if a.Bits() != 32 || !overlay.Contains(a.Addr()) || !slices.Contains(p.AllowedIPs().AsSlice(), a) {
+			if a.Addr().Is4() && !v4 || a.Addr().Is6() && !v6 {
+				continue
+			}
+			if !a.IsSingleIP() || !tsaddr.IsTailscaleIP(a.Addr()) || a.Addr().Is4In6() || s.local[a.Addr()] || !slices.Contains(p.AllowedIPs().AsSlice(), a) {
 				continue
 			}
 			if _, used := s.peers[a.Addr()]; used {
@@ -99,8 +145,11 @@ func buildSnapshot(nm *netmap.NetworkMap, now time.Time) (*snapshot, string, err
 			}
 			s.peers[a.Addr()] = p.Key()
 			s.disco[p.DiscoKey().Raw32()] = p.DiscoKey()
+			ips = append(ips, a.String())
+		}
+		if len(ips) > 0 {
 			raw := p.Key().Raw32()
-			entries = append(entries, fmt.Sprintf("[Peer]\nPublicKey = %s\nAllowedIPs = %s\n", base64.StdEncoding.EncodeToString(raw[:]), a))
+			entries = append(entries, fmt.Sprintf("[Peer]\nPublicKey = %s\nAllowedIPs = %s\n", base64.StdEncoding.EncodeToString(raw[:]), strings.Join(ips, ", ")))
 		}
 	}
 	sort.Strings(entries)
@@ -134,7 +183,37 @@ func (n *node) applyLocked(nm *netmap.NetworkMap, now time.Time) {
 		n.fail(err)
 		return
 	}
+	s.proxyPort = n.cfg.ProxyPort
 	old := n.state.Load()
+	if n.dev.jobs != nil && old == nil {
+		if err := n.dev.inside(func() error {
+			for addr := range s.local {
+				if addr.Is6() && !n.dev.v6 {
+					continue
+				}
+				args := []string{"addr", "replace", netip.PrefixFrom(addr, addr.BitLen()).String(), "dev", "wg0"}
+				if addr.Is6() {
+					args = append(args, "nodad")
+				}
+				if _, err := command(n.ctx, "", "ip", args...); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			n.fail(err)
+			return
+		}
+	} else if old != nil && !maps.Equal(old.local, s.local) {
+		n.fail(errors.New("local addresses changed; restart required"))
+		return
+	}
+	for k, u := range n.udp {
+		if !s.permits(k.src.Addr(), k.dst, ipproto.UDP) || old.peers[k.src.Addr()] != s.peers[k.src.Addr()] {
+			u.close()
+			delete(n.udp, k)
+		}
+	}
 	for f := range n.flows {
 		if !s.allowed(f.src, f.dst) || old.peers[f.src] != s.peers[f.src] {
 			f.cancel()
@@ -152,13 +231,13 @@ func (n *node) applyLocked(nm *netmap.NetworkMap, now time.Time) {
 	}
 	n.state.Store(s)
 	if old == nil || len(old.peers) != len(s.peers) {
-		log.Printf("node=%v eligible IPv4 peers=%d", nm.GetAddresses().AsSlice(), len(s.peers))
+		log.Printf("node=%v eligible peer addresses=%d", nm.GetAddresses().AsSlice(), len(s.peers))
 	}
 }
 
-func (n *node) serve() {
+func (n *node) serve(ln net.Listener) {
 	for {
-		c, err := n.dev.listener.Accept()
+		c, err := ln.Accept()
 		if err != nil {
 			n.fail(err)
 			return
@@ -166,7 +245,8 @@ func (n *node) serve() {
 		src := c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
 		dst := c.LocalAddr().(*net.TCPAddr).AddrPort()
 		n.mu.Lock()
-		if !n.state.Load().allowed(src, dst) {
+		state := n.state.Load()
+		if !state.allowed(src, dst) {
 			n.mu.Unlock()
 			c.Close()
 			continue
@@ -186,8 +266,17 @@ func (n *node) serve() {
 				delete(n.flows, f)
 				n.mu.Unlock()
 			}()
-			dial := net.Dialer{Timeout: 10 * time.Second}
-			out, err := dial.DialContext(ctx, "tcp4", dst.String())
+			if state.local[dst.Addr()] {
+				stop := context.AfterFunc(ctx, func() { c.Close() })
+				defer stop()
+				if dst.Port() == peerAPIPort {
+					n.peerDNS(ctx, c)
+				} else {
+					n.proxy.ServeConn(ctx, c)
+				}
+				return
+			}
+			out, err := exit.DialDirectTCP(ctx, dst)
 			if err != nil {
 				return
 			}

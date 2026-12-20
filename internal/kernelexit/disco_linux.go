@@ -10,20 +10,29 @@ import (
 
 	"golang.org/x/net/bpf"
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 	"tailscale.com/disco"
 	"tailscale.com/types/key"
 )
 
-// The WireGuard socket owns the UDP port. Only copy IPv4 discovery packets
-// to userspace. The filter sees the IP header; ReadFromIP strips it.
+// The WireGuard socket owns the UDP port. Only copy discovery packets
+// to userspace. Linux exposes the IP header to this filter only for IPv4.
 func (n *node) startDisco(ep netip.AddrPort, dk key.DiscoPrivate) error {
-	c, err := net.ListenIP("ip4:udp", &net.IPAddr{IP: net.IP(ep.Addr().AsSlice())})
+	network := "ip4:udp"
+	if ep.Addr().Is6() {
+		network = "ip6:udp"
+	}
+	c, err := net.ListenIP(network, &net.IPAddr{IP: net.IP(ep.Addr().AsSlice())})
 	if err != nil {
 		return err
 	}
 	context.AfterFunc(n.ctx, func() { c.Close() })
+	var offset bpf.Instruction = bpf.LoadMemShift{Off: 0}
+	if ep.Addr().Is6() {
+		offset = bpf.LoadConstant{Dst: bpf.RegX, Val: 0}
+	}
 	ins, err := bpf.Assemble([]bpf.Instruction{
-		bpf.LoadMemShift{Off: 0},
+		offset,
 		bpf.LoadIndirect{Off: 2, Size: 2},
 		bpf.JumpIf{Cond: bpf.JumpEqual, Val: uint32(ep.Port()), SkipFalse: 3},
 		bpf.LoadIndirect{Off: 8, Size: 4},
@@ -33,7 +42,15 @@ func (n *node) startDisco(ep netip.AddrPort, dk key.DiscoPrivate) error {
 	if err != nil {
 		return err
 	}
-	if err := ipv4.NewPacketConn(c).SetBPF(ins); err != nil {
+	if ep.Addr().Is6() {
+		pc := ipv6.NewPacketConn(c)
+		if err = pc.SetChecksum(true, 6); err == nil {
+			err = pc.SetBPF(ins)
+		}
+	} else {
+		err = ipv4.NewPacketConn(c).SetBPF(ins)
+	}
+	if err != nil {
 		return err
 	}
 	go func() {

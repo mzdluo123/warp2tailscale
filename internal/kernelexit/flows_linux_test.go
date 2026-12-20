@@ -184,3 +184,46 @@ func TestPeerExpiration(t *testing.T) {
 		t.Fatal("expired peer was not removed")
 	}
 }
+
+func TestDualStackPolicy(t *testing.T) {
+	nm := testMap()
+	self := nm.SelfNode.AsStruct()
+	local := netip.MustParsePrefix("fd7a:115c:a1e0::1/128")
+	self.Addresses = []netip.Prefix{local}
+	peer := nm.Peers[0].AsStruct()
+	v6 := netip.MustParsePrefix("fd7a:115c:a1e0::2/128")
+	peer.Addresses = append(peer.Addresses, v6)
+	peer.AllowedIPs = append(peer.AllowedIPs, v6)
+	nm.Peers[0] = peer.View()
+	nm.SelfNode = self.View()
+	s, cfg, err := buildSnapshot(nm, time.Now())
+	if err != nil || strings.Contains(cfg, v6.String()) || len(s.peers) != 1 {
+		t.Fatal("unapproved IPv6 route", cfg, err)
+	}
+	all := netip.MustParsePrefix("::/0")
+	self.AllowedIPs = append(self.AllowedIPs, all)
+	nm.SelfNode = self.View()
+	nm.PacketFilter = append(nm.PacketFilter, filter.Match{
+		IPProto: views.SliceOf([]ipproto.Proto{ipproto.UDP}), Srcs: []netip.Prefix{v6},
+		Dsts: []filter.NetPortRange{{Net: all, Ports: filter.PortRange{First: 53, Last: 53}}},
+	}, filter.Match{
+		IPProto: views.SliceOf([]ipproto.Proto{ipproto.TCP}), Srcs: []netip.Prefix{v6},
+		Dsts: []filter.NetPortRange{{Net: local, Ports: filter.PortRange{First: 1080, Last: 1081}}},
+	})
+	s, cfg, err = buildSnapshot(nm, time.Now())
+	if err != nil || !strings.Contains(cfg, "AllowedIPs = 100.64.0.2/32, "+v6.String()) {
+		t.Fatal(cfg, err)
+	}
+	dst := netip.MustParseAddrPort("[2606:4700:4700::1111]:53")
+	if !s.permits(v6.Addr(), dst, ipproto.UDP) || s.allowed(v6.Addr(), dst) || s.permits(v6.Addr(), netip.MustParseAddrPort("[fc00::1]:53"), ipproto.UDP) {
+		t.Fatal("UDP DNS grant exceeded or ignored")
+	}
+	proxy := netip.AddrPortFrom(local.Addr(), 1080)
+	if s.allowed(v6.Addr(), proxy) || s.allowed(v6.Addr(), netip.AddrPortFrom(local.Addr(), peerAPIPort)) {
+		t.Fatal("disabled proxy or unauthorized PeerAPI accessible")
+	}
+	s.proxyPort = 1080
+	if !s.allowed(v6.Addr(), proxy) || s.allowed(v6.Addr(), netip.AddrPortFrom(local.Addr(), 1081)) {
+		t.Fatal("proxy port mismatch")
+	}
+}

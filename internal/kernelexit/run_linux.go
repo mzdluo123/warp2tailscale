@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -26,6 +27,8 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/types/persist"
 	"tailscale.com/util/eventbus"
+	"warp2tailscale/internal/exit"
+	"warp2tailscale/internal/proxy"
 )
 
 type identity struct {
@@ -59,6 +62,7 @@ func run(parent context.Context, cfg Config) error {
 	hi.Hostname = cfg.Hostname
 	hi.NoLogsNoSupport = true
 	hi.RoutableIPs = tsaddr.ExitRoutes()
+	hi.Services = []tailcfg.Service{{Proto: tailcfg.PeerAPI4, Port: peerAPIPort}, {Proto: tailcfg.PeerAPI6, Port: peerAPIPort}, {Proto: tailcfg.PeerAPIDNS, Port: 1}}
 	dk := key.NewDisco()
 	cl, err := controlclient.NewDirect(controlclient.Options{
 		KernelWireGuard: true,
@@ -100,9 +104,26 @@ func run(parent context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	defer dev.listener.Close()
+	resolver := exit.NewResolver(exit.DialDirectTCP, cfg.DNS, cfg.CacheEntries)
+	defer resolver.Close()
 	ep := netip.AddrPortFrom(ip, dev.port)
-	n := &node{idle: cfg.Idle, ctx: ctx, fail: fail, dev: dev, public: id.Persist.PublicNodeKey()}
+	n := &node{cfg: cfg, resolver: resolver, udp: make(map[tuple]*association), idle: cfg.Idle, ctx: ctx, fail: fail, dev: dev, public: id.Persist.PublicNodeKey()}
+	n.proxy = &proxy.Server{
+		DialTCP: exit.DialDirectTCP, DialUDP: exit.DialDirectUDP,
+		DNS: n.exchange, Ready: func() bool { return ctx.Err() == nil },
+		ListenPacket: func(network, address string) (pc net.PacketConn, err error) {
+			err = dev.inside(func() error {
+				var e error
+				pc, e = net.ListenPacket(network, address)
+				return e
+			})
+			return
+		},
+		IdleTimeout: cfg.ProxyIdle, TCPIdleTimeout: cfg.Idle, DNSOnly: cfg.DNSOnly, BlockQUIC: cfg.BlockQUIC, Quiet: cfg.Quiet, DefaultCC: cfg.CC,
+	}
+	if err := n.startDatagrams(); err != nil {
+		return err
+	}
 	if err := n.startDisco(ep, dk); err != nil {
 		return err
 	}
@@ -110,8 +131,10 @@ func run(parent context.Context, cfg Config) error {
 	if err := cl.SendUpdate(ctx); err != nil {
 		return err
 	}
-	log.Printf("kernel TCP exit endpoint=%s cc=%s", ep, cfg.CC)
-	go n.serve()
+	log.Printf("kernel exit endpoint=%s cc=%s", ep, cfg.CC)
+	for _, ln := range dev.listeners {
+		go n.serve(ln)
+	}
 	go func() {
 		for ctx.Err() == nil {
 			if err := cl.PollNetMap(ctx, n); err != nil {

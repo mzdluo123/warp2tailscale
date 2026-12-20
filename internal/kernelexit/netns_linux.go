@@ -38,16 +38,19 @@ func command(ctx context.Context, input string, name string, args ...string) (st
 }
 
 type device struct {
-	listener net.Listener
-	port     uint16
-	updates  chan string
-	applied  chan struct{}
+	listeners []net.Listener
+	jobs      chan func()
+	ctx       context.Context
+	v6        bool
+	port      uint16
+	updates   chan string
+	applied   chan struct{}
 }
 
 // Run all namespace-local commands on a thread which is retired on return.
 // Create the link from the host so the encrypted UDP socket stays there.
 func startDevice(ctx context.Context, private key.NodePrivate, port uint16, cc string, fail context.CancelCauseFunc) (*device, error) {
-	d := &device{updates: make(chan string), applied: make(chan struct{}, 1)}
+	d := &device{ctx: ctx, jobs: make(chan func()), updates: make(chan string), applied: make(chan struct{}, 1)}
 	ready := make(chan struct{})
 	go func() {
 		runtime.LockOSThread()
@@ -77,6 +80,8 @@ func startDevice(ctx context.Context, private key.NodePrivate, port uint16, cc s
 			select {
 			case <-ctx.Done():
 				return
+			case work := <-d.jobs:
+				work()
 			case cfg := <-d.updates:
 				if cfg != prev {
 					if _, err := command(ctx, header+cfg, "wg", "syncconf", "wg0", "/dev/stdin"); err != nil {
@@ -114,16 +119,43 @@ func (d *device) setup(ctx context.Context, private key.NodePrivate, port uint16
 			return err
 		}
 	}
-	// Only marked ingress packets use the local route. Replies use the main
-	// table's peer route. Nothing else may reach local services or be forwarded.
-	const rules = `table inet w2 {
+	_, err := os.Stat("/proc/sys/net/ipv6")
+	d.v6 = err == nil
+	if d.v6 {
+		for _, args := range []string{
+			"-6 route add fd7a:115c:a1e0::/48 dev wg0",
+			"-6 route add local default dev lo table 100",
+			"-6 rule add priority 90 to fd7a:115c:a1e0::/48 lookup main",
+			"-6 rule add priority 100 fwmark 1 lookup 100",
+		} {
+			if _, err := command(ctx, "", "ip", strings.Fields(args)...); err != nil {
+				return err
+			}
+		}
+	}
+	// Deliver local SOCKS UDP associations directly. Public datagrams and
+	// TCP use transparent sockets; permit only echo requests to raw ICMP.
+	rules := `table inet w2 {
  chain pre {
   type filter hook prerouting priority mangle; policy accept;
-  iifname "wg0" ip saddr 100.64.0.0/10 meta l4proto tcp tproxy ip to :15001 meta mark set 1 accept
+  iifname "wg0" meta l4proto tcp tproxy to :15001 meta mark set 1 accept
+  iifname "wg0" meta l4proto udp fib daddr type local accept
+  iifname "wg0" meta l4proto udp tproxy to :15002 meta mark set 1 accept
+  iifname "wg0" icmp type echo-request meta mark set 1 accept
+  iifname "wg0" icmpv6 type echo-request meta mark set 1 accept
   iifname "wg0" drop
  }
  chain forward { type filter hook forward priority filter; policy drop; }
 }`
+	// Never let the kernel fake success for remote destinations.
+	if _, err := command(ctx, "", "sysctl", "-qw", "net.ipv4.icmp_echo_ignore_all=1"); err != nil {
+		return err
+	}
+	if d.v6 {
+		if _, err := command(ctx, "", "sysctl", "-qw", "net.ipv6.icmp.echo_ignore_all=1"); err != nil {
+			return err
+		}
+	}
 	if _, err := command(ctx, rules, "nft", "-f", "-"); err != nil {
 		return err
 	}
@@ -137,14 +169,24 @@ func (d *device) setup(ctx context.Context, private key.NodePrivate, port uint16
 	}
 	d.port = uint16(p)
 	name := append([]byte(cc), 0)
-	fd, err := C.transparent_listener((*C.char)(unsafe.Pointer(&name[0])))
-	if fd < 0 {
-		return fmt.Errorf("transparent TCP listener (%s): %w", cc, err)
+	for v := 0; v <= 1; v++ {
+		if v == 1 && !d.v6 {
+			break
+		}
+		fd, err := C.transparent_listener((*C.char)(unsafe.Pointer(&name[0])), C.int(v))
+		if fd < 0 {
+			return fmt.Errorf("transparent TCP listener (%s): %w", cc, err)
+		}
+		f := os.NewFile(uintptr(fd), "tproxy")
+		ln, err := net.FileListener(f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		d.listeners = append(d.listeners, ln)
+		context.AfterFunc(ctx, func() { ln.Close() })
 	}
-	f := os.NewFile(uintptr(fd), "tproxy")
-	defer f.Close()
-	d.listener, err = net.FileListener(f)
-	return err
+	return nil
 }
 
 // progress reads the client-facing TCP socket in its original namespace.
@@ -164,4 +206,16 @@ func progress(conn *net.TCPConn) (uint64, error) {
 		return 0, err
 	}
 	return uint64(count), sockErr
+}
+
+// inside runs a short socket or address operation on the namespace thread.
+// All blocking network I/O is performed after the callback returns.
+func (d *device) inside(f func() error) error {
+	done := make(chan error, 1)
+	select {
+	case <-d.ctx.Done():
+		return d.ctx.Err()
+	case d.jobs <- func() { done <- f() }:
+	}
+	return <-done
 }

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -251,4 +252,10 @@ func (s *httpSession) request(w http.ResponseWriter, r *http.Request) {
 		}
 		metrics.TCP(s.Conn, s.src, dst, sent, received)
 	}
+}
+
+// ServeHTTPConn lets a service use net/http after transparent TCP dispatch.
+func ServeHTTPConn(h *http.Server, conn net.Conn) {
+	c := &httpConn{peekConn: &peekConn{Conn: conn, reader: bufio.NewReader(conn)}, done: make(chan struct{})}
+	h.Serve(&oneListener{c: c})
 }

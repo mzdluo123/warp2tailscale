@@ -33,7 +33,7 @@ func TestKernelConfig(t *testing.T) {
 		t.Fatalf("unexpected kernel options: %+v", k)
 	}
 	for _, edit := range []func(*config){
-		func(c *config) { c.Proxy.Enabled = true },
+		func(c *config) { c.Proxy.Enabled = true; c.Proxy.Listen = "127.0.0.1:1080" },
 		func(c *config) { c.Egress.Mode = "warp" },
 		func(c *config) { c.Kernel.CC = "brutal" },
 		func(c *config) { c.Kernel.Endpoint = "::1" },
@@ -44,5 +44,27 @@ func TestKernelConfig(t *testing.T) {
 		if bad.validate() == nil {
 			t.Errorf("accepted invalid configuration: %+v", bad)
 		}
+	}
+}
+
+func TestKernelServices(t *testing.T) {
+	c, err := load("../../config.kernel.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Kernel.Endpoint = "2001:db8::1"
+	c.Proxy.Enabled = true
+	c.Policy.UDP = "dns-only"
+	c.DNS.Upstreams = []string{"[2606:4700:4700::1111]:53"}
+	if err := c.validate(); err != nil {
+		t.Fatal(err)
+	}
+	k := c.kernelConfig()
+	if !k.ICMP || !k.DNSOnly || k.ProxyPort != 1080 || len(k.DNS) != 1 || k.DNS[0].String() != c.DNS.Upstreams[0] {
+		t.Fatalf("service options: %+v", k)
+	}
+	c.Proxy.Listen = ":52525"
+	if c.validate() == nil {
+		t.Fatal("accepted reserved PeerAPI port")
 	}
 }

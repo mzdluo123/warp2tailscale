@@ -21,14 +21,21 @@ import (
 	"tailscale.com/net/packet"
 )
 
+// CheckPing verifies the host permits the current group to open ping sockets.
+func CheckPing(v6 bool) error {
+	conn, err := listenPing(v6)
+	if err != nil {
+		return fmt.Errorf("direct ICMP requires ping sockets (check net.ipv4.ping_group_range or set policy.icmp: false): %w", err)
+	}
+	return conn.Close()
+}
+
 // DirectEcho forwards exit-node echo requests using unprivileged ping sockets.
 func DirectEcho(ctx context.Context, deliver func(*stack.PacketBuffer) error, trace bool) (func(*packet.Parsed) bool, error) {
 	for _, v6 := range []bool{false, true} {
-		conn, err := listenPing(v6)
-		if err != nil {
-			return nil, fmt.Errorf("direct ICMP requires permission to open IPv4 and IPv6 ping sockets (or set policy.icmp: false): %w", err)
+		if err := CheckPing(v6); err != nil {
+			return nil, err
 		}
-		conn.Close()
 	}
 
 	inFlight := make(chan struct{}, 32)
@@ -53,11 +60,8 @@ func DirectEcho(ctx context.Context, deliver func(*stack.PacketBuffer) error, tr
 		dst := p.Dst.Addr()
 		go func() {
 			defer func() { <-inFlight }()
-			if err := checkDirectDestination(netip.AddrPortFrom(dst, 1)); err != nil {
-				return
-			}
 			echo := reply[replyHeader.Len():]
-			err := pingDirect(ctx, dst, int(binary.BigEndian.Uint16(echo[2:4])), echo[4:])
+			err := PingDirect(ctx, dst, int(binary.BigEndian.Uint16(echo[2:4])), echo[4:])
 			if err == nil && ctx.Err() == nil {
 				err = deliver(stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)}))
 			}
@@ -104,7 +108,11 @@ func listenPing(v6 bool) (*icmp.PacketConn, error) {
 	return icmp.ListenPacket("udp4", "0.0.0.0")
 }
 
-func pingDirect(ctx context.Context, dst netip.Addr, seq int, data []byte) error {
+// PingDirect verifies one echo reply from a public, non-local destination.
+func PingDirect(ctx context.Context, dst netip.Addr, seq int, data []byte) error {
+	if err := checkDirectDestination(netip.AddrPortFrom(dst, 1)); err != nil {
+		return err
+	}
 	conn, err := listenPing(dst.Is6())
 	if err != nil {
 		return err

@@ -23,6 +23,7 @@ type socketRelay struct {
 	mu                       sync.RWMutex
 	sources, targets, counts *ebpf.Map
 	first, fallback          sync.Once
+	kickFailed               sync.Once
 }
 
 func newSocketRelay() (*socketRelay, error) {
@@ -154,11 +155,36 @@ func (n *node) tunnel(ctx context.Context, a, b *net.TCPConn) {
 func (s *socketRelay) run(ctx context.Context, a, b *net.TCPConn, idle time.Duration) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	t, ok, redirected := s.attach(a, b)
+	defer t.detach()
+	if ok {
+		s.watchSockets(ctx, a, b, idle, t.cookies, t.base)
+	}
+	return redirected
+}
+
+// attachment holds the map entries of one socket pair.
+type attachment struct {
+	cookies, base [2]uint64
+	undo          []func()
+}
+
+func (t *attachment) detach() {
+	for i := len(t.undo) - 1; i >= 0; i-- {
+		t.undo[i]()
+	}
+}
+
+// attach starts redirection in both directions; ok reports success. When it
+// fails before any redirect, redirected is false and the caller may use
+// splice. A failed second direction leaves the first one live: redirected
+// without ok, and the stream must not be replayed.
+func (s *socketRelay) attach(a, b *net.TCPConn) (t *attachment, ok, redirected bool) {
+	t = new(attachment)
 	pair := [2]*net.TCPConn{a, b}
-	var cookies, base [2]uint64
-	fail := func(err error) bool {
+	fail := func(err error) (*attachment, bool, bool) {
 		s.fallback.Do(func() { log.Printf("sockmap setup failed before redirect, using splice: %v", err) })
-		return false
+		return t, false, false
 	}
 	for i, c := range pair {
 		err := socketFD(c, func(fd uint32) error {
@@ -166,8 +192,8 @@ func (s *socketRelay) run(ctx context.Context, a, b *net.TCPConn, idle time.Dura
 			if e != nil {
 				return e
 			}
-			base[i] = written(info)
-			cookies[i], e = unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE)
+			t.base[i] = written(info)
+			t.cookies[i], e = unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE)
 			return e
 		})
 		if err != nil {
@@ -175,34 +201,50 @@ func (s *socketRelay) run(ctx context.Context, a, b *net.TCPConn, idle time.Dura
 		}
 	}
 	for i, c := range pair {
-		key := cookies[1-i]
+		key := t.cookies[1-i]
 		if err := s.counts.Update(key, uint64(0), ebpf.UpdateNoExist); err != nil {
 			return fail(err)
 		}
-		defer s.counts.Delete(key)
+		t.undo = append(t.undo, func() { s.counts.Delete(key) })
 		if err := socketFD(c, func(fd uint32) error { return s.targets.Update(key, fd, ebpf.UpdateNoExist) }); err != nil {
 			return fail(err)
 		}
-		defer s.targets.Delete(key)
+		t.undo = append(t.undo, func() { s.targets.Delete(key) })
 	}
 	for i, c := range pair {
-		if err := socketFD(c, func(fd uint32) error { return s.sources.Update(cookies[i], fd, ebpf.UpdateNoExist) }); err != nil {
+		if err := socketFD(c, func(fd uint32) error { return s.sources.Update(t.cookies[i], fd, ebpf.UpdateNoExist) }); err != nil {
 			if i == 0 {
 				return fail(err)
 			}
 			// Never replay a partially redirected stream.
 			log.Printf("sockmap second direction: %v", err)
-			return true
+			return t, false, true
 		}
-		defer s.sources.Delete(cookies[i])
+		cookie := t.cookies[i]
+		t.undo = append(t.undo, func() { s.sources.Delete(cookie) })
+	}
+	for _, c := range pair {
+		if err := kickParser(c); err != nil {
+			s.kickFailed.Do(func() { log.Printf("sockmap: data queued before attach may wait for more data: %v", err) })
+		}
 	}
 	s.first.Do(func() { log.Print("sockmap bidirectional redirect active") })
-	s.watchSockets(ctx, a, b, idle, cookies, base)
-	return true
+	return t, true, true
 }
 
-// A read kicks any pre-attachment receive queue and waits for EOF. Payload
-// goes to the other socket via SK_SKB. Propagate each FIN independently.
+// kickParser makes the stream parser consume data that arrived before the
+// socket joined the map. The parser runs on data_ready, which only new data
+// raises; a client that sent its first request (e.g. a TLS ClientHello)
+// before the attach then waits for a reply that never comes. Kernels with
+// upstream 6.4 "TCP data stall on recv before accept" do this on recvmsg,
+// older ones (e.g. RHEL 9's 5.14) do not. Setting SO_RCVLOWAT raises
+// data_ready from tcp_set_rcvlowat on both.
+func kickParser(c *net.TCPConn) error {
+	return socketFD(c, func(fd uint32) error { return unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVLOWAT, 1) })
+}
+
+// A read waits for EOF. Payload goes to the other socket via SK_SKB.
+// Propagate each FIN independently.
 func (s *socketRelay) watchSockets(ctx context.Context, a, b *net.TCPConn, idle time.Duration, cookies, base [2]uint64) {
 	stop := context.AfterFunc(ctx, func() { a.Close(); b.Close() })
 	defer stop()

@@ -82,7 +82,7 @@ policy:
 
 **TCP 转发。** 代理先处理认证、解析、拨号与预读数据，再把两个原始 TCP socket 交给透明出口共用的转发逻辑。sockmap 使用 SK_SKB 流解析器和重定向程序，按 socket cookie 选择对端。握手后如有排队数据，先通过 splice 转发最多 64 KiB，避免部分读取过的报文导致流解析器停等。如果积压超过该值或转发后仍有积压，该连接继续走 splice。Go 仍负责连接建立、空闲检查、撤权与半关闭。收到 FIN 后，先核对已重定向字节与目标 TCP 发送进度，防止异步转发尚未完成就关闭写端。
 
-透明出口的连接放入 SOCKHASH 前，客户端常已发来首包（如 TLS ClientHello）。程序依赖内核在随后的读取时处理这些已排队的数据，即上游 6.4 的修复 “bpf, sockmap: TCP data stall on recv before accept”，6.1 LTS 也已包含。缺少该修复的内核上这类连接会停住：接收队列有数据，目的端连接没有发出任何数据。在 Rocky Linux 9 的 5.14.0-687 上实测如此，换用 ELRepo kernel-lt 6.1.196 后正常。不确定时保持 `kernel.sockmap` 关闭。
+透明出口的连接放入 SOCKHASH 前，客户端常已发来首包（如 TLS ClientHello），服务端先发的协议也可能已发来欢迎信息。流解析器只在新数据到达时运行，这些已排队的数据会一直等待，而对端在等回复。放入后程序对两个 socket 设置 `SO_RCVLOWAT`，由内核立即触发一次解析。不依赖上游 6.4 起在读取时处理队列的修复（“bpf, sockmap: TCP data stall on recv before accept”），已在 Rocky Linux 9 的 5.14.0-687 和 6.1.196 上验证。
 
 需要内核允许创建 SOCKHASH、加载和挂载 SK_SKB 程序（含流解析器）。容器的 seccomp 可能禁止 BPF。显式启用后初始化失败会退出，此时可关闭 `kernel.sockmap` 使用 splice。单个连接在启用重定向前注册失败会回退到 splice，已开始重定向后若另一方向注册失败则关闭连接。短连接会增加 BPF 注册和清理调用。降低调用次数不一定能降低整机 CPU。
 

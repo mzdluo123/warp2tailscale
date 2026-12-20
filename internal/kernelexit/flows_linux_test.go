@@ -243,6 +243,54 @@ func TestSockmap(t *testing.T) {
 	for _, network := range []string{"tcp4", "tcp6"} {
 		t.Run(network, func(t *testing.T) { testSockmap(t, network, false) })
 		t.Run(network+"-proxy-prefix", func(t *testing.T) { testSockmap(t, network, true) })
+		t.Run(network+"-queued", func(t *testing.T) { testSockmapQueued(t, network) })
+	}
+}
+
+// Data both peers sent before the attach must flow without any further data
+// and without a read on the relay sockets: a TLS client waits for the reply
+// to its ClientHello, a server-first protocol for the reply to its banner.
+func testSockmapQueued(t *testing.T, network string) {
+	s, err := newSocketRelay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	ip := net.IPv4(127, 0, 0, 1)
+	if network == "tcp6" {
+		ip = net.IPv6loopback
+	}
+	client, a := loopbackPair(t, network, ip)
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := command(t.Context(), "", "ip", "link", "set", "lo", "up"); err != nil {
+		t.Fatal(err)
+	}
+	b, origin := loopbackPair(t, network, ip)
+	hello, banner := []byte("client-hello"), []byte("server-banner")
+	if _, err := client.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := origin.Write(banner); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond) // Both payloads are queued before the attach.
+	att, ok, _ := s.attach(a, b)
+	defer att.detach()
+	if !ok {
+		t.Fatal("attach failed")
+	}
+	for _, c := range []struct {
+		conn *net.TCPConn
+		want []byte
+	}{{origin, hello}, {client, banner}} {
+		c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		got := make([]byte, len(c.want))
+		if _, err := io.ReadFull(c.conn, got); err != nil || !bytes.Equal(got, c.want) {
+			t.Fatalf("queued %q not relayed: got %q, %v", c.want, got, err)
+		}
 	}
 }
 

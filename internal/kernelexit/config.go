@@ -15,16 +15,16 @@ const peerAPIPort = 52525
 const DefaultControl = "https://controlplane.tailscale.com"
 
 type Config struct {
-	PortRotation             time.Duration
-	HolePunch                bool
-	Sockmap, NAT             bool
-	Endpoint                 string
-	Hostname                 string
-	Port                     uint16
-	State                    string
-	Control                  string
-	Idle                     time.Duration
-	CC                       string
+	PortRotation time.Duration
+	HolePunch    bool
+	Sockmap, NAT bool
+	Endpoint     string
+	Hostname     string
+	Port         uint16
+	State        string
+	Control      string
+	Idle         time.Duration
+	CC           string
 	// BrutalRate (bytes/s) and BrutalGain (tenths) apply per device when CC
 	// is brutal; all flows of one device share the rate.
 	BrutalRate               uint64

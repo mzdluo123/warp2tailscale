@@ -108,7 +108,23 @@ func run(parent context.Context, cfg Config) error {
 	defer resolver.Close()
 	ep := netip.AddrPortFrom(ip, dev.port)
 	n := &node{cfg: cfg, resolver: resolver, udp: make(map[tuple]*association), idle: cfg.Idle, ctx: ctx, fail: fail, dev: dev, public: id.Persist.PublicNodeKey()}
+	if cfg.NAT {
+		if err := n.setupNAT(); err != nil {
+			return fmt.Errorf("kernel.nat: %w", err)
+		}
+		defer n.nat.close()
+	}
+	if cfg.Sockmap {
+		n.fast, err = newSocketRelay()
+		if err != nil {
+			return fmt.Errorf("sockmap: %w", err)
+		}
+		defer n.fast.close()
+	}
+	// Cancel every relay before waiting for active sockmap users on shutdown.
+	defer fail(nil)
 	n.proxy = &proxy.Server{
+		Tunnel:  n.proxyTunnel,
 		DialTCP: exit.DialDirectTCP, DialUDP: exit.DialDirectUDP,
 		DNS: n.exchange, Ready: func() bool { return ctx.Err() == nil },
 		ListenPacket: func(network, address string) (pc net.PacketConn, err error) {

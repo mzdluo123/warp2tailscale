@@ -79,6 +79,8 @@ type flow struct {
 }
 
 type node struct {
+	nat      *natLink
+	fast     *socketRelay
 	cfg      Config
 	resolver *exit.Resolver
 	proxy    *proxy.Server
@@ -219,6 +221,22 @@ func (n *node) applyLocked(nm *netmap.NetworkMap, now time.Time) {
 			f.cancel()
 		}
 	}
+	var grants string
+	var changed bool
+	if n.nat != nil {
+		grants = natGrants(nm, s)
+		changed = grants != n.nat.rules || old == nil || !maps.Equal(old.peers, s.peers)
+		if changed {
+			// Block forwarding during a peer or grant transition.
+			if err := n.dev.inside(func() error {
+				_, e := command(n.ctx, "flush chain inet w2 acl\nflush chain inet w2 localping\n", "nft", "-f", "-")
+				return e
+			}); err != nil {
+				n.fail(err)
+				return
+			}
+		}
+	}
 	select {
 	case n.dev.updates <- cfg:
 	case <-n.ctx.Done():
@@ -228,6 +246,15 @@ func (n *node) applyLocked(nm *netmap.NetworkMap, now time.Time) {
 	case <-n.dev.applied:
 	case <-n.ctx.Done():
 		return
+	}
+	if changed {
+		n.nat.epoch++
+		head := fmt.Sprintf("add rule inet w2 acl ct direction reply ct mark != %d drop\nadd rule inet w2 acl ct direction original ct mark set %d\n", n.nat.epoch, n.nat.epoch)
+		if err := n.dev.inside(func() error { _, e := command(n.ctx, head+grants, "nft", "-f", "-"); return e }); err != nil {
+			n.fail(err)
+			return
+		}
+		n.nat.rules = grants
 	}
 	n.state.Store(s)
 	if old == nil || len(old.peers) != len(s.peers) {
@@ -281,7 +308,7 @@ func (n *node) serve(ln net.Listener) {
 				return
 			}
 			defer out.Close()
-			relay(ctx, c.(*net.TCPConn), out.(*net.TCPConn), n.idle)
+			n.tunnel(ctx, c.(*net.TCPConn), out.(*net.TCPConn))
 		}()
 	}
 }
@@ -299,6 +326,10 @@ func relay(ctx context.Context, a, b *net.TCPConn, idle time.Duration) {
 	}
 	go func() { copyHalf(a, b); done <- struct{}{} }()
 	go func() { copyHalf(b, a); done <- struct{}{} }()
+	waitRelay(a, b, idle, done)
+}
+
+func waitRelay(a, b *net.TCPConn, idle time.Duration, done <-chan struct{}) {
 	ticker := time.NewTicker(idle / 4)
 	defer ticker.Stop()
 	last := time.Now()

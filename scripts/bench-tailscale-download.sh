@@ -23,6 +23,7 @@ if (( $# < 5 || $# > 7 )); then
 fi
 if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
   exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 \
+    W2_KERNEL_NAT="${W2_KERNEL_NAT:-false}" W2_KERNEL_SOCKMAP="${W2_KERNEL_SOCKMAP:-false}" \
     W2_KERNEL_SMOKE="${W2_KERNEL_SMOKE:-}" W2_KERNEL_EXIT="${W2_KERNEL_EXIT:-}" W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
     W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
     W2_ONE_WAY_MS="${W2_ONE_WAY_MS:-90}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" \
@@ -173,13 +174,18 @@ CONFIG
   for ((i=0; i<100; i++)); do [[ -f $work/control ]] && break; sleep .1; done
   [[ -s $work/control ]]
   if [[ ${W2_KERNEL_SMOKE:-} == 1 ]]; then
+    [[ ${W2_KERNEL_NAT:-false} =~ ^(true|false)$ && ${W2_KERNEL_SOCKMAP:-false} =~ ^(true|false)$ ]] || exit 2
+    if [[ ${W2_KERNEL_NAT:-false} == true ]]; then
+      # Isolated benchmark namespace only. Disable host ping sockets to catch fallback.
+      sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv4.ping_group_range="65534 65534"
+    fi
     fixture="$(dirname "$0")/kernel-smoke.py"
     "${gateway[@]}" python3 "$fixture" origin &
     fixture_pid=$!
     cat >"$work/kernel.yaml" <<EOF
 mode: kernel
 tailscale: {hostname: warpbench}
-kernel: {endpoint: 192.0.2.1, control: "$(cat "$work/control")", state_file: "$work/kernel.json"}
+kernel: {nat: ${W2_KERNEL_NAT:-false}, sockmap: ${W2_KERNEL_SOCKMAP:-false}, endpoint: 192.0.2.1, control: "$(cat "$work/control")", state_file: "$work/kernel.json"}
 dns: {upstreams: ["11.0.0.1:53"]}
 proxy: {enabled: true, listen: ":1080"}
 policy: {udp: all, icmp: true}
@@ -278,10 +284,23 @@ else
     "${ts[@]}" status | grep 'direct 192.0.2.1:'
     grep 'kernel exit' "$work/server.log"
     if [[ ${W2_KERNEL_SMOKE:-} == 1 ]]; then
+      if [[ ${W2_KERNEL_NAT:-false} == true ]]; then grep 'kernel NAT .*IPv6=true' "$work/server.log"; fi
+      if [[ ${W2_KERNEL_SOCKMAP:-false} == true ]]; then grep 'sockmap bidirectional redirect active' "$work/server.log"; fi
       node6=$("${ts[@]}" status --json | python3 -c '
 import json, sys
 print(next(ip for p in json.load(sys.stdin)["Peer"].values() for ip in p["TailscaleIPs"] if ":" in ip))')
       "${client[@]}" python3 -u "$fixture" "${info[1]}" "$node6"
+      if [[ ${W2_KERNEL_NAT:-false} == true ]]; then
+        link=$(sed -n 's/.*kernel NAT link=\([^ ]*\).*/\1/p' "$work/server.log")
+        [[ $link =~ ^w2[0-9a-f]{12}$ ]]
+        kill "$server_pid"
+        wait "$server_pid"
+        server_pid=""
+        if ip link show "$link" 2>/dev/null || nft list table inet "$link" 2>/dev/null; then
+          echo "NAT resources survived shutdown" >&2
+          exit 1
+        fi
+      fi
       exit 0
     fi
     echo "CPU and RSS below cover the process only, excluding kernel WG workers and socket memory."

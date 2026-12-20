@@ -38,6 +38,7 @@ func command(ctx context.Context, input string, name string, args ...string) (st
 }
 
 type device struct {
+	path      string
 	listeners []net.Listener
 	jobs      chan func()
 	ctx       context.Context
@@ -59,6 +60,7 @@ func startDevice(ctx context.Context, private key.NodePrivate, port uint16, cc s
 			return
 		}
 		path := fmt.Sprintf("/proc/%d/task/%d/ns/net", os.Getpid(), syscall.Gettid())
+		d.path = path
 		added := make(chan error, 1)
 		go func() {
 			_, err := command(ctx, "", "ip", "link", "add", "name", "wg0", "netns", path, "type", "wireguard")

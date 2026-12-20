@@ -3,14 +3,18 @@
 package kernelexit
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
@@ -105,12 +109,17 @@ func TestPolicyRevocation(t *testing.T) {
 
 func pair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
 	t.Helper()
-	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	return loopbackPair(t, "tcp4", net.IPv4(127, 0, 0, 1))
+}
+
+func loopbackPair(t *testing.T, network string, ip net.IP) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	l, err := net.ListenTCP(network, &net.TCPAddr{IP: ip})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	a, err := net.DialTCP("tcp4", nil, l.Addr().(*net.TCPAddr))
+	a, err := net.DialTCP(network, nil, l.Addr().(*net.TCPAddr))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,5 +234,136 @@ func TestDualStackPolicy(t *testing.T) {
 	s.proxyPort = 1080
 	if !s.allowed(v6.Addr(), proxy) || s.allowed(v6.Addr(), netip.AddrPortFrom(local.Addr(), 1081)) {
 		t.Fatal("proxy port mismatch")
+	}
+}
+
+// Run explicitly on Linux with BPF and network administration privileges.
+func TestSockmap(t *testing.T) {
+	if os.Getenv("W2_TEST_SOCKMAP") != "1" {
+		t.Skip("set W2_TEST_SOCKMAP=1 on a BPF-capable host")
+	}
+	for _, network := range []string{"tcp4", "tcp6"} {
+		t.Run(network, func(t *testing.T) { testSockmap(t, network, false) })
+		t.Run(network+"-proxy-prefix", func(t *testing.T) { testSockmap(t, network, true) })
+	}
+}
+
+func testSockmap(t *testing.T, network string, partial bool) {
+	s, err := newSocketRelay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer s.close()
+	defer cancel()
+	ip := net.IPv4(127, 0, 0, 1)
+	if network == "tcp6" {
+		ip = net.IPv6loopback
+	}
+	client, a := loopbackPair(t, network, ip)
+	// The production sockets belong to different namespaces. Retire this
+	// goroutine's OS thread on return so no other test inherits the new one.
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := command(ctx, "", "ip", "link", "set", "lo", "up"); err != nil {
+		t.Fatal(err)
+	}
+	b, origin := loopbackPair(t, network, ip)
+	if err := b.SetWriteBuffer(65536); err != nil {
+		t.Fatal(err)
+	}
+	// A partially consumed segment can follow the proxy handshake. Only
+	// its unread suffix belongs to the tunnel.
+	var prefix []byte
+	if partial {
+		prefix = []byte("handshake|")
+	}
+	early := bytes.Repeat([]byte("early"), 1024)
+	if _, err := client.Write(append(prefix, early...)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(a, make([]byte, len(prefix))); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		if partial {
+			n := node{fast: s, idle: time.Minute}
+			n.proxyTunnel(ctx, a, b)
+			done <- true
+			return
+		}
+		done <- s.run(ctx, a, b, time.Minute)
+	}()
+	for _, c := range []*net.TCPConn{client, origin} {
+		c.SetDeadline(time.Now().Add(10 * time.Second))
+	}
+	initial := make([]byte, len(early))
+	if _, err := io.ReadFull(origin, initial); err != nil || !bytes.Equal(early, initial) {
+		t.Fatalf("prequeued payload: %.12q %v", initial, err)
+	}
+	data := bytes.Repeat([]byte("test-data-0123456789"), 1<<17)
+	for _, p := range [][2]*net.TCPConn{{client, origin}, {origin, client}} {
+		writer := make(chan error, 1)
+		go func() {
+			_, err := p[0].Write(data)
+			if err == nil {
+				err = p[0].CloseWrite()
+			}
+			writer <- err
+		}()
+		time.Sleep(100 * time.Millisecond) // Backpressure before reading.
+		got, err := io.ReadAll(p[1])
+		if err != nil || !bytes.Equal(data, got) {
+			t.Fatalf("received %d of %d: %v", len(got), len(data), err)
+		}
+		if err := <-writer; err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case active := <-done:
+		if !active {
+			t.Fatal("unexpected fallback")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay failed to close")
+	}
+}
+
+func TestNATPolicy(t *testing.T) {
+	nm := testMap()
+	rules := func() string {
+		s, _, err := buildSnapshot(nm, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return natGrants(nm, s)
+	}
+	if r := rules(); strings.Contains(r, "l4proto udp") || !strings.Contains(r, "l4proto icmp ") {
+		t.Fatalf("TCP grant should allow only ping in this chain: %q", r)
+	}
+	nm.PacketFilter[0].IPProto = views.SliceOf([]ipproto.Proto{ipproto.UDP})
+	nm.PacketFilter[0].Dsts[0].Net = netip.MustParsePrefix("11.0.0.0/8")
+	nm.PacketFilter[0].Dsts[0].Ports = filter.PortRange{First: 53, Last: 54}
+	if r := rules(); !strings.Contains(r, "ct original ip saddr { 100.64.0.2 } ct original ip daddr 11.0.0.0/8 meta l4proto udp ct original proto-dst 53-54 ") {
+		t.Fatalf("lost grant constraints: %q", r)
+	}
+	nm.PacketFilter = nil
+	if r := rules(); r != "" {
+		t.Fatalf("retained grant: %q", r)
+	}
+}
+
+func TestNATPreRouting(t *testing.T) {
+	n := &node{dev: &device{v6: true}, cfg: Config{BlockQUIC: true}}
+	if rules := n.natSetupRules(false); !strings.Contains(rules, "udp dport 443 tproxy") || !strings.Contains(rules, "tproxy ip6") || strings.Contains(rules, "echo-request accept") {
+		t.Fatal(rules)
+	}
+	n.cfg.DNSOnly = true
+	if rules := n.natSetupRules(true); !strings.Contains(rules, "udp dport != 53 drop") || strings.Contains(rules, ":15002") {
+		t.Fatal(rules)
 	}
 }

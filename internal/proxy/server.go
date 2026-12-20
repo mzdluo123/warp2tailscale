@@ -38,6 +38,8 @@ const (
 // Server holds per-device Brutal accounting and must not be copied after first use.
 type Server struct {
 	DialTCP, DialUDP Dial
+	// Tunnel takes ownership of data transfer after a successful proxy handshake.
+	Tunnel func(context.Context, *net.TCPConn, *net.TCPConn)
 	// DNS answers a wire query, such as exit.Resolver.Exchange. When nil,
 	// each lookup opens its own TCP connection to 1.1.1.1 through DialTCP.
 	DNS          func(context.Context, []byte) ([]byte, error)
@@ -284,8 +286,33 @@ func (f *session) logOpen(c net.Conn, dst netip.AddrPort) {
 		metrics.Buffers(f.Conn, c, f.src, dst)
 	}
 }
-func (f *session) tunnel(ctx context.Context, client, c net.Conn, dst netip.AddrPort) {
+func (f *session) tunnel(ctx context.Context, client *peekConn, c net.Conn, dst netip.AddrPort) {
 	f.logOpen(c, dst)
+	if f.Tunnel != nil {
+		a, ok := f.Conn.(*net.TCPConn)
+		b, ok2 := c.(*net.TCPConn)
+		if ok && ok2 {
+			// Hijack's reader precedes the protocol-sniffing reader. Flush both
+			// before bypassing them, without reading any additional socket data.
+			b.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+			for _, r := range []*bufio.Reader{client.reader, f.reader} {
+				if n := r.Buffered(); n != 0 {
+					data, err := r.Peek(n)
+					if err != nil {
+						return
+					}
+					if _, err = b.Write(data); err != nil {
+						return
+					}
+					r.Discard(n)
+				}
+			}
+			a.SetDeadline(time.Time{})
+			b.SetDeadline(time.Time{})
+			f.Tunnel(ctx, a, b)
+			return
+		}
+	}
 	up, down := exit.Relay(ctx, client, c, f.TCPIdleTimeout)
 	if !f.Quiet {
 		metrics.TCP(f.Conn, f.src, dst, up, down)

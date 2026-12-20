@@ -27,6 +27,10 @@ func (n *node) startDatagrams() error {
 		if v6 && !n.dev.v6 {
 			continue
 		}
+		nat := n.nat != nil && (!v6 || n.nat.six)
+		if nat && (!n.cfg.BlockQUIC || n.cfg.DNSOnly) {
+			continue
+		}
 		addr := netip.IPv4Unspecified()
 		if v6 {
 			addr = netip.IPv6Unspecified()
@@ -37,7 +41,7 @@ func (n *node) startDatagrams() error {
 		}
 		context.AfterFunc(n.ctx, func() { pc.Close() })
 		go n.readUDP(pc)
-		if n.cfg.ICMP {
+		if n.cfg.ICMP && !nat {
 			if err := n.startEcho(v6); err != nil {
 				return err
 			}

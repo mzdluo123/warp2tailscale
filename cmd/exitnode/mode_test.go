@@ -53,6 +53,7 @@ func TestKernelServices(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Kernel.Endpoint = "2001:db8::1"
+	c.Kernel.NAT, c.Kernel.Sockmap = true, true
 	c.Proxy.Enabled = true
 	c.Policy.UDP = "dns-only"
 	c.DNS.Upstreams = []string{"[2606:4700:4700::1111]:53"}
@@ -60,7 +61,7 @@ func TestKernelServices(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := c.kernelConfig()
-	if !k.ICMP || !k.DNSOnly || k.ProxyPort != 1080 || len(k.DNS) != 1 || k.DNS[0].String() != c.DNS.Upstreams[0] {
+	if !k.NAT || !k.Sockmap || !k.ICMP || !k.DNSOnly || k.ProxyPort != 1080 || len(k.DNS) != 1 || k.DNS[0].String() != c.DNS.Upstreams[0] {
 		t.Fatalf("service options: %+v", k)
 	}
 	c.Proxy.Listen = ":52525"

@@ -38,6 +38,8 @@ const (
 type config struct {
 	Mode   string
 	Kernel struct {
+		Sockmap   bool
+		NAT       bool
 		Endpoint  string
 		CC        string
 		StateFile string `yaml:"state_file"`
@@ -183,6 +185,7 @@ func (cfg config) kernelConfig() kernelexit.Config {
 		port, _ = strconv.ParseUint(str, 10, 16)
 	}
 	return kernelexit.Config{
+		Sockmap: cfg.Kernel.Sockmap, NAT: cfg.Kernel.NAT,
 		DNS: dns, CacheEntries: cfg.DNS.CacheEntries,
 		DNSOnly: cfg.Policy.UDP == "dns-only", BlockQUIC: cfg.Policy.BlockQUIC443, ICMP: cfg.Policy.ICMP,
 		ProxyPort: uint16(port), ProxyIdle: cfg.Proxy.UDPIdleTimeout, Quiet: cfg.Logging.QuietFlows,

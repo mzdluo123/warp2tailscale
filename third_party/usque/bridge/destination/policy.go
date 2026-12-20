@@ -25,3 +25,9 @@ func Allowed(dst netip.AddrPort) bool {
 	}
 	return true
 }
+
+// ExcludedPrefixes exposes the special-purpose ranges for kernel packet filters.
+// Callers must also enforce the global-unicast, public IPv6 and private-IP checks.
+func ExcludedPrefixes() []netip.Prefix {
+	return append([]netip.Prefix(nil), excluded...)
+}

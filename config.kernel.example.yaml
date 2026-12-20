@@ -8,6 +8,8 @@ tailscale:
 kernel:
   endpoint: 192.0.2.1
   cc: bbr  # bbr / cubic
+  sockmap: false  # eBPF TCP redirects, requires BPF privileges
+  nat: false  # adds host veth + nftables rules, requires host forwarding
   state_file: ./state/kernel.json
   control: https://controlplane.tailscale.com
 egress:
@@ -29,4 +31,4 @@ congestion:
 policy:
   udp: all  # all / dns-only
   block_quic_443: true  # false allows HTTP/3
-  icmp: true  # requires host ping sockets (net.ipv4.ping_group_range)
+  icmp: true  # Go fallback requires host ping sockets (net.ipv4.ping_group_range)

@@ -13,6 +13,7 @@ const peerAPIPort = 52525
 const DefaultControl = "https://controlplane.tailscale.com"
 
 type Config struct {
+	Sockmap, NAT             bool
 	Endpoint                 string
 	Hostname                 string
 	Port                     uint16

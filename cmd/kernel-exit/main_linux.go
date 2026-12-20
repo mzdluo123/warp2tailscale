@@ -24,6 +24,8 @@ func main() {
 	control := flag.String("control", kernelexit.DefaultControl, "coordination server")
 	idle := flag.Duration("idle", time.Hour, "TCP idle timeout")
 	cc := flag.String("cc", "bbr", "Linux TCP congestion control (bbr or cubic)")
+	nat := flag.Bool("nat", false, "route UDP and ping through a host veth and nftables NAT")
+	sockmap := flag.Bool("sockmap", false, "use eBPF SOCKHASH for TCP tunnels")
 	icmp := flag.Bool("icmp", true, "relay echo requests")
 	proxyPort := flag.Uint("proxy-port", 0, "tailnet HTTP/SOCKS5 port (0 disables)")
 	flag.Parse()
@@ -33,7 +35,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := kernelexit.Config{ICMP: *icmp, ProxyPort: uint16(*proxyPort), Quiet: true, Endpoint: *endpoint, Port: uint16(*port), Hostname: *host, State: *state, Control: *control, Idle: *idle, CC: *cc}
+	cfg := kernelexit.Config{NAT: *nat, Sockmap: *sockmap, ICMP: *icmp, ProxyPort: uint16(*proxyPort), Quiet: true, Endpoint: *endpoint, Port: uint16(*port), Hostname: *host, State: *state, Control: *control, Idle: *idle, CC: *cc}
 	if err := kernelexit.Run(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}

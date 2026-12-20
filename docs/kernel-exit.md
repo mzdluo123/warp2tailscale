@@ -15,17 +15,48 @@
 ```
 
 - Go 控制客户端注册独立节点，发布一个本地 IPv4 或 IPv6 地址和实际 UDP 端口，订阅网络映射。该节点使用标准 Linux WireGuard，不具备 Tailscale 的混合后量子握手能力。控制库仅为此类新节点报告对应的协议能力。普通 tsnet 的注册保持原样。
-- C 代码创建私有网络命名空间和带 `IP_TRANSPARENT` 的 TCP 监听器。专用 Go 线程在其中执行网络配置。外层创建 WireGuard 接口并指定目标命名空间，保留外层 UDP socket。策略路由、nft 规则和透明监听端口 TCP 15001、UDP 15002 只存在于私有命名空间。退出时随命名空间回收。
+- C 代码创建私有网络命名空间和带 `IP_TRANSPARENT` 的 TCP 监听器。专用 Go 线程在其中执行网络配置。外层创建 WireGuard 接口并指定目标命名空间，保留外层 UDP socket。默认配置下，策略路由、nft 规则和透明监听端口 TCP 15001、UDP 15002 只存在于私有命名空间。退出时随命名空间回收。
 - 仅在对应地址族的出口路由获批后同步对端。WireGuard 只接受每个设备自己的 Tailscale IPv4 /32 或 IPv6 /128。连接到达透明监听后，应用检查控制面 TCP 规则和项目的公网目的地址策略，通过后才在外层拨号。检查发生在 TCP 握手之后，不能作为防 SYN 洪泛机制。授权撤销或密钥变化时取消关联连接。控制流报错或自身密钥过期会退出，需要重启。
 - 直接在两个 TCP socket 间使用 Go 的 `io.Copy`，允许 Linux 使用 splice。支持半关闭。每隔空闲超时的四分之一用 C 读取 TCP_INFO 字节计数，默认空闲超时一小时。BBR 或 CUBIC 设置在透明监听器上，不覆盖宿主机全局设置。
 - 无需编译自定义内核模块。需要 Linux WireGuard、网络命名空间、策略路由、nftables TPROXY、所选 TCP 算法，以及 iproute2、wireguard-tools、nftables、Go 和 C 编译器。运行需要创建网络命名空间、配置网络和打开原始套接字的权限，示例在独立测试机上用 sudo 运行。
 
+## 减少系统调用
+
+两个开关相互独立，默认关闭。以下配置合并到 `config.kernel.example.yaml` 已有的同名段中。
+
+```yaml
+kernel:
+  sockmap: true
+  nat: true
+policy:
+  udp: all
+  block_quic_443: false
+  icmp: true
+```
+
+| 流量 | 默认内核模式 | 开启两个开关后 |
+|---|---|---|
+| 透明 TCP、HTTP CONNECT、SOCKS5 CONNECT | splice | eBPF SOCKHASH 双向转发 |
+| 透明 UDP、直接请求公网 DNS 的 UDP | Go 逐包收发 | nftables 与 conntrack |
+| ICMP Echo | Go ping socket | 内核转发，本节点由内核应答 |
+| 普通 HTTP 正向代理、SOCKS5 UDP、PeerAPI DNS | Go | Go |
+
+**TCP 转发。** 代理先处理认证、解析、拨号与预读数据，再把两个原始 TCP socket 交给透明出口共用的转发逻辑。sockmap 使用 SK_SKB 流解析器和重定向程序，按 socket cookie 选择对端。握手后如有排队数据，先通过 splice 转发最多 64 KiB，避免部分读取过的报文导致流解析器停等。如果积压超过该值或转发后仍有积压，该连接继续走 splice。Go 仍负责连接建立、空闲检查、撤权与半关闭。收到 FIN 后，先核对已重定向字节与目标 TCP 发送进度，防止异步转发尚未完成就关闭写端。
+
+需要内核允许创建 SOCKHASH、加载和挂载 SK_SKB 程序（含流解析器）。容器的 seccomp 可能禁止 BPF。显式启用后初始化失败会退出，此时可关闭 `kernel.sockmap` 使用 splice。单个连接在启用重定向前注册失败会回退到 splice，已开始重定向后若另一方向注册失败则关闭连接。短连接会增加 BPF 注册和清理调用。降低调用次数不一定能降低整机 CPU。
+
+**UDP 与 ping。** 启用 NAT 前检查 `sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding` 和宿主机防火墙。IPv4 转发须为 1，IPv6 转发为 0 时 IPv6 UDP 和 ping 保留 Go 路径。宿主机也须允许 veth 转发，程序不会开启宿主机转发或覆盖现有防火墙的拒绝规则。仅在允许这类网络变化的机器上启用。
+
+- 创建随机命名的 `w2` 前缀 veth、IPv4 链路本地 /30 和可选 IPv6 ULA /126 直连路由，以及同名宿主机 nftables 表。私有命名空间和宿主机分别做一次 masquerade。宿主机默认路由保持原样。正常退出清理接口和表，强制终止后如有残留表，请按日志的 `kernel NAT link=` 核对名称。
+- 只放行已授权设备和公网目的地。UDP 按控制面地址、协议和端口匹配，ping 遵循 Tailscale 的目标地址授权。授权变更时暂停转发并替换规则，回包也要符合当前授权。内核会话寿命与容量取决于两个命名空间的 conntrack 设置。
+- 保留默认 `policy.block_quic_443: true` 时，透明 UDP/443 仍交给 Go 检查 QUIC 报文。设为 false 后允许 HTTP/3 并使用 NAT。`policy.udp: dns-only` 始终限制为目的端口 53。
+
 ## UDP、DNS、ping 与代理
 
-- TCP 和 WireGuard 由 Linux 内核处理。UDP 由 nft TPROXY 交给 Go，按源和目的地址端口维护最多 4096 个会话，空闲 30 秒释放，回包保留原始源地址和端口。控制面规则和公网目的地址检查适用于透明出口。若客户端或密钥授权被撤销，对应会话关闭。
+- TCP 和 WireGuard 由 Linux 内核处理。关闭 NAT 时 UDP 由 nft TPROXY 交给 Go，按源和目的地址端口维护最多 4096 个会话，空闲 30 秒释放，回包保留原始源地址和端口。控制面规则和公网目的地址检查适用于透明出口。若客户端或密钥授权被撤销，对应会话关闭。
 - `policy.udp: dns-only` 仅允许目的端口 53 的 UDP。`policy.block_quic_443` 默认开启，允许 HTTP/3 时请设为 false。两项也适用于 SOCKS5 UDP。
 - 客户端启用 Tailscale DNS 后可通过 PeerAPI 的 `/dns-query` 查询。出口 DNS 和代理解析共用 `dns.upstreams` 与 `dns.cache_entries`，通过 TCP 查询上游。客户端直接请求公网 DNS 服务器时仍按目的地址转发。Tailnet TCP 52525 保留给 PeerAPI。
-- `policy.icmp: true` 支持 ICMPv4 和 ICMPv6 Echo。公网 ping 收到匹配的真实响应后才回复。宿主机的 `net.ipv4.ping_group_range` 需包含进程所属的组，否则启动会报错。可用 `sysctl net.ipv4.ping_group_range` 和 `id -G` 检查。程序不会修改宿主机设置。
+- `policy.icmp: true` 支持 ICMPv4 和 ICMPv6 Echo。公网 ping 收到匹配的真实响应后才回复。走 Go 路径时，宿主机的 `net.ipv4.ping_group_range` 需包含进程所属的组，否则启动会报错。可用 `sysctl net.ipv4.ping_group_range` 和 `id -G` 检查。程序不会修改宿主机 sysctl。
 - 将 `proxy.enabled` 设为 true 后，节点的两个 Tailnet 地址共用 `proxy.listen` 指定的端口（格式为 `:1080`）。支持 HTTP、CONNECT、SOCKS5 CONNECT 和 UDP ASSOCIATE。代理按节点监听端口检查 Tailnet ACL，能访问端口的设备可以通过代理访问允许的公网目标。请限制端口访问权限。无需代理密码，不支持 `speed` 凭据。UDP 关联超时使用 `proxy.udp_idle_timeout`。
 - 例如客户端可运行 `curl -x http://100.64.0.1:1080 https://example.com` 或 `curl -x socks5h://100.64.0.1:1080 https://example.com`，把地址换成节点的 Tailnet IP。
 
@@ -45,7 +76,7 @@ sudo ./bin/exitnode -config config.yaml
 
 两种模式共用 `tailscale.hostname`、`tailscale.port`、`tcp.idle_timeout` 和 `runtime.max_procs`。内核模式使用 `kernel.state_file`、`kernel.control` 和 `kernel.cc`（默认 bbr，可选 cubic），要求 `egress.mode: direct`。用户态的拥塞控制参数和缓冲区不应用于内核模式。命令行 `-cc` 优先于配置文件。原有无 CGO 构建仅支持用户态，选择内核模式时会报错。现有安装脚本和非特权 systemd 服务不会自动配置内核模式所需权限。
 
-仍可单独构建 `cmd/kernel-exit` 供测试脚本调用，它只接收命令行参数。只在本地测试控制面与 Linux 客户端上验证过，未接入真实账号或验证其他平台。
+仍可单独构建 `cmd/kernel-exit` 供测试脚本调用，可用命令行参数 `-nat` 和 `-sockmap`。只在本地测试控制面与 Linux 客户端上验证过，未接入真实账号或验证其他平台。
 
 ## 隔离测试
 
@@ -74,4 +105,11 @@ CGO_ENABLED=1 go build -o "$d/exitnode" ./cmd/exitnode
 W2_KERNEL_SMOKE=1 W2_KERNEL_EXIT="$d/exitnode" W2_WARP_BIN_DIR="$d" W2_EGRESS=direct \
 W2_ONE_WAY_MS=10 W2_LOSS_PERCENT=0 \
 scripts/bench-tailscale-download.sh "$d/control" "$d" 0 8388608 1 49 10
+```
+
+在上述功能测试命令中增加 `W2_KERNEL_NAT=true` 和/或 `W2_KERNEL_SOCKMAP=true` 可测试相应路径。测试脚本只在隔离网络内打开转发。可单独验证跨网络命名空间的 IPv4 和 IPv6 sockmap 转发、背压及 FIN。
+
+```bash
+CGO_ENABLED=1 go test -c -o "$d/relay.test" ./internal/kernelexit
+sudo env W2_TEST_SOCKMAP=1 "$d/relay.test" -test.run '^TestSockmap$' -test.v
 ```

@@ -2,6 +2,8 @@ mode: userspace  # userspace (default) / kernel (experimental Linux dual-stack)
 kernel:  # only used in kernel mode; see docs/kernel-exit.md
   endpoint: ""  # required in kernel mode, local public IPv4 or IPv6 address
   cc: bbr  # bbr / cubic, independent of userspace congestion settings
+  sockmap: false  # eBPF TCP redirects, requires BPF privileges
+  nat: false  # adds host veth + nftables rules, requires host forwarding
   state_file: ./state/kernel.json
 
 tailscale:

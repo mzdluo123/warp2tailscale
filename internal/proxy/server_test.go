@@ -420,3 +420,59 @@ func TestSOCKS(t *testing.T) {
 	c.Write([]byte{5, 1, 1})
 	expect(t, c, []byte{5, 255})
 }
+
+func TestTunnelBufferedPayload(t *testing.T) {
+	for _, proto := range []string{"http", "socks"} {
+		t.Run(proto, func(t *testing.T) {
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			client, err := net.Dial("tcp4", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			client.SetDeadline(time.Now().Add(3 * time.Second))
+			inbound, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inbound.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			used := make(chan struct{})
+			s := Server{Ready: func() bool { return true }, Quiet: true,
+				DialTCP: func(context.Context, netip.AddrPort) (net.Conn, error) {
+					return net.Dial("tcp4", listener.Addr().String())
+				},
+				Tunnel: func(ctx context.Context, a, b *net.TCPConn) {
+					close(used)
+					io.Copy(b, a)
+				}}
+			data := bytes.Repeat([]byte("early-data"), 1200)
+			prefix := []byte("CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n")
+			if proto == "socks" {
+				prefix = []byte{5, 1, 0, 5, 1, 0, 1, 1, 1, 1, 1, 1, 187}
+			}
+			if _, err = client.Write(append(prefix, data...)); err != nil {
+				t.Fatal(err)
+			}
+			go s.ServeConn(ctx, inbound)
+			listener.(*net.TCPListener).SetDeadline(time.Now().Add(3 * time.Second))
+			origin, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer origin.Close()
+			origin.SetDeadline(time.Now().Add(3 * time.Second))
+			expect(t, origin, data)
+			select {
+			case <-used:
+			case <-time.After(time.Second):
+				t.Fatal("did not switch to TCP tunnel")
+			}
+		})
+	}
+}

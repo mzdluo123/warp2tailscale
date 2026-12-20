@@ -1,9 +1,9 @@
 diff --git a/bridge/destination/policy.go b/bridge/destination/policy.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..67e39d2eef9096a14413f8f03dba19504529b4bf
+index 0000000000000000000000000000000000000000..82783f536199a5a35372c12a2b23a5b8c5054fa4
 --- /dev/null
 +++ b/bridge/destination/policy.go
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,33 @@
 +package destination
 +
 +import "net/netip"
@@ -30,4 +30,10 @@ index 0000000000000000000000000000000000000000..67e39d2eef9096a14413f8f03dba1950
 +		}
 +	}
 +	return true
++}
++
++// ExcludedPrefixes exposes the special-purpose ranges for kernel packet filters.
++// Callers must also enforce the global-unicast, public IPv6 and private-IP checks.
++func ExcludedPrefixes() []netip.Prefix {
++	return append([]netip.Prefix(nil), excluded...)
 +}

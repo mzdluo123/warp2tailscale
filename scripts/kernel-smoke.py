@@ -41,6 +41,14 @@ def origin():
             threading.Thread(target=dns, args=(listener.accept()[0],), daemon=True).start()
 
 
+def check_answer(q, reply):
+    # A cached response has a smaller TTL than the original.
+    offset = len(q) + 6
+    ttl = int.from_bytes(reply[offset:offset+4], "big")
+    assert 0 < ttl <= 30
+    assert reply[:offset] + struct.pack("!I", 30) + reply[offset+4:] == answer(q)
+
+
 def check(node, host):
     ip = ipaddress.ip_address(host)
     family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
@@ -55,7 +63,7 @@ def check(node, host):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns_proxy:
         dns_proxy.connect(("100.100.100.100", 53))
         dns_proxy.send(q)
-        assert dns_proxy.recv(4096) == answer(q)
+        check_answer(q, dns_proxy.recv(4096))
     print(host, "UDP + DNS + client DNS OK")
     for addr in (host, node):
         subprocess.run(["ping", "-n", "-c1", "-W3", addr], check=True)
@@ -67,11 +75,8 @@ def check(node, host):
     c.request("POST", "/dns-query", q, {"Content-Type": "application/dns-message"})
     r = c.getresponse()
     reply = r.read()
-    # A cached response has a smaller TTL than the original.
-    offset = len(q) + 6
-    ttl = int.from_bytes(reply[offset:offset+4], "big")
-    assert r.status == 200 and 0 < ttl <= 30
-    assert reply[:offset] + struct.pack("!I", 30) + reply[offset+4:] == answer(q)
+    assert r.status == 200
+    check_answer(q, reply)
     c.close()
     print(node, "PeerAPI DNS OK")
     authority = node if ip.version == 4 else f"[{node}]"

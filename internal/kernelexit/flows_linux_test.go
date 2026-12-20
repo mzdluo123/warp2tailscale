@@ -10,7 +10,9 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -244,6 +246,88 @@ func TestSockmap(t *testing.T) {
 		t.Run(network, func(t *testing.T) { testSockmap(t, network, false) })
 		t.Run(network+"-proxy-prefix", func(t *testing.T) { testSockmap(t, network, true) })
 		t.Run(network+"-queued", func(t *testing.T) { testSockmapQueued(t, network) })
+		t.Run(network+"-backlog", func(t *testing.T) { testSockmapBacklog(t, network) })
+	}
+}
+
+// A destination that stops reading must stall the source as splice would.
+// The kernel does not bound the redirect queue, so without the backlog check
+// the relay takes the whole transfer into kernel memory.
+func testSockmapBacklog(t *testing.T, network string) {
+	s, err := newSocketRelay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer s.close()
+	defer cancel()
+	ip := net.IPv4(127, 0, 0, 1)
+	if network == "tcp6" {
+		ip = net.IPv6loopback
+	}
+	client, a := loopbackPair(t, network, ip)
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := command(ctx, "", "ip", "link", "set", "lo", "up"); err != nil {
+		t.Fatal(err)
+	}
+	b, origin := loopbackPair(t, network, ip)
+	// Fixed buffers turn off autotuning, so only the relay backlog can grow.
+	for _, err := range []error{client.SetWriteBuffer(64 << 10), a.SetReadBuffer(64 << 10), b.SetWriteBuffer(64 << 10), origin.SetReadBuffer(64 << 10)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan bool, 1)
+	go func() { done <- s.run(ctx, a, b, time.Minute) }()
+	data := bytes.Repeat([]byte("0123456789abcdef"), 2<<20)
+	var sent atomic.Int64
+	writer := make(chan error, 1)
+	go func() {
+		for chunk := range slices.Chunk(data, 64<<10) {
+			n, err := client.Write(chunk)
+			sent.Add(int64(n))
+			if err != nil {
+				writer <- err
+				return
+			}
+		}
+		writer <- client.CloseWrite()
+	}()
+	time.Sleep(500 * time.Millisecond) // The origin reads nothing yet.
+	n := sent.Load()
+	t.Logf("accepted %d bytes while the origin stalled", n)
+	if n > 8*backlogLimit {
+		t.Fatalf("relay accepted %d of %d bytes for a stalled destination", n, len(data))
+	}
+	for _, c := range []*net.TCPConn{client, origin} {
+		c.SetDeadline(time.Now().Add(20 * time.Second))
+	}
+	got, err := io.ReadAll(origin)
+	if err != nil || !bytes.Equal(data, got) {
+		t.Fatalf("received %d of %d: %v", len(got), len(data), err)
+	}
+	if err := <-writer; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := origin.Write([]byte("reply")); err != nil {
+		t.Fatal(err)
+	}
+	if err := origin.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := io.ReadAll(client); err != nil || string(reply) != "reply" {
+		t.Fatalf("reverse direction: %q %v", reply, err)
+	}
+	select {
+	case active := <-done:
+		if !active {
+			t.Fatal("unexpected fallback")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay failed to close")
 	}
 }
 

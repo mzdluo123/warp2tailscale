@@ -41,6 +41,7 @@ type config struct {
 	Kernel struct {
 		PortRotation    time.Duration `yaml:"port_rotation"`
 		HolePunch       bool          `yaml:"hole_punch"`
+		IOUring         bool          `yaml:"io_uring"`
 		Sockmap         bool
 		NAT             bool
 		FullCone        bool          `yaml:"fullcone"`
@@ -209,7 +210,7 @@ func (cfg config) kernelConfig() kernelexit.Config {
 	return kernelexit.Config{
 		BrutalRate: uint64(math.Round(cmp.Or(b.Target, b.ClientDownload) * 125000)), BrutalGain: gain,
 		PortRotation: cfg.Kernel.PortRotation, HolePunch: cfg.Kernel.HolePunch,
-		Sockmap: cfg.Kernel.Sockmap, NAT: cfg.Kernel.NAT,
+		IOUring: cfg.Kernel.IOUring, Sockmap: cfg.Kernel.Sockmap, NAT: cfg.Kernel.NAT,
 		FullCone: cfg.Kernel.FullCone, FullConePorts: ports, FullConeTimeout: cmp.Or(cfg.Kernel.FullConeTimeout, 5*time.Minute),
 		DNS: dns, CacheEntries: cfg.DNS.CacheEntries,
 		DNSOnly: cfg.Policy.UDP == "dns-only", BlockQUIC: cfg.Policy.BlockQUIC443, ICMP: cfg.Policy.ICMP,
@@ -528,6 +529,7 @@ func run(ctx context.Context, cfg config) error {
 func main() {
 	path := flag.String("config", "config.example.yaml", "YAML configuration")
 	cc := flag.String("cc", "", "client-facing TCP congestion control: bbr, cubic, reno, brutal")
+	ioUring := flag.Bool("io-uring", false, "use io_uring splice for kernel TCP tunnels (incompatible with kernel.sockmap)")
 	send := flag.Int("tcp-send-buffer", 0, "per-connection send buffer bytes on the Tailscale and WARP stacks (0 = native defaults)")
 	receive := flag.Int("tcp-receive-buffer", 0, "per-connection receive buffer bytes on the Tailscale and WARP stacks (0 = native defaults)")
 	iw := flag.Int("bbr-initial-cwnd", 0, "BBR initial window in MSS (default 32)")
@@ -546,6 +548,8 @@ func main() {
 		case "cc":
 			cfg.Congestion.Type = *cc
 			cfg.Kernel.CC = *cc
+		case "io-uring":
+			cfg.Kernel.IOUring = *ioUring
 		case "tcp-send-buffer":
 			cfg.TCP.Send = *send
 		case "tcp-receive-buffer":

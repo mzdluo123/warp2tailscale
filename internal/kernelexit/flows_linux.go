@@ -86,6 +86,7 @@ type node struct {
 	probe    chan struct{}
 	nat      *natLink
 	fast     *socketRelay
+	ring     *uringRelay
 	cfg      Config
 	resolver *exit.Resolver
 	proxy    *proxy.Server

@@ -3,6 +3,7 @@
 # W2_WARP_BIN_DIR selects the full-exit benchmark (w2-exit and w2-peer).
 # W2_KERNEL_SMOKE=1 uses cmd/exitnode as W2_KERNEL_EXIT and tests dual-stack services instead of throughput.
 # W2_KERNEL_EXIT selects the experimental kernel binary (direct full exit only).
+# W2_KERNEL_IO_URING=true requires active io_uring splice in kernel smoke and download runs.
 # W2_BENCH_CONFIG selects a local template for congestion and TCP settings.
 # W2_EGRESS selects warp/direct. W2_BRUTAL_MBPS selects a per-peer target.
 # W2_ONE_WAY_MS and W2_LOSS_PERCENT apply to both WAN directions.
@@ -21,8 +22,15 @@ if (( $# < 5 || $# > 7 )); then
   echo "Usage: $0 EXITBENCH_BINARY TAILSCALE_BINARY_DIR SERVER_CPU SEND_BYTES STREAMS [SEED [SECONDS]]" >&2
   exit 2
 fi
+io_uring=${W2_KERNEL_IO_URING:-false}
+[[ $io_uring =~ ^(true|false)$ ]] || exit 2
+if [[ $io_uring == true && ( -z ${W2_KERNEL_EXIT:-} || ${W2_KERNEL_SOCKMAP:-false} != false ) ]]; then
+  echo "W2_KERNEL_IO_URING=true requires W2_KERNEL_EXIT and conflicts with W2_KERNEL_SOCKMAP" >&2
+  exit 2
+fi
 if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
   exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 \
+    W2_KERNEL_IO_URING="$io_uring" \
     W2_KERNEL_ROTATE="${W2_KERNEL_ROTATE:-false}" W2_KERNEL_NAT="${W2_KERNEL_NAT:-false}" W2_KERNEL_SOCKMAP="${W2_KERNEL_SOCKMAP:-false}" \
     W2_KERNEL_SMOKE="${W2_KERNEL_SMOKE:-}" W2_KERNEL_EXIT="${W2_KERNEL_EXIT:-}" W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
     W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
@@ -187,14 +195,14 @@ CONFIG
     cat >"$work/kernel.yaml" <<EOF
 mode: kernel
 tailscale: {hostname: warpbench}
-kernel: {nat: ${W2_KERNEL_NAT:-false}, sockmap: ${W2_KERNEL_SOCKMAP:-false}, endpoint: auto, port_rotation: $rotation, control: "$(cat "$work/control")", state_file: "$work/kernel.json"}
+kernel: {nat: ${W2_KERNEL_NAT:-false}, sockmap: ${W2_KERNEL_SOCKMAP:-false}, io_uring: $io_uring, endpoint: auto, port_rotation: $rotation, control: "$(cat "$work/control")", state_file: "$work/kernel.json"}
 dns: {upstreams: ["11.0.0.1:53"]}
 proxy: {enabled: true, listen: ":1080"}
 policy: {udp: all, icmp: true}
 EOF
     GOMAXPROCS=1 taskset -c "$cpu" "$W2_KERNEL_EXIT" -config "$work/kernel.yaml" >"$work/server.log" 2>&1 &
   elif [[ -n ${W2_KERNEL_EXIT:-} ]]; then
-    GOMAXPROCS=${W2_MAX_PROCS:-1} taskset -c "$cpu" "$W2_KERNEL_EXIT" -control "$(cat "$work/control")" \
+    GOMAXPROCS=${W2_MAX_PROCS:-1} taskset -c "$cpu" "$W2_KERNEL_EXIT" -io-uring="$io_uring" -control "$(cat "$work/control")" \
       -hostname warpbench -endpoint 192.0.2.1 -state "$work/kernel.json" >"$work/server.log" 2>&1 &
   else
     template=${W2_BENCH_CONFIG:-$(dirname "$0")/../config.example.yaml}
@@ -285,6 +293,11 @@ else
   if [[ -n ${W2_KERNEL_EXIT:-} ]]; then
     "${ts[@]}" status | grep 'direct 192.0.2.1:'
     grep 'kernel exit' "$work/server.log"
+    if [[ $io_uring == true ]] && ! grep -F 'io_uring splice active' "$work/server.log"; then
+      echo "io_uring splice was requested but did not activate" >&2
+      grep -F 'io_uring' "$work/server.log" >&2 || true
+      exit 1
+    fi
     if [[ ${W2_KERNEL_SMOKE:-} == 1 ]]; then
       if [[ ${W2_KERNEL_NAT:-false} == true ]]; then grep 'kernel NAT .*IPv6=true' "$work/server.log"; fi
       if [[ ${W2_KERNEL_SOCKMAP:-false} == true ]]; then grep 'sockmap bidirectional redirect active' "$work/server.log"; fi

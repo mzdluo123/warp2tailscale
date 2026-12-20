@@ -146,6 +146,9 @@ func (n *node) proxyTunnel(ctx context.Context, a, b *net.TCPConn) {
 }
 
 func (n *node) tunnel(ctx context.Context, a, b *net.TCPConn) {
+	if n.ring != nil && n.ring.run(ctx, a, b, n.idle) {
+		return
+	}
 	if n.fast != nil && n.fast.run(ctx, a, b, n.idle) {
 		return
 	}

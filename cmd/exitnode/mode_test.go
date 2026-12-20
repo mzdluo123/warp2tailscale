@@ -82,6 +82,24 @@ func TestKernelServices(t *testing.T) {
 	}
 }
 
+func TestKernelIOUringConflict(t *testing.T) {
+	path := t.TempDir() + "/config.yaml"
+	if err := os.WriteFile(path, []byte("mode: kernel\ntailscale: {hostname: test}\nkernel: {io_uring: true}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.validate(); err != nil {
+		t.Fatal(err)
+	}
+	c.Kernel.Sockmap = true
+	if c.validate() == nil {
+		t.Fatal("accepted kernel.io_uring and kernel.sockmap together")
+	}
+}
+
 func TestKernelDiscoveryDefaults(t *testing.T) {
 	for _, tc := range []struct {
 		yaml     string

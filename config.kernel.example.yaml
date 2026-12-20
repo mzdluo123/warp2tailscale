@@ -9,7 +9,8 @@ kernel:
   hole_punch: true  # active disco and STUN
   port_rotation: 0s  # optional timer (e.g. 6h) with tailscale.port: 0
   cc: bbr  # bbr / cubic / brutal (tcp-brutal v2 module, rate from congestion.brutal)
-  sockmap: false  # eBPF TCP redirects, requires BPF privileges
+  io_uring: false  # async TCP splice; falls back to ordinary splice if unavailable
+  sockmap: false  # eBPF TCP redirects; OOM risk with slow receivers, incompatible with io_uring
   nat: false  # adds host veth + nftables rules, requires host forwarding
   fullcone: false  # eBPF full-cone UDP NAT on the host's public address (requires nat)
   fullcone_ports: 40000-49999  # external UDP ports, reserved from host ephemeral use

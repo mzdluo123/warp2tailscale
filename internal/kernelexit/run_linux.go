@@ -148,7 +148,15 @@ func run(parent context.Context, cfg Config) error {
 		}
 		defer n.fast.close()
 	}
-	// Cancel every relay before waiting for active sockmap users on shutdown.
+	if cfg.IOUring {
+		n.ring, err = newUringRelay()
+		if err != nil {
+			log.Printf("io_uring unavailable, using ordinary splice: %v", err)
+		} else {
+			defer n.ring.close()
+		}
+	}
+	// Cancel every relay before waiting for active transfers on shutdown.
 	defer fail(nil)
 	n.proxy = &proxy.Server{
 		Tunnel:  n.proxyTunnel,

@@ -38,12 +38,14 @@ const (
 type config struct {
 	Mode   string
 	Kernel struct {
-		Sockmap   bool
-		NAT       bool
-		Endpoint  string
-		CC        string
-		StateFile string `yaml:"state_file"`
-		Control   string
+		PortRotation time.Duration `yaml:"port_rotation"`
+		HolePunch    bool          `yaml:"hole_punch"`
+		Sockmap      bool
+		NAT          bool
+		Endpoint     string
+		CC           string
+		StateFile    string `yaml:"state_file"`
+		Control      string
 	}
 	Tailscale struct {
 		Hostname string
@@ -115,6 +117,8 @@ type config struct {
 
 func load(path string) (config, error) {
 	var cfg config
+	cfg.Kernel.PortRotation = kernelexit.DefaultPortRotation
+	cfg.Kernel.HolePunch = true
 	cfg.TCP.RACKLossDetection = true
 	cfg.Policy.BlockQUIC443 = true
 	cfg.Proxy.Listen = ":1080"
@@ -185,6 +189,7 @@ func (cfg config) kernelConfig() kernelexit.Config {
 		port, _ = strconv.ParseUint(str, 10, 16)
 	}
 	return kernelexit.Config{
+		PortRotation: cfg.Kernel.PortRotation, HolePunch: cfg.Kernel.HolePunch,
 		Sockmap: cfg.Kernel.Sockmap, NAT: cfg.Kernel.NAT,
 		DNS: dns, CacheEntries: cfg.DNS.CacheEntries,
 		DNSOnly: cfg.Policy.UDP == "dns-only", BlockQUIC: cfg.Policy.BlockQUIC443, ICMP: cfg.Policy.ICMP,

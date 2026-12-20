@@ -17,7 +17,9 @@ import (
 )
 
 func main() {
-	endpoint := flag.String("endpoint", "", "local public IP address advertised for direct UDP")
+	endpoint := flag.String("endpoint", "auto", "additional advertised IP or auto")
+	rotation := flag.Duration("port-rotation", kernelexit.DefaultPortRotation, "rotate a random UDP port at this interval (0 disables)")
+	punch := flag.Bool("hole-punch", true, "probe STUN servers and peer endpoints")
 	port := flag.Uint("port", 0, "WireGuard UDP port (0 selects a random port)")
 	host := flag.String("hostname", "w2-kernel", "tailnet node name")
 	state := flag.String("state", "./state/kernel.json", "private identity file")
@@ -35,7 +37,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cfg := kernelexit.Config{NAT: *nat, Sockmap: *sockmap, ICMP: *icmp, ProxyPort: uint16(*proxyPort), Quiet: true, Endpoint: *endpoint, Port: uint16(*port), Hostname: *host, State: *state, Control: *control, Idle: *idle, CC: *cc}
+	cfg := kernelexit.Config{PortRotation: *rotation, HolePunch: *punch, NAT: *nat, Sockmap: *sockmap, ICMP: *icmp, ProxyPort: uint16(*proxyPort), Quiet: true, Endpoint: *endpoint, Port: uint16(*port), Hostname: *host, State: *state, Control: *control, Idle: *idle, CC: *cc}
 	if err := kernelexit.Run(ctx, cfg); err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatal(err)
 	}

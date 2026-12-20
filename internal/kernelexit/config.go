@@ -8,11 +8,15 @@ import (
 	"time"
 )
 
+const DefaultPortRotation = 6 * time.Hour
+
 const peerAPIPort = 52525
 
 const DefaultControl = "https://controlplane.tailscale.com"
 
 type Config struct {
+	PortRotation             time.Duration
+	HolePunch                bool
 	Sockmap, NAT             bool
 	Endpoint                 string
 	Hostname                 string
@@ -30,9 +34,14 @@ type Config struct {
 }
 
 func (c Config) Validate() error {
-	ip, err := netip.ParseAddr(c.Endpoint)
-	if err != nil || ip.Is4In6() || ip.Zone() != "" || !ip.IsGlobalUnicast() {
-		return errors.New("kernel.endpoint must be an IP address assigned to this host")
+	if c.PortRotation < 0 || c.PortRotation > 0 && c.PortRotation < 10*time.Second {
+		return errors.New("kernel.port_rotation must be 0 or at least 10s")
+	}
+	if c.Endpoint != "" && c.Endpoint != "auto" {
+		ip, err := netip.ParseAddr(c.Endpoint)
+		if err != nil || ip.Is4In6() || ip.Zone() != "" || !ip.IsGlobalUnicast() {
+			return errors.New("kernel.endpoint must be auto or a unicast IP address")
+		}
 	}
 	if c.ProxyPort == peerAPIPort || c.ProxyIdle < 0 {
 		return errors.New("invalid proxy settings or reserved PeerAPI port")

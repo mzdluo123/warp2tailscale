@@ -8,17 +8,37 @@
 
 ```text
 客户端 ── UDP ──► 宿主机 WireGuard UDP socket ──► 私有 netns 中的 wg0
-             └─► Raw IP socket 处理 disco                  │
+             └─► BPF 筛选 disco 和 STUN                  │
                                                     nft TPROXY
                                                          │
 公网目的地址 ◄── 宿主机出站 TCP ◄── splice ◄── 内核 TCP 透明监听
 ```
 
-- Go 控制客户端注册独立节点，发布一个本地 IPv4 或 IPv6 地址和实际 UDP 端口，订阅网络映射。该节点使用标准 Linux WireGuard，不具备 Tailscale 的混合后量子握手能力。控制库仅为此类新节点报告对应的协议能力。普通 tsnet 的注册保持原样。
+- Go 控制客户端注册独立节点，发布本地地址和发现的公网映射，订阅网络映射。该节点使用标准 Linux WireGuard，不具备 Tailscale 的混合后量子握手能力。控制库仅为此类新节点报告对应的协议能力。普通 tsnet 的注册保持原样。
 - C 代码创建私有网络命名空间和带 `IP_TRANSPARENT` 的 TCP 监听器。专用 Go 线程在其中执行网络配置。外层创建 WireGuard 接口并指定目标命名空间，保留外层 UDP socket。默认配置下，策略路由、nft 规则和透明监听端口 TCP 15001、UDP 15002 只存在于私有命名空间。退出时随命名空间回收。
 - 仅在对应地址族的出口路由获批后同步对端。WireGuard 只接受每个设备自己的 Tailscale IPv4 /32 或 IPv6 /128。连接到达透明监听后，应用检查控制面 TCP 规则和项目的公网目的地址策略，通过后才在外层拨号。检查发生在 TCP 握手之后，不能作为防 SYN 洪泛机制。授权撤销或密钥变化时取消关联连接。控制流报错或自身密钥过期会退出，需要重启。
 - 直接在两个 TCP socket 间使用 Go 的 `io.Copy`，允许 Linux 使用 splice。支持半关闭。每隔空闲超时的四分之一用 C 读取 TCP_INFO 字节计数，默认空闲超时一小时。BBR 或 CUBIC 设置在透明监听器上，不覆盖宿主机全局设置。
 - 无需编译自定义内核模块。需要 Linux WireGuard、网络命名空间、策略路由、nftables TPROXY、所选 TCP 算法，以及 iproute2、wireguard-tools、nftables、Go 和 C 编译器。运行需要创建网络命名空间、配置网络和打开原始套接字的权限，示例在独立测试机上用 sudo 运行。
+
+## 直连发现和端口轮换
+
+内核模式默认配置如下。
+
+```yaml
+tailscale:
+  port: 0
+kernel:
+  endpoint: auto
+  hole_punch: true
+  port_rotation: 6h
+```
+
+- WireGuard 和发现服务在所有接口上共用同一个 UDP 端口，支持 IPv4 和系统已启用的 IPv6。代理端口仍只面向 Tailnet。每 25 秒更新本机候选地址，排除回环、链路本地、Tailscale 地址和本程序的 NAT 接口。局域网、ULA 和其他虚拟网卡地址可能通过控制面分享给对端。`endpoint` 留空或填 `auto` 均可。填写单个 IP 会额外公布该地址，不能限制绑定接口。
+- 发现服务优先加载 eBPF socket filter，失败时回退到 classic BPF。可在启动日志中查看 `discovery=`。过滤器只将当前端口的 disco 和 STUN 响应候选包送到 Go。WireGuard 数据包由内核处理。与 TCP 转发的 `kernel.sockmap` 开关无关。
+- Go 对已授权对端的 disco Ping 解密并回复 Pong，按收到请求的本地地址选择回复源 IP。开启主动探测时，还会向控制面提供的对端公网候选地址发送加密 Ping，并通过 DERP 地图中的数字 IP 发出 STUN 请求。响应须匹配请求来源、事务 ID、地址族和 10 秒时间窗。公网映射 90 秒未刷新就停止公布。每轮最多探测 256 个对端地址，每个对端最多 4 个，每个地址族最多 2 个 STUN 服务器。`hole_punch: false` 关闭主动探测，保留 Ping 应答。
+- `tailscale.port: 0` 在启动和轮换时从 UDP 49152–65535 随机选择端口。若要允许任意客户端主动直连，请确保所选端口可达。固定非零端口优先于轮换周期。`port_rotation: 0s` 仅在启动时随机选择，非零周期至少 10 秒。
+- 轮换保留 wg0、节点密钥和对端配置。发布失败会尝试恢复原端口。新旧 WireGuard 端口不同时收包，控制面同步和 NAT 重新建映射期间可能短暂断流。静态端口转发环境建议固定端口。
+- 仅实现部分 Tailscale 直连发现，未实现 DERP 中继、经 DERP 的 CallMeMaybe 协调或路由器端口映射。对称 NAT、严格防火墙和禁用 UDP 的网络仍可能无法直连。
 
 ## 减少系统调用
 
@@ -62,13 +82,12 @@ policy:
 
 ## 运行
 
-从仓库根目录构建。把示例地址换成本机网卡上配置且客户端能直接访问的 IPv4 或 IPv6 地址。若防火墙只允许固定端口，使用 `tailscale.port` 指定已放行的 UDP 端口。默认值 0 由内核分配，实际端口见日志。
+从仓库根目录构建。先检查云防火墙和主机的 UDP 入站规则。只允许单个端口时，在配置文件中把 `tailscale.port` 设为已放行的端口。
 
 ```bash
 mkdir -p bin
 CGO_ENABLED=1 go build -o bin/exitnode ./cmd/exitnode
 cp -i config.kernel.example.yaml config.yaml
-# 编辑 config.yaml，将 kernel.endpoint 改为本机公网 IP
 sudo ./bin/exitnode -config config.yaml
 ```
 
@@ -76,7 +95,7 @@ sudo ./bin/exitnode -config config.yaml
 
 两种模式共用 `tailscale.hostname`、`tailscale.port`、`tcp.idle_timeout` 和 `runtime.max_procs`。内核模式使用 `kernel.state_file`、`kernel.control` 和 `kernel.cc`（默认 bbr，可选 cubic），要求 `egress.mode: direct`。用户态的拥塞控制参数和缓冲区不应用于内核模式。命令行 `-cc` 优先于配置文件。原有无 CGO 构建仅支持用户态，选择内核模式时会报错。现有安装脚本和非特权 systemd 服务不会自动配置内核模式所需权限。
 
-仍可单独构建 `cmd/kernel-exit` 供测试脚本调用，可用命令行参数 `-nat` 和 `-sockmap`。只在本地测试控制面与 Linux 客户端上验证过，未接入真实账号或验证其他平台。
+仍可单独构建 `cmd/kernel-exit` 供测试脚本调用，可用命令行参数 `-nat`、`-sockmap`、`-endpoint`、`-hole-punch=false`、`-port` 和 `-port-rotation`。只在本地测试控制面与 Linux 客户端上验证过，未接入真实账号或验证其他平台。
 
 ## 隔离测试
 
@@ -107,7 +126,7 @@ W2_ONE_WAY_MS=10 W2_LOSS_PERCENT=0 \
 scripts/bench-tailscale-download.sh "$d/control" "$d" 0 8388608 1 49 10
 ```
 
-在上述功能测试命令中增加 `W2_KERNEL_NAT=true` 和/或 `W2_KERNEL_SOCKMAP=true` 可测试相应路径。测试脚本只在隔离网络内打开转发。可单独验证跨网络命名空间的 IPv4 和 IPv6 sockmap 转发、背压及 FIN。
+在上述功能测试命令中增加 `W2_KERNEL_NAT=true` 和/或 `W2_KERNEL_SOCKMAP=true` 可测试相应路径。加上 `W2_KERNEL_ROTATE=true` 可将周期缩短为 20 秒，换端口后再请求源站并检查客户端报告的直连地址。测试脚本只在隔离网络内打开转发。可单独验证跨网络命名空间的 IPv4 和 IPv6 sockmap 转发、背压及 FIN。
 
 ```bash
 CGO_ENABLED=1 go test -c -o "$d/relay.test" ./internal/kernelexit

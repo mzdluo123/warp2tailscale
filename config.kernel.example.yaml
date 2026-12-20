@@ -1,12 +1,13 @@
 # Experimental Linux direct-only dual-stack exit.
-# Replace the documentation address with the server's local public IPv4 or IPv6.
 mode: kernel
 tailscale:
   hostname: w2-kernel
   port: 0  # random UDP port
   state_dir: ./state/tsnet  # userspace identity only
 kernel:
-  endpoint: 192.0.2.1
+  endpoint: auto  # optionally advertise an extra IP
+  hole_punch: true  # active disco and STUN
+  port_rotation: 6h  # 0s disables rotation, nonzero tailscale.port pins the port
   cc: bbr  # bbr / cubic
   sockmap: false  # eBPF TCP redirects, requires BPF privileges
   nat: false  # adds host veth + nftables rules, requires host forwarding

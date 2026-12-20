@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,7 +37,6 @@ type identity struct {
 }
 
 func run(parent context.Context, cfg Config) error {
-	ip := netip.MustParseAddr(cfg.Endpoint)
 	ctx, fail := context.WithCancelCause(parent)
 	defer fail(nil)
 	id := identity{Control: cfg.Control}
@@ -106,8 +104,7 @@ func run(parent context.Context, cfg Config) error {
 	}
 	resolver := exit.NewResolver(exit.DialDirectTCP, cfg.DNS, cfg.CacheEntries)
 	defer resolver.Close()
-	ep := netip.AddrPortFrom(ip, dev.port)
-	n := &node{cfg: cfg, resolver: resolver, udp: make(map[tuple]*association), idle: cfg.Idle, ctx: ctx, fail: fail, dev: dev, public: id.Persist.PublicNodeKey()}
+	n := &node{probe: make(chan struct{}, 1), cfg: cfg, resolver: resolver, udp: make(map[tuple]*association), idle: cfg.Idle, ctx: ctx, fail: fail, dev: dev, public: id.Persist.PublicNodeKey()}
 	if cfg.NAT {
 		if err := n.setupNAT(); err != nil {
 			return fmt.Errorf("kernel.nat: %w", err)
@@ -140,14 +137,9 @@ func run(parent context.Context, cfg Config) error {
 	if err := n.startDatagrams(); err != nil {
 		return err
 	}
-	if err := n.startDisco(ep, dk); err != nil {
+	if err := n.startDiscovery(cl, dk); err != nil {
 		return err
 	}
-	cl.SetEndpoints([]tailcfg.Endpoint{{Addr: ep, Type: tailcfg.EndpointExplicitConf}})
-	if err := cl.SendUpdate(ctx); err != nil {
-		return err
-	}
-	log.Printf("kernel exit endpoint=%s cc=%s", ep, cfg.CC)
 	for _, ln := range dev.listeners {
 		go n.serve(ln)
 	}

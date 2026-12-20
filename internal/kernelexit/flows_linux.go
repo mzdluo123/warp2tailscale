@@ -32,6 +32,8 @@ import (
 )
 
 type snapshot struct {
+	servers   []netip.AddrPort
+	targets   []punchTarget
 	local     map[netip.Addr]bool
 	filtered  []string
 	proxyPort uint16
@@ -79,6 +81,7 @@ type flow struct {
 }
 
 type node struct {
+	probe    chan struct{}
 	nat      *natLink
 	fast     *socketRelay
 	cfg      Config
@@ -124,6 +127,7 @@ func buildSnapshot(nm *netmap.NetworkMap, now time.Time) (*snapshot, string, err
 	if nm.GetMachineStatus() != tailcfg.MachineAuthorized || nm.SelfNode.Expired() {
 		return s, "", nil
 	}
+	s.servers = stunServers(nm.DERPMap)
 	approved := nm.SelfNode.AllowedIPs().AsSlice()
 	v4, v6 := slices.Contains(approved, all), slices.Contains(approved, tsaddr.AllIPv6())
 	for _, p := range nm.Peers {
@@ -150,6 +154,16 @@ func buildSnapshot(nm *netmap.NetworkMap, now time.Time) (*snapshot, string, err
 			ips = append(ips, a.String())
 		}
 		if len(ips) > 0 {
+			added := 0
+			for _, ep := range p.Endpoints().All() {
+				if added >= 4 || len(s.targets) >= 256 {
+					break
+				}
+				if policy.Allowed(ep) {
+					s.targets = append(s.targets, punchTarget{p.DiscoKey(), ep})
+					added++
+				}
+			}
 			raw := p.Key().Raw32()
 			entries = append(entries, fmt.Sprintf("[Peer]\nPublicKey = %s\nAllowedIPs = %s\n", base64.StdEncoding.EncodeToString(raw[:]), strings.Join(ips, ", ")))
 		}
@@ -257,6 +271,12 @@ func (n *node) applyLocked(nm *netmap.NetworkMap, now time.Time) {
 		n.nat.rules = grants
 	}
 	n.state.Store(s)
+	if n.cfg.HolePunch && (old == nil || !slices.Equal(old.targets, s.targets) || !slices.Equal(old.servers, s.servers)) {
+		select {
+		case n.probe <- struct{}{}:
+		default:
+		}
+	}
 	if old == nil || len(old.peers) != len(s.peers) {
 		log.Printf("node=%v eligible peer addresses=%d", nm.GetAddresses().AsSlice(), len(s.peers))
 	}

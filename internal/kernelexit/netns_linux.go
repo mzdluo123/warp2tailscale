@@ -76,7 +76,7 @@ func startDevice(ctx context.Context, private key.NodePrivate, port uint16, cc s
 		}
 		close(ready)
 		raw := private.Raw32()
-		header := fmt.Sprintf("[Interface]\nPrivateKey = %s\nListenPort = %d\n", base64.StdEncoding.EncodeToString(raw[:]), d.port)
+		header := fmt.Sprintf("[Interface]\nPrivateKey = %s\n", base64.StdEncoding.EncodeToString(raw[:]))
 		var prev string
 		for {
 			select {
@@ -86,7 +86,7 @@ func startDevice(ctx context.Context, private key.NodePrivate, port uint16, cc s
 				work()
 			case cfg := <-d.updates:
 				if cfg != prev {
-					if _, err := command(ctx, header+cfg, "wg", "syncconf", "wg0", "/dev/stdin"); err != nil {
+					if _, err := command(ctx, header+fmt.Sprintf("ListenPort = %d\n", d.port)+cfg, "wg", "syncconf", "wg0", "/dev/stdin"); err != nil {
 						fail(err)
 						return
 					}
@@ -106,11 +106,23 @@ func startDevice(ctx context.Context, private key.NodePrivate, port uint16, cc s
 
 func (d *device) setup(ctx context.Context, private key.NodePrivate, port uint16, cc string) error {
 	raw := private.Raw32()
-	if _, err := command(ctx, base64.StdEncoding.EncodeToString(raw[:])+"\n", "wg", "set", "wg0", "private-key", "/dev/stdin", "listen-port", strconv.Itoa(int(port))); err != nil {
-		return err
+	// WireGuard only binds the UDP port once the interface is up.
+	for attempt := 1; ; attempt++ {
+		candidate := port
+		if candidate == 0 {
+			candidate = randomPort()
+		}
+		if _, err := command(ctx, base64.StdEncoding.EncodeToString(raw[:])+"\n", "wg", "set", "wg0", "private-key", "/dev/stdin", "listen-port", strconv.Itoa(int(candidate))); err != nil {
+			return err
+		}
+		if _, err := command(ctx, "", "ip", "link", "set", "wg0", "mtu", "1280", "up"); err == nil {
+			break
+		} else if port != 0 || attempt == 5 {
+			return err
+		}
 	}
 	for _, args := range []string{
-		"link set lo up", "link set wg0 mtu 1280 up",
+		"link set lo up",
 		"route add 100.64.0.0/10 dev wg0",
 		"route add local default dev lo table 100",
 		// Reverse path validation can include the firewall mark (src_valid_mark).

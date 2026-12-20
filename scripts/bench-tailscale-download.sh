@@ -23,7 +23,7 @@ if (( $# < 5 || $# > 7 )); then
 fi
 if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
   exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 \
-    W2_KERNEL_NAT="${W2_KERNEL_NAT:-false}" W2_KERNEL_SOCKMAP="${W2_KERNEL_SOCKMAP:-false}" \
+    W2_KERNEL_ROTATE="${W2_KERNEL_ROTATE:-false}" W2_KERNEL_NAT="${W2_KERNEL_NAT:-false}" W2_KERNEL_SOCKMAP="${W2_KERNEL_SOCKMAP:-false}" \
     W2_KERNEL_SMOKE="${W2_KERNEL_SMOKE:-}" W2_KERNEL_EXIT="${W2_KERNEL_EXIT:-}" W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
     W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
     W2_ONE_WAY_MS="${W2_ONE_WAY_MS:-90}" W2_LOSS_PERCENT="${W2_LOSS_PERCENT:-5}" \
@@ -180,12 +180,14 @@ CONFIG
       sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv4.ping_group_range="65534 65534"
     fi
     fixture="$(dirname "$0")/kernel-smoke.py"
+    rotation=6h
+    if [[ ${W2_KERNEL_ROTATE:-false} == true ]]; then rotation=20s; fi
     "${gateway[@]}" python3 "$fixture" origin &
     fixture_pid=$!
     cat >"$work/kernel.yaml" <<EOF
 mode: kernel
 tailscale: {hostname: warpbench}
-kernel: {nat: ${W2_KERNEL_NAT:-false}, sockmap: ${W2_KERNEL_SOCKMAP:-false}, endpoint: 192.0.2.1, control: "$(cat "$work/control")", state_file: "$work/kernel.json"}
+kernel: {nat: ${W2_KERNEL_NAT:-false}, sockmap: ${W2_KERNEL_SOCKMAP:-false}, endpoint: auto, port_rotation: $rotation, control: "$(cat "$work/control")", state_file: "$work/kernel.json"}
 dns: {upstreams: ["11.0.0.1:53"]}
 proxy: {enabled: true, listen: ":1080"}
 policy: {udp: all, icmp: true}
@@ -290,6 +292,16 @@ else
 import json, sys
 print(next(ip for p in json.load(sys.stdin)["Peer"].values() for ip in p["TailscaleIPs"] if ":" in ip))')
       "${client[@]}" python3 -u "$fixture" "${info[1]}" "$node6"
+      if [[ ${W2_KERNEL_ROTATE:-false} == true ]]; then
+        for i in {1..250}; do
+          grep -q 'kernel port rotated' "$work/server.log" && break
+          sleep .1
+        done
+        newport=$(sed -n 's/.*kernel port rotated old=[0-9]* new=\([0-9]*\).*/\1/p' "$work/server.log" | tail -1)
+        [[ -n $newport ]]
+        [[ $("${client[@]}" curl -gsSf --max-time 15 http://11.0.0.1:8080/probe) == warpbench-origin ]]
+        "${ts[@]}" status | grep -F "direct 192.0.2.1:$newport,"
+      fi
       if [[ ${W2_KERNEL_NAT:-false} == true ]]; then
         link=$(sed -n 's/.*kernel NAT link=\([^ ]*\).*/\1/p' "$work/server.log")
         [[ $link =~ ^w2[0-9a-f]{12}$ ]]

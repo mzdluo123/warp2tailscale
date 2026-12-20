@@ -82,6 +82,8 @@ policy:
 
 **TCP 转发。** 代理先处理认证、解析、拨号与预读数据，再把两个原始 TCP socket 交给透明出口共用的转发逻辑。sockmap 使用 SK_SKB 流解析器和重定向程序，按 socket cookie 选择对端。握手后如有排队数据，先通过 splice 转发最多 64 KiB，避免部分读取过的报文导致流解析器停等。如果积压超过该值或转发后仍有积压，该连接继续走 splice。Go 仍负责连接建立、空闲检查、撤权与半关闭。收到 FIN 后，先核对已重定向字节与目标 TCP 发送进度，防止异步转发尚未完成就关闭写端。
 
+透明出口的连接放入 SOCKHASH 前，客户端常已发来首包（如 TLS ClientHello）。程序依赖内核在随后的读取时处理这些已排队的数据，即上游 6.4 的修复 “bpf, sockmap: TCP data stall on recv before accept”，6.1 LTS 也已包含。缺少该修复的内核上这类连接会停住：接收队列有数据，目的端连接没有发出任何数据。在 Rocky Linux 9 的 5.14.0-687 上实测如此，换用 ELRepo kernel-lt 6.1.196 后正常。不确定时保持 `kernel.sockmap` 关闭。
+
 需要内核允许创建 SOCKHASH、加载和挂载 SK_SKB 程序（含流解析器）。容器的 seccomp 可能禁止 BPF。显式启用后初始化失败会退出，此时可关闭 `kernel.sockmap` 使用 splice。单个连接在启用重定向前注册失败会回退到 splice，已开始重定向后若另一方向注册失败则关闭连接。短连接会增加 BPF 注册和清理调用。降低调用次数不一定能降低整机 CPU。
 
 **UDP 与 ping。** 宿主机的 `net.ipv4.ip_forward` 或 `net.ipv6.conf.all.forwarding` 为 0 时，程序启动时自动开启，并在自己的 nftables 表中只放行经 NAT veth 的转发，正常退出时恢复原值。开启 IPv6 转发前，原先 `accept_ra=1` 的接口改为 2，以免 IPv6 默认路由随路由通告过期，退出时一并恢复。已经开启的转发保持不变，由原有配置负责过滤。程序不覆盖现有防火墙的拒绝规则，宿主机防火墙也须允许 veth 转发。开启前先把要改的值和 NAT 表名写入身份文件旁的 `<state_file>.nat`。进程被强制终止或崩溃时，下次启动会据此恢复转发与 `accept_ra`、删除残留的表，日志显示 `cleaned up NAT state of a previous run`；期间被他人改过的值保持不变。仅在允许这类网络变化的机器上启用。

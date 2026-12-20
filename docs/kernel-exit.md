@@ -70,7 +70,6 @@ kernel:
   nat: true
 policy:
   udp: all
-  block_quic_443: false
   icmp: true
 ```
 
@@ -85,16 +84,16 @@ policy:
 
 需要内核允许创建 SOCKHASH、加载和挂载 SK_SKB 程序（含流解析器）。容器的 seccomp 可能禁止 BPF。显式启用后初始化失败会退出，此时可关闭 `kernel.sockmap` 使用 splice。单个连接在启用重定向前注册失败会回退到 splice，已开始重定向后若另一方向注册失败则关闭连接。短连接会增加 BPF 注册和清理调用。降低调用次数不一定能降低整机 CPU。
 
-**UDP 与 ping。** 启用 NAT 前检查 `sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding` 和宿主机防火墙。IPv4 转发须为 1，IPv6 转发为 0 时 IPv6 UDP 和 ping 保留 Go 路径。宿主机也须允许 veth 转发，程序不会开启宿主机转发或覆盖现有防火墙的拒绝规则。仅在允许这类网络变化的机器上启用。
+**UDP 与 ping。** 宿主机的 `net.ipv4.ip_forward` 或 `net.ipv6.conf.all.forwarding` 为 0 时，程序启动时自动开启，并在自己的 nftables 表中只放行经 NAT veth 的转发，正常退出时恢复原值。开启 IPv6 转发前，原先 `accept_ra=1` 的接口改为 2，以免 IPv6 默认路由随路由通告过期，退出时一并恢复。已经开启的转发保持不变，由原有配置负责过滤。程序不覆盖现有防火墙的拒绝规则，宿主机防火墙也须允许 veth 转发。被强制终止后转发保持开启，请按日志核对。仅在允许这类网络变化的机器上启用。
 
 - 创建随机命名的 `w2` 前缀 veth、IPv4 链路本地 /30 和可选 IPv6 ULA /126 直连路由，以及同名宿主机 nftables 表。私有命名空间和宿主机分别做一次 masquerade。宿主机默认路由保持原样。正常退出清理接口和表，强制终止后如有残留表，请按日志的 `kernel NAT link=` 核对名称。
 - 只放行已授权设备和公网目的地。UDP 按控制面地址、协议和端口匹配，ping 遵循 Tailscale 的目标地址授权。授权变更时暂停转发并替换规则，回包也要符合当前授权。内核会话寿命与容量取决于两个命名空间的 conntrack 设置。
-- 保留默认 `policy.block_quic_443: true` 时，透明 UDP/443 仍交给 Go 检查 QUIC 报文。设为 false 后允许 HTTP/3 并使用 NAT。`policy.udp: dns-only` 始终限制为目的端口 53。
+- `policy.block_quic_443: true` 时，wg0 入口的 eBPF tc 程序丢弃发往 UDP/443 的 QUIC v1/v2 Initial、0-RTT 和 Handshake 包，判定与用户态一致，其余 UDP/443 留在 NAT 路径。启动日志 `quic=eBPF` 表示已加载；内核不支持时显示 `quic=userspace`，UDP/443 改由 Go 检查。IPv4 分片和带扩展头的 IPv6 包不检查，直接放行。`policy.udp: dns-only` 始终限制为目的端口 53。
 
 ## UDP、DNS、ping 与代理
 
 - TCP 和 WireGuard 由 Linux 内核处理。关闭 NAT 时 UDP 由 nft TPROXY 交给 Go，按源和目的地址端口维护最多 4096 个会话，空闲 30 秒释放，回包保留原始源地址和端口。控制面规则和公网目的地址检查适用于透明出口。若客户端或密钥授权被撤销，对应会话关闭。
-- `policy.udp: dns-only` 仅允许目的端口 53 的 UDP。`policy.block_quic_443` 默认开启，允许 HTTP/3 时请设为 false。两项也适用于 SOCKS5 UDP。
+- `policy.udp: dns-only` 仅允许目的端口 53 的 UDP。`policy.block_quic_443` 默认开启，允许 HTTP/3 时请设为 false。两项也适用于 SOCKS5 UDP。透明 UDP 的 QUIC 拦截优先由 eBPF 在内核完成（见上文），关闭 NAT 时其余 UDP 仍由 Go 逐包转发。
 - 客户端启用 Tailscale DNS 后可通过 PeerAPI 的 `/dns-query` 查询。出口 DNS 和代理解析共用 `dns.upstreams` 与 `dns.cache_entries`，通过 TCP 查询上游。客户端直接请求公网 DNS 服务器时仍按目的地址转发。Tailnet TCP 52525 保留给 PeerAPI。
 - `policy.icmp: true` 支持 ICMPv4 和 ICMPv6 Echo。公网 ping 收到匹配的真实响应后才回复。走 Go 路径时，宿主机的 `net.ipv4.ping_group_range` 需包含进程所属的组，否则启动会报错。可用 `sysctl net.ipv4.ping_group_range` 和 `id -G` 检查。程序不会修改宿主机 sysctl。
 - 将 `proxy.enabled` 设为 true 后，节点的两个 Tailnet 地址共用 `proxy.listen` 指定的端口（格式为 `:1080`）。支持 HTTP、CONNECT、SOCKS5 CONNECT 和 UDP ASSOCIATE。代理按节点监听端口检查 Tailnet ACL，能访问端口的设备可以通过代理访问允许的公网目标。请限制端口访问权限。无需代理密码，不支持 `speed` 凭据。UDP 关联超时使用 `proxy.udp_idle_timeout`。

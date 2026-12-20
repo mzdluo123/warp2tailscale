@@ -123,6 +123,16 @@ func run(parent context.Context, cfg Config) error {
 	resolver := exit.NewResolver(exit.DialDirectTCP, cfg.DNS, cfg.CacheEntries)
 	defer resolver.Close()
 	n := &node{probe: make(chan struct{}, 1), cfg: cfg, resolver: resolver, udp: make(map[tuple]*association), idle: cfg.Idle, ctx: ctx, fail: fail, dev: dev, public: id.Persist.PublicNodeKey()}
+	// Drop QUIC in the kernel so UDP/443 can stay on the NAT path; without
+	// eBPF the datagram reader checks it.
+	n.quic = "off"
+	if cfg.BlockQUIC && !cfg.DNSOnly {
+		n.quic = "eBPF"
+		if err := dev.attachQUICFilter(); err != nil {
+			n.quic = "userspace"
+			log.Printf("QUIC filter: eBPF tc unavailable, checking UDP/443 in userspace: %v", err)
+		}
+	}
 	if cfg.NAT {
 		if err := n.setupNAT(); err != nil {
 			return fmt.Errorf("kernel.nat: %w", err)

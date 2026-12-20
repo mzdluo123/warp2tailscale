@@ -28,7 +28,7 @@ func (n *node) startDatagrams() error {
 			continue
 		}
 		nat := n.nat != nil && (!v6 || n.nat.six)
-		if nat && (!n.cfg.BlockQUIC || n.cfg.DNSOnly) {
+		if nat && n.quic != "userspace" {
 			continue
 		}
 		addr := netip.IPv4Unspecified()

@@ -101,6 +101,8 @@ type node struct {
 	latest   *netmap.NetworkMap
 	// brutalWarned limits the brutal fallback warning to one log line.
 	brutalWarned atomic.Bool
+	// quic is where UDP/443 QUIC is dropped: eBPF, userspace or off.
+	quic string
 }
 
 func buildSnapshot(nm *netmap.NetworkMap, now time.Time) (*snapshot, string, error) {

@@ -184,7 +184,7 @@ func (n *node) startDiscovery(cl endpointPublisher, dk key.DiscoPrivate) error {
 	if n.cfg.Port != 0 {
 		interval = 0
 	}
-	log.Printf("kernel exit endpoint=%s cc=%s endpoints=%v discovery=%s rotation=%s", eps[0].Addr, n.cfg.CC, eps, d.sockets[0].filter, interval)
+	log.Printf("kernel exit endpoint=%s cc=%s endpoints=%v discovery=%s quic=%s rotation=%s", eps[0].Addr, n.cfg.CC, eps, d.sockets[0].filter, n.quic, interval)
 	go n.maintainDiscovery(cl, d, local, interval)
 	return nil
 }

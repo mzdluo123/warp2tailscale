@@ -356,8 +356,13 @@ func TestNATPolicy(t *testing.T) {
 }
 
 func TestNATPreRouting(t *testing.T) {
-	n := &node{dev: &device{v6: true}, cfg: Config{BlockQUIC: true}}
+	n := &node{dev: &device{v6: true}, cfg: Config{BlockQUIC: true}, quic: "userspace"}
 	if rules := n.natSetupRules(false); !strings.Contains(rules, "udp dport 443 tproxy") || !strings.Contains(rules, "tproxy ip6") || strings.Contains(rules, "echo-request accept") {
+		t.Fatal(rules)
+	}
+	// With the eBPF filter, UDP/443 stays on the NAT path.
+	n.quic = "eBPF"
+	if rules := n.natSetupRules(false); strings.Contains(rules, "udp dport 443") {
 		t.Fatal(rules)
 	}
 	n.cfg.DNSOnly = true

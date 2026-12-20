@@ -19,13 +19,16 @@ import (
 	"tailscale.com/types/netmap"
 )
 
-// Only the private namespace enables forwarding. The host must already
-// permit it. Never flush another application's firewall or change its sysctls.
+// Never flush another application's firewall. Host forwarding that was off
+// is turned on for the NAT link only and restored on exit (restore).
 type natLink struct {
 	name  string
 	six   bool
 	rules string
 	epoch uint32
+	// restore holds host sysctls (relative to /proc/sys/net) and the values
+	// to write back, in order.
+	restore [][2]string
 }
 
 func (l *natLink) close() {
@@ -35,22 +38,67 @@ func (l *natLink) close() {
 	if _, err := net.InterfaceByName(l.name); err == nil {
 		_, _ = command(ctx, "", "ip", "link", "del", l.name)
 	}
+	// Turn forwarding off before the guard rules disappear.
+	for i := len(l.restore) - 1; i >= 0; i-- {
+		if err := writeNetSysctl(l.restore[i][0], l.restore[i][1]); err != nil {
+			log.Printf("NAT cleanup: %v", err)
+		}
+	}
 	if _, err := command(ctx, "", "nft", "delete", "table", "inet", l.name); err != nil {
 		log.Printf("NAT cleanup: %v", err)
 	}
 }
 
+func readNetSysctl(path string) string {
+	b, _ := os.ReadFile("/proc/sys/net/" + path)
+	return strings.TrimSpace(string(b))
+}
+
+func writeNetSysctl(path, value string) error {
+	if err := os.WriteFile("/proc/sys/net/"+path, []byte(value), 0); err != nil {
+		return fmt.Errorf("sysctl net/%s=%s: %w", path, value, err)
+	}
+	return nil
+}
+
+// enableForwarding turns on the host forwarding the caller found off and
+// records how to undo it. IPv6 forwarding makes interfaces ignore router
+// advertisements, so interfaces that accept them switch to accept_ra=2 first.
+func (l *natLink) enableForwarding(four, six bool) error {
+	set := func(path, value string) error {
+		old := readNetSysctl(path)
+		if err := writeNetSysctl(path, value); err != nil {
+			return err
+		}
+		l.restore = append(l.restore, [2]string{path, old})
+		return nil
+	}
+	if four {
+		if err := set("ipv4/ip_forward", "1"); err != nil {
+			return err
+		}
+	}
+	if !six {
+		return nil
+	}
+	dirs, err := os.ReadDir("/proc/sys/net/ipv6/conf")
+	if err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		if p := "ipv6/conf/" + d.Name() + "/accept_ra"; d.Name() != "all" && d.Name() != l.name && readNetSysctl(p) == "1" {
+			if err := set(p, "2"); err != nil {
+				return err
+			}
+		}
+	}
+	return set("ipv6/conf/all/forwarding", "1")
+}
+
 func (n *node) setupNAT() error {
-	enabled := func(path string) bool {
-		b, _ := os.ReadFile("/proc/sys/net/" + path)
-		return strings.TrimSpace(string(b)) == "1"
-	}
-	if !enabled("ipv4/ip_forward") {
-		return fmt.Errorf("kernel.nat requires host net.ipv4.ip_forward=1")
-	}
 	var id [6]byte
 	rand.Read(id[:])
-	l := &natLink{name: fmt.Sprintf("w2%x", id), six: n.dev.v6 && enabled("ipv6/conf/all/forwarding")}
+	l := &natLink{name: fmt.Sprintf("w2%x", id), six: n.dev.v6}
 	// A random point-to-point link, with only connected routes on the host.
 	v4 := netip.AddrFrom4([4]byte{169, 254, 1 + id[0]%100, id[1]&252 | 1})
 	v6 := netip.MustParseAddr(fmt.Sprintf("fd%02x:%x:%x:%x::1", id[0], id[1:3], id[3:5], id[5]))
@@ -67,6 +115,22 @@ func (n *node) setupNAT() error {
 	if _, err = command(ctx, "", "ip", "link", "add", l.name, "type", "veth", "peer", "name", "uplink", "netns", n.dev.path); err != nil {
 		return err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			l.close()
+		}
+	}()
+	// Forwarding this program turns on carries only the NAT link's traffic;
+	// the guard is in place before forwarding starts.
+	four := readNetSysctl("ipv4/ip_forward") != "1"
+	six := l.six && readNetSysctl("ipv6/conf/all/forwarding") != "1"
+	var guard string
+	for family, on := range map[string]bool{"ipv4": four, "ipv6": six} {
+		if on {
+			guard += fmt.Sprintf("  meta nfproto %s iifname != \"%s\" oifname != \"%s\" drop\n", family, l.name, l.name)
+		}
+	}
 	// Host-side packets may never terminate on a host service, even when a
 	// public address belongs to the host. Permit only neighbor discovery.
 	host := fmt.Sprintf(`create table inet %[1]s
@@ -78,7 +142,7 @@ table inet %[1]s {
  }
  chain forward {
   type filter hook forward priority -10; policy accept;
-  iifname "%[1]s" ct status dnat drop
+%[2]s  iifname "%[1]s" ct status dnat drop
   oifname "%[1]s" ct state != { established, related } drop
  }
  chain post {
@@ -86,17 +150,13 @@ table inet %[1]s {
   iifname "%[1]s" masquerade
  }
 }
-`, l.name)
+`, l.name, guard)
 	if _, err = command(ctx, host, "nft", "-f", "-"); err != nil {
-		_, _ = command(context.Background(), "", "ip", "link", "del", l.name)
 		return err
 	}
-	ok := false
-	defer func() {
-		if !ok {
-			l.close()
-		}
-	}()
+	if err = l.enableForwarding(four, six); err != nil {
+		return fmt.Errorf("host forwarding: %w", err)
+	}
 	hostCmds := []string{"addr add " + v4.String() + "/30 dev " + l.name, "link set " + l.name + " up"}
 	inner := []string{"addr add " + v4.Next().String() + "/30 dev uplink", "link set uplink up", "route add default via " + v4.String()}
 	if l.six {
@@ -139,13 +199,13 @@ table inet %[1]s {
 	}
 	n.nat = l
 	ok = true
-	log.Printf("kernel NAT link=%s IPv4=true IPv6=%t", l.name, l.six)
+	log.Printf("kernel NAT link=%s IPv4=true IPv6=%t host forwarding enabled IPv4=%t IPv6=%t", l.name, l.six, four, six)
 	return nil
 }
 
 func (n *node) natSetupRules(six bool) string {
-	// Local UDP is for authorized SOCKS associations. Keep the existing
-	// application-level QUIC parser on port 443 when that policy is enabled.
+	// Local UDP is for authorized SOCKS associations. UDP/443 goes to the
+	// userspace QUIC check only when the eBPF filter could not be attached.
 	rules := `flush chain inet w2 pre
 add chain inet w2 localping
 add chain inet w2 outbound
@@ -159,7 +219,7 @@ add rule inet w2 pre iifname "wg0" udp dport 0 drop
 	if n.cfg.DNSOnly {
 		rules += `add rule inet w2 pre iifname "wg0" udp dport != 53 drop
 `
-	} else if n.cfg.BlockQUIC {
+	} else if n.quic == "userspace" {
 		rules += `add rule inet w2 pre iifname "wg0" udp dport 443 tproxy to :15002 meta mark set 1 accept
 `
 	}

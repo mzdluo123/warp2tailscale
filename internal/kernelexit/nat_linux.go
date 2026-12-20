@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/Diniboy1123/usque/bridge/destination"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	"tailscale.com/atomicfile"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/netmap"
@@ -36,6 +38,10 @@ type natLink struct {
 	changes []sysctlChange
 	applied int
 	record  string
+	// filter is the public interface index carrying w2_fc_in; fc owns
+	// the full-cone maps.
+	filter int
+	fc     *fullCone
 }
 
 // sysctlChange is a host sysctl relative to /proc/sys/net.
@@ -45,6 +51,7 @@ type sysctlChange struct{ Path, Old, New string }
 type natRecord struct {
 	Link    string
 	Sysctls []sysctlChange
+	Filter  int `json:",omitempty"`
 }
 
 // sysctlRoot is a variable for tests.
@@ -53,6 +60,12 @@ var sysctlRoot = "/proc/sys/net/"
 func (l *natLink) close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if l.filter > 0 {
+		if err := netlink.FilterDel(fcInFilter(l.filter, 0)); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENODEV) {
+			log.Printf("NAT cleanup: full cone filter: %v", err)
+		}
+	}
+	l.fc.close()
 	// Closing the private network namespace also destroys both veth ends.
 	if _, err := net.InterfaceByName(l.name); err == nil {
 		_, _ = command(ctx, "", "ip", "link", "del", l.name)
@@ -102,7 +115,7 @@ func recoverNAT(path string) {
 		os.Remove(path)
 		return
 	}
-	l := &natLink{name: r.Link, changes: r.Sysctls, applied: len(r.Sysctls), record: path}
+	l := &natLink{name: r.Link, changes: r.Sysctls, applied: len(r.Sysctls), record: path, filter: r.Filter}
 	l.close()
 	log.Printf("cleaned up NAT state of a previous run: link=%s sysctls=%d", r.Link, len(r.Sysctls))
 }
@@ -146,7 +159,7 @@ func forwardingPlan(four, six bool, link string) ([]sysctlChange, error) {
 
 // writeRecord saves the link name and planned sysctls before any host change.
 func (l *natLink) writeRecord(path string) error {
-	data, err := json.Marshal(natRecord{Link: l.name, Sysctls: l.changes})
+	data, err := json.Marshal(natRecord{Link: l.name, Sysctls: l.changes, Filter: l.filter})
 	if err != nil {
 		return err
 	}
@@ -158,13 +171,27 @@ func (l *natLink) writeRecord(path string) error {
 }
 
 func (l *natLink) enableForwarding() error {
-	for _, c := range l.changes {
+	for i, c := range l.changes {
 		if err := writeNetSysctl(c.Path, c.New); err != nil {
 			return err
 		}
 		l.applied++
+		// The kernel normalizes lists such as reserved ports; cleanup
+		// compares against what it reports.
+		l.changes[i].New = readNetSysctl(c.Path)
 	}
 	return nil
+}
+
+// reservePorts keeps host ephemeral ports out of the full-cone range.
+func reservePorts(lo, hi uint16) sysctlChange {
+	const path = "ipv4/ip_local_reserved_ports"
+	old := readNetSysctl(path)
+	ports := fmt.Sprintf("%d-%d", lo, hi)
+	if old != "" {
+		ports = old + "," + ports
+	}
+	return sysctlChange{path, old, ports}
 }
 
 func (n *node) setupNAT() error {
@@ -189,6 +216,9 @@ func (n *node) setupNAT() error {
 	six := l.six && readNetSysctl("ipv6/conf/all/forwarding") != "1"
 	if l.changes, err = forwardingPlan(four, six, l.name); err != nil {
 		return fmt.Errorf("host forwarding: %w", err)
+	}
+	if n.cfg.FullCone {
+		l.changes = append(l.changes, reservePorts(n.cfg.FullConePorts[0], n.cfg.FullConePorts[1]))
 	}
 	if err = l.writeRecord(natRecordPath(n.cfg.State)); err != nil {
 		return fmt.Errorf("NAT record: %w", err)
@@ -252,6 +282,11 @@ table inet %[1]s {
 	if err = run(hostCmds); err != nil {
 		return err
 	}
+	if n.cfg.FullCone {
+		if l.fc, err = n.setupFullCone(l); err != nil {
+			return fmt.Errorf("full cone NAT: %w", err)
+		}
+	}
 	err = n.dev.inside(func() error {
 		settings := []string{"-qw", "net.ipv4.ip_forward=1"}
 		if l.six {
@@ -269,7 +304,7 @@ table inet %[1]s {
 		if e := run(inner); e != nil {
 			return e
 		}
-		_, e := command(ctx, n.natSetupRules(l.six), "nft", "-f", "-")
+		_, e := command(ctx, n.natSetupRules(l), "nft", "-f", "-")
 		return e
 	})
 	if err != nil {
@@ -281,7 +316,8 @@ table inet %[1]s {
 	return nil
 }
 
-func (n *node) natSetupRules(six bool) string {
+func (n *node) natSetupRules(l *natLink) string {
+	six := l.six
 	// Local UDP is for authorized SOCKS associations. UDP/443 goes to the
 	// userspace QUIC check only when the eBPF filter could not be attached.
 	rules := `flush chain inet w2 pre
@@ -336,16 +372,58 @@ add rule inet w2 forward iifname "uplink" oifname "wg0" ct direction reply ct st
 			deny6 = append(deny6, p.String())
 		}
 	}
-	return rules + fmt.Sprintf(`add rule inet w2 outbound ip daddr { %s } drop
-add rule inet w2 outbound ip6 daddr != 2000::/3 drop
-add rule inet w2 outbound ip6 daddr { %s } drop
-add rule inet w2 outbound jump acl
-`, strings.Join(deny4, ", "), strings.Join(deny6, ", "))
+	deny := func(chain string) string {
+		return fmt.Sprintf(`add rule inet w2 %[1]s ip daddr { %[2]s } drop
+add rule inet w2 %[1]s ip6 daddr != 2000::/3 drop
+add rule inet w2 %[1]s ip6 daddr { %[3]s } drop
+`, chain, strings.Join(deny4, ", "), strings.Join(deny6, ", "))
+	}
+	rules += deny("outbound") + "add rule inet w2 outbound jump acl\n"
+	if fc := l.fc.params(); fc.v4() || fc.v6() {
+		rules += fullConeRules(fc, n.quic == "userspace") + deny("udpout")
+		if fc.v4() {
+			rules += fmt.Sprintf("add rule inet w2 udpout ip daddr %s drop\n", netip.AddrFrom4(fc.pub4))
+		}
+		if fc.v6() {
+			rules += fmt.Sprintf("add rule inet w2 udpout ip6 daddr %s drop\n", netip.AddrFrom16(fc.pub6))
+		}
+		rules += "add rule inet w2 udpout jump udpacl\n"
+	}
+	return rules
+}
+
+// fullConeRules exempts device UDP of the full-cone families from
+// conntrack; w2_fc_out translates it on the uplink. Stateless grants in
+// udpacl replace the conntrack-based acl for these datagrams.
+func fullConeRules(fc *fcParams, quic bool) string {
+	rules := `add chain inet w2 raw { type filter hook prerouting priority raw; policy accept; }
+add chain inet w2 udpout
+add chain inet w2 udpacl
+add rule inet w2 raw iifname "wg0" meta l4proto udp fib daddr type local return
+`
+	if quic {
+		rules += `add rule inet w2 raw iifname "wg0" udp dport 443 return
+`
+	}
+	if fc.v4() {
+		rules += `add rule inet w2 raw iifname "wg0" ip saddr 100.64.0.0/10 meta l4proto udp notrack
+add rule inet w2 raw iifname "uplink" ip daddr 100.64.0.0/10 meta l4proto udp notrack
+`
+	}
+	if fc.v6() {
+		rules += `add rule inet w2 raw iifname "wg0" ip6 saddr fd7a:115c:a1e0::/48 meta l4proto udp notrack
+add rule inet w2 raw iifname "uplink" ip6 daddr fd7a:115c:a1e0::/48 meta l4proto udp notrack
+`
+	}
+	// Endpoint-independent filtering: any remote may reach a mapping.
+	return rules + `add rule inet w2 forward iifname "wg0" oifname "uplink" meta l4proto udp ct state untracked jump udpout
+add rule inet w2 forward iifname "uplink" oifname "wg0" meta l4proto udp ct state untracked accept
+`
 }
 
 // Match the original flow in both directions. The peer list is already
 // restricted to approved host prefixes. No implicit accept for established UDP.
-func natGrants(nm *netmap.NetworkMap, s *snapshot) string {
+func natGrants(nm *netmap.NetworkMap, s *snapshot, fc *fcParams) string {
 	var lines []string
 	for dst := range s.local {
 		family, proto := "ip", ipproto.ICMPv4
@@ -389,6 +467,9 @@ func natGrants(nm *netmap.NetworkMap, s *snapshot) string {
 					ports += fmt.Sprintf("-%d", d.Ports.Last)
 				}
 				lines = append(lines, match+" meta l4proto udp ct original proto-dst "+ports+" counter accept\n")
+				if family == "ip" && fc.v4() || family == "ip6" && fc.v6() {
+					lines = append(lines, fmt.Sprintf("add rule inet w2 udpacl %[1]s saddr { %[2]s } %[1]s daddr %[3]s udp dport %[4]s counter accept\n", family, strings.Join(src, ", "), d.Net.Masked(), ports))
+				}
 			}
 		}
 	}

@@ -11,6 +11,9 @@ kernel:
   cc: bbr  # bbr / cubic / brutal (tcp-brutal v2 module, rate from congestion.brutal)
   sockmap: false  # eBPF TCP redirects, requires BPF privileges
   nat: false  # adds host veth + nftables rules, requires host forwarding
+  fullcone: false  # eBPF full-cone UDP NAT on the host's public address (requires nat)
+  fullcone_ports: 40000-49999  # external UDP ports, reserved from host ephemeral use
+  fullcone_timeout: 5m  # idle mapping lifetime
   state_file: ./state/kernel.json
   control: https://controlplane.tailscale.com
 egress:

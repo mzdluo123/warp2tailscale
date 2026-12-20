@@ -386,7 +386,7 @@ func TestNATPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return natGrants(nm, s)
+		return natGrants(nm, s, nil)
 	}
 	if r := rules(); strings.Contains(r, "l4proto udp") || !strings.Contains(r, "l4proto icmp ") {
 		t.Fatalf("TCP grant should allow only ping in this chain: %q", r)
@@ -397,6 +397,11 @@ func TestNATPolicy(t *testing.T) {
 	if r := rules(); !strings.Contains(r, "ct original ip saddr { 100.64.0.2 } ct original ip daddr 11.0.0.0/8 meta l4proto udp ct original proto-dst 53-54 ") {
 		t.Fatalf("lost grant constraints: %q", r)
 	}
+	s, _, _ := buildSnapshot(nm, time.Now())
+	fc := &fcParams{pub4: [4]byte{203, 0, 113, 5}}
+	if r := natGrants(nm, s, fc); !strings.Contains(r, "udpacl ip saddr { 100.64.0.2 } ip daddr 11.0.0.0/8 udp dport 53-54 counter accept") {
+		t.Fatalf("missing stateless full-cone grant: %q", r)
+	}
 	nm.PacketFilter = nil
 	if r := rules(); r != "" {
 		t.Fatalf("retained grant: %q", r)
@@ -405,16 +410,16 @@ func TestNATPolicy(t *testing.T) {
 
 func TestNATPreRouting(t *testing.T) {
 	n := &node{dev: &device{v6: true}, cfg: Config{BlockQUIC: true}, quic: "userspace"}
-	if rules := n.natSetupRules(false); !strings.Contains(rules, "udp dport 443 tproxy") || !strings.Contains(rules, "tproxy ip6") || strings.Contains(rules, "echo-request accept") {
+	if rules := n.natSetupRules(&natLink{}); !strings.Contains(rules, "udp dport 443 tproxy") || !strings.Contains(rules, "tproxy ip6") || strings.Contains(rules, "echo-request accept") {
 		t.Fatal(rules)
 	}
 	// With the eBPF filter, UDP/443 stays on the NAT path.
 	n.quic = "eBPF"
-	if rules := n.natSetupRules(false); strings.Contains(rules, "udp dport 443") {
+	if rules := n.natSetupRules(&natLink{}); strings.Contains(rules, "udp dport 443") {
 		t.Fatal(rules)
 	}
 	n.cfg.DNSOnly = true
-	if rules := n.natSetupRules(true); !strings.Contains(rules, "udp dport != 53 drop") || strings.Contains(rules, ":15002") {
+	if rules := n.natSetupRules(&natLink{six: true}); !strings.Contains(rules, "udp dport != 53 drop") || strings.Contains(rules, ":15002") {
 		t.Fatal(rules)
 	}
 }

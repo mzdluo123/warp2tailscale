@@ -18,13 +18,20 @@ type Config struct {
 	PortRotation time.Duration
 	HolePunch    bool
 	Sockmap, NAT bool
-	Endpoint     string
-	Hostname     string
-	Port         uint16
-	State        string
-	Control      string
-	Idle         time.Duration
-	CC           string
+	// FullCone translates UDP from devices with eBPF instead of the two
+	// masquerades: endpoint-independent mapping and filtering on the host's
+	// public address, external ports in FullConePorts, idle mappings expire
+	// after FullConeTimeout. Requires NAT.
+	FullCone        bool
+	FullConePorts   [2]uint16
+	FullConeTimeout time.Duration
+	Endpoint        string
+	Hostname        string
+	Port            uint16
+	State           string
+	Control         string
+	Idle            time.Duration
+	CC              string
 	// BrutalRate (bytes/s) and BrutalGain (tenths) apply per device when CC
 	// is brutal; all flows of one device share the rate.
 	BrutalRate               uint64
@@ -49,6 +56,17 @@ func (c Config) Validate() error {
 	}
 	if c.ProxyPort == peerAPIPort || c.ProxyIdle < 0 {
 		return errors.New("invalid proxy settings or reserved PeerAPI port")
+	}
+	if c.FullCone {
+		if !c.NAT {
+			return errors.New("kernel.fullcone requires kernel.nat")
+		}
+		if p := c.FullConePorts; p[0] < 1024 || p[1] < p[0] {
+			return errors.New("kernel.fullcone_ports must be a range like 40000-49999 above 1023")
+		}
+		if c.FullConeTimeout < 30*time.Second {
+			return errors.New("kernel.fullcone_timeout must be at least 30s")
+		}
 	}
 	switch c.CC {
 	case "bbr", "cubic":

@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -38,14 +39,17 @@ const (
 type config struct {
 	Mode   string
 	Kernel struct {
-		PortRotation time.Duration `yaml:"port_rotation"`
-		HolePunch    bool          `yaml:"hole_punch"`
-		Sockmap      bool
-		NAT          bool
-		Endpoint     string
-		CC           string
-		StateFile    string `yaml:"state_file"`
-		Control      string
+		PortRotation    time.Duration `yaml:"port_rotation"`
+		HolePunch       bool          `yaml:"hole_punch"`
+		Sockmap         bool
+		NAT             bool
+		FullCone        bool          `yaml:"fullcone"`
+		FullConePorts   string        `yaml:"fullcone_ports"`
+		FullConeTimeout time.Duration `yaml:"fullcone_timeout"`
+		Endpoint        string
+		CC              string
+		StateFile       string `yaml:"state_file"`
+		Control         string
 	}
 	Tailscale struct {
 		Hostname string
@@ -194,10 +198,19 @@ func (cfg config) kernelConfig() kernelexit.Config {
 	if b.Gain != nil {
 		gain = uint32(math.Round(*b.Gain * 10))
 	}
+	// An invalid range leaves zeros for Validate to reject.
+	var ports [2]uint16
+	lo, hi, found := strings.Cut(cmp.Or(cfg.Kernel.FullConePorts, "40000-49999"), "-")
+	if a, e1 := strconv.ParseUint(lo, 10, 16); e1 == nil && found {
+		if z, e2 := strconv.ParseUint(hi, 10, 16); e2 == nil {
+			ports = [2]uint16{uint16(a), uint16(z)}
+		}
+	}
 	return kernelexit.Config{
 		BrutalRate: uint64(math.Round(cmp.Or(b.Target, b.ClientDownload) * 125000)), BrutalGain: gain,
 		PortRotation: cfg.Kernel.PortRotation, HolePunch: cfg.Kernel.HolePunch,
 		Sockmap: cfg.Kernel.Sockmap, NAT: cfg.Kernel.NAT,
+		FullCone: cfg.Kernel.FullCone, FullConePorts: ports, FullConeTimeout: cmp.Or(cfg.Kernel.FullConeTimeout, 5*time.Minute),
 		DNS: dns, CacheEntries: cfg.DNS.CacheEntries,
 		DNSOnly: cfg.Policy.UDP == "dns-only", BlockQUIC: cfg.Policy.BlockQUIC443, ICMP: cfg.Policy.ICMP,
 		ProxyPort: uint16(port), ProxyIdle: cfg.Proxy.UDPIdleTimeout, Quiet: cfg.Logging.QuietFlows,

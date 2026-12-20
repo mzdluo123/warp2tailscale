@@ -247,16 +247,23 @@ func (n *node) applyLocked(nm *netmap.NetworkMap, now time.Time) {
 	var grants string
 	var changed bool
 	if n.nat != nil {
-		grants = natGrants(nm, s)
+		grants = natGrants(nm, s, n.nat.fc.params())
 		changed = grants != n.nat.rules || old == nil || !maps.Equal(old.peers, s.peers)
 		if changed {
 			// Block forwarding during a peer or grant transition.
 			if err := n.dev.inside(func() error {
-				_, e := command(n.ctx, "flush chain inet w2 acl\nflush chain inet w2 localping\n", "nft", "-f", "-")
+				flush := "flush chain inet w2 acl\nflush chain inet w2 localping\n"
+				if n.nat.fc != nil {
+					flush += "flush chain inet w2 udpacl\n"
+				}
+				_, e := command(n.ctx, flush, "nft", "-f", "-")
 				return e
 			}); err != nil {
 				n.fail(err)
 				return
+			}
+			if n.nat.fc != nil {
+				n.nat.fc.purge(s.peers)
 			}
 		}
 	}

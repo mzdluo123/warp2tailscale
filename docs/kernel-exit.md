@@ -90,6 +90,9 @@ policy:
 
 - 创建随机命名的 `w2` 前缀 veth、IPv4 链路本地 /30 和可选 IPv6 ULA /126 直连路由，以及同名宿主机 nftables 表。私有命名空间和宿主机分别做一次 masquerade。宿主机默认路由保持原样。正常退出清理接口和表，强制终止后残留的表在下次启动时删除。
 - 只放行已授权设备和公网目的地。UDP 按控制面地址、协议和端口匹配，ping 遵循 Tailscale 的目标地址授权。授权变更时暂停转发并替换规则，回包也要符合当前授权。内核会话寿命与容量取决于两个命名空间的 conntrack 设置。
+- `kernel.fullcone: true`（需 `kernel.nat`）时，设备 UDP 不再经两次 masquerade，改由 eBPF tc 程序做一层全锥形 NAT（RFC 4787 端点无关映射和过滤）：命名空间 uplink 出口把源地址改为宿主机公网地址和 `kernel.fullcone_ports`（默认 40000-49999）中的外部端口，宿主机 veth 入口直接从公网接口发出；公网接口入口把发往映射端口的任意来源 UDP 改回设备地址并送入命名空间。同一设备地址和端口对所有目的地使用同一外部端口，设备端口落在范围内且空闲时保持不变。映射双向空闲 `kernel.fullcone_timeout`（默认 5m，至少 30s）后回收，设备离开 Tailnet 时立即回收。这些 UDP 不经 conntrack，出站按控制面授权无状态匹配，入站不做过滤：任何远端都能向已建立的映射发包，按需开启。
+  - 公网地址和接口取自到 1.1.1.1 与 2606:4700:4700::1111 的路由；IPv6 仅在同一接口有全局地址时启用。端口范围写入 `ip_local_reserved_ports`，启动时已被宿主机 UDP socket 占用的端口不分配，之后显式绑定该范围的宿主机服务不受保护。公网接口上的 tc 过滤器写入 `<state_file>.nat`，崩溃后下次启动删除。显式启用后初始化失败会退出。
+  - 不支持：IPv4 分片和带 IPv6 扩展头的设备 UDP（丢弃）、发往本机公网地址的回环；范围用尽时新映射丢包。TCP、ping 及其他 UDP（如 QUIC 拦截转交 Go 的 UDP/443）仍走原路径。
 - `policy.block_quic_443: true` 时，wg0 入口的 eBPF tc 程序丢弃发往 UDP/443 的 QUIC v1/v2 Initial、0-RTT 和 Handshake 包，判定与用户态一致，其余 UDP/443 留在 NAT 路径。启动日志 `quic=eBPF` 表示已加载；内核不支持时显示 `quic=userspace`，UDP/443 改由 Go 检查。IPv4 分片和带扩展头的 IPv6 包不检查，直接放行。`policy.udp: dns-only` 始终限制为目的端口 53。
 
 ## UDP、DNS、ping 与代理

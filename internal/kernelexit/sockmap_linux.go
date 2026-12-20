@@ -4,26 +4,45 @@ package kernelexit
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
 	"golang.org/x/sys/unix"
 )
+
+// The kernel bounds neither the queue between an SK_SKB redirect and the
+// destination TCP write queue nor the source receive window: the redirect
+// consumes source data at once. A fast source and a slow destination then
+// hold kernel memory without limit. Every backlogLimit redirected bytes the
+// verdict reports the direction, which falls back to splice once more than
+// backlogLimit is queued. A direction thus holds at most about twice that.
+const backlogShift = 20
+
+const backlogLimit = 1 << backlogShift
 
 // Separate maps let us publish both destinations before enabling redirects.
 // Socket cookies distinguish identical tuples even across network namespaces.
 type socketRelay struct {
 	mu                       sync.RWMutex
 	sources, targets, counts *ebpf.Map
+	events                   *ebpf.Map
+	reports                  *ringbuf.Reader
+	reader                   sync.WaitGroup
+	flows                    sync.Map // source cookie → *direction
 	first, fallback          sync.Once
-	kickFailed               sync.Once
+	kickFailed, overflow     sync.Once
 }
 
 func newSocketRelay() (*socketRelay, error) {
@@ -45,6 +64,14 @@ func newSocketRelay() (*socketRelay, error) {
 		s.targets.Close()
 		return nil, err
 	}
+	// A lost report only defers the check to the next boundary.
+	s.events, err = ebpf.NewMap(&ebpf.MapSpec{Name: "w2_backlog", Type: ebpf.RingBuf, MaxEntries: 64 << 10})
+	if err != nil {
+		s.sources.Close()
+		s.targets.Close()
+		s.counts.Close()
+		return nil, err
+	}
 	// Consume each available chunk as a stream message. A verdict-only
 	// socket wakes the userspace reader even after successful redirects.
 	parser, err := ebpf.NewProgram(&ebpf.ProgramSpec{
@@ -59,7 +86,10 @@ func newSocketRelay() (*socketRelay, error) {
 		s.close()
 		return nil, fmt.Errorf("attach SK_SKB parser: %+v", err)
 	}
-	// Keep empty FINs local. Count the data queued for asynchronous egress.
+	// Keep empty FINs local. Count the data queued for asynchronous egress
+	// and report the source cookie whenever the count crosses a multiple of
+	// backlogLimit. The parser serializes one socket's messages, so the sum
+	// read back belongs to this message.
 	// sk_redirect_hash(skb, targets, &get_socket_cookie(skb), 0)
 	p, err := ebpf.NewProgram(&ebpf.ProgramSpec{Name: "w2_redirect", License: "GPL", Type: ebpf.SkSKB, AttachType: ebpf.AttachSkSKBStreamVerdict, Instructions: asm.Instructions{
 		asm.Mov.Reg(asm.R6, asm.R1),
@@ -73,7 +103,19 @@ func newSocketRelay() (*socketRelay, error) {
 		asm.FnMapLookupElem.Call(),
 		asm.JEq.Imm(asm.R0, 0, "pass"),
 		asm.StoreXAdd(asm.R0, asm.R7, asm.DWord),
-		asm.Mov.Reg(asm.R1, asm.R6),
+		asm.LoadMem(asm.R8, asm.R0, 0, asm.DWord),
+		asm.Mov.Reg(asm.R9, asm.R8),
+		asm.Sub.Reg(asm.R9, asm.R7),
+		asm.RSh.Imm(asm.R8, backlogShift),
+		asm.RSh.Imm(asm.R9, backlogShift),
+		asm.JEq.Reg(asm.R8, asm.R9, "redirect"),
+		asm.LoadMapPtr(asm.R1, s.events.FD()),
+		asm.Mov.Reg(asm.R2, asm.RFP),
+		asm.Add.Imm(asm.R2, -8),
+		asm.Mov.Imm(asm.R3, 8),
+		asm.Mov.Imm(asm.R4, 0),
+		asm.FnRingbufOutput.Call(),
+		asm.Mov.Reg(asm.R1, asm.R6).WithSymbol("redirect"),
 		asm.LoadMapPtr(asm.R2, s.targets.FD()),
 		asm.Mov.Reg(asm.R3, asm.RFP),
 		asm.Add.Imm(asm.R3, -8),
@@ -91,15 +133,165 @@ func newSocketRelay() (*socketRelay, error) {
 		s.close()
 		return nil, fmt.Errorf("attach SK_SKB: %+v", err)
 	}
+	if s.reports, err = ringbuf.NewReader(s.events); err != nil {
+		s.close()
+		return nil, fmt.Errorf("backlog reports: %w", err)
+	}
+	s.reader.Add(1)
+	go s.readReports()
 	return s, nil
 }
 
 func (s *socketRelay) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.reports != nil {
+		s.reports.Close()
+		s.reader.Wait()
+	}
 	s.sources.Close()
 	s.targets.Close()
 	s.counts.Close()
+	s.events.Close()
+}
+
+func (s *socketRelay) readReports() {
+	defer s.reader.Done()
+	var rec ringbuf.Record
+	for s.reports.ReadInto(&rec) == nil {
+		if len(rec.RawSample) < 8 {
+			continue
+		}
+		if d, ok := s.flows.Load(binary.NativeEndian.Uint64(rec.RawSample)); ok {
+			d.(*direction).check()
+		}
+	}
+}
+
+// direction is one redirected half of a socket pair.
+type direction struct {
+	relay    *socketRelay
+	src, dst *net.TCPConn
+	// cookie identifies src. base is written(dst) and taken consumed(src)
+	// at the attach.
+	cookie, base, taken uint64
+	stopped             atomic.Bool
+}
+
+// check stops the redirect when dst lags too far behind. Removing src from
+// sources stops its parser, so the rest of the stream stays in the TCP
+// receive queue and its window closes. The removal is final: the kernel
+// cannot restart a stopped parser on a live psock. Kernels that also drop
+// the verdict switch src back to plain TCP recvmsg, so the watcher's read
+// may return the first byte left in the queue. Others fail it with EAGAIN
+// until the deadline wakes it.
+func (d *direction) check() {
+	if d.stopped.Load() {
+		return
+	}
+	var queued, sent uint64
+	if d.relay.counts.Lookup(d.cookie, &queued) != nil {
+		return
+	}
+	if socketFD(d.dst, func(fd uint32) error {
+		i, e := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
+		if e == nil {
+			sent = written(i) - d.base
+		}
+		return e
+	}) != nil || sent+backlogLimit >= queued || !d.stopped.CompareAndSwap(false, true) {
+		return
+	}
+	if err := d.relay.sources.Delete(d.cookie); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		log.Printf("sockmap backlog: stop redirect: %v", err)
+		d.src.Close()
+		d.dst.Close()
+		return
+	}
+	d.relay.overflow.Do(func() { log.Printf("sockmap backlog above %d bytes, continuing with splice", backlogLimit) })
+	d.src.SetReadDeadline(time.Unix(1, 0))
+}
+
+// handOver continues a stopped direction with splice, starting with head,
+// the bytes the watcher read after the parser stopped. A parser work item
+// that held the socket lock during the removal may still redirect, or drop
+// its data if the verdict program is gone. TCP_INFO waits for that lock,
+// after which the stream may continue only if every other consumed byte
+// was redirected.
+func (d *direction) handOver(ctx context.Context, idle time.Duration, head []byte) bool {
+	taken, err := consumed(d.src)
+	if err != nil || !d.settle(ctx, idle) {
+		return false
+	}
+	var size uint64
+	if d.relay.counts.Lookup(d.cookie, &size) != nil {
+		return false
+	}
+	if taken-d.taken != size+uint64(len(head)) {
+		log.Printf("sockmap backlog: consumed %d bytes but redirected %d, resetting the connection", taken-d.taken-uint64(len(head)), size)
+		d.dst.SetLinger(0)
+		return false
+	}
+	if d.src.SetReadDeadline(time.Time{}) != nil {
+		return false
+	}
+	if _, err = d.dst.Write(head); err != nil {
+		return false
+	}
+	_, err = io.Copy(d.dst, d.src)
+	return err == nil && d.dst.CloseWrite() == nil
+}
+
+// consumed returns the payload bytes read from the receive queue of c.
+// Arrivals move both counters, so retry until none lands in between.
+func consumed(c *net.TCPConn) (n uint64, err error) {
+	err = socketFD(c, func(fd uint32) error {
+		for range 100 {
+			i, e := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
+			if e != nil {
+				return e
+			}
+			inq, e := unix.IoctlGetInt(int(fd), unix.TIOCINQ)
+			if e != nil {
+				return e
+			}
+			j, e := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
+			if e != nil {
+				return e
+			}
+			if i.Bytes_received != j.Bytes_received || i.State != j.State {
+				continue
+			}
+			// bytes_received counts a FIN, the queue length does not.
+			n = i.Bytes_received - uint64(inq)
+			switch i.State {
+			case unix.BPF_TCP_CLOSE_WAIT, unix.BPF_TCP_LAST_ACK, unix.BPF_TCP_CLOSING, unix.BPF_TCP_TIME_WAIT:
+				n--
+			}
+			return nil
+		}
+		return errors.New("receive queue kept changing")
+	})
+	return n, err
+}
+
+// settle waits until the dst write queue accounts for every byte redirected
+// from src. A redirect in flight when the parser stopped can still raise the
+// count, so repeat until a drain observes it unchanged.
+func (d *direction) settle(ctx context.Context, idle time.Duration) bool {
+	for prev := ^uint64(0); ; {
+		var size uint64
+		if d.relay.counts.Lookup(d.cookie, &size) != nil {
+			return false
+		}
+		if size == prev {
+			return true
+		}
+		if !drain(ctx, d.dst, d.base+size, idle) {
+			return false
+		}
+		prev = size
+	}
 }
 
 func socketFD(c *net.TCPConn, fn func(uint32) error) error {
@@ -158,15 +350,16 @@ func (s *socketRelay) run(ctx context.Context, a, b *net.TCPConn, idle time.Dura
 	t, ok, redirected := s.attach(a, b)
 	defer t.detach()
 	if ok {
-		s.watchSockets(ctx, a, b, idle, t.cookies, t.base)
+		watchSockets(ctx, a, b, idle, t.dirs)
 	}
 	return redirected
 }
 
-// attachment holds the map entries of one socket pair.
+// attachment holds the map entries of one socket pair. dirs[i] carries the
+// data that pair[i] receives.
 type attachment struct {
-	cookies, base [2]uint64
-	undo          []func()
+	dirs [2]*direction
+	undo []func()
 }
 
 func (t *attachment) detach() {
@@ -186,14 +379,19 @@ func (s *socketRelay) attach(a, b *net.TCPConn) (t *attachment, ok, redirected b
 		s.fallback.Do(func() { log.Printf("sockmap setup failed before redirect, using splice: %v", err) })
 		return t, false, false
 	}
+	var cookies, base, taken [2]uint64
 	for i, c := range pair {
-		err := socketFD(c, func(fd uint32) error {
+		var err error
+		if taken[i], err = consumed(c); err != nil {
+			return fail(err)
+		}
+		err = socketFD(c, func(fd uint32) error {
 			info, e := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
 			if e != nil {
 				return e
 			}
-			t.base[i] = written(info)
-			t.cookies[i], e = unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE)
+			base[i] = written(info)
+			cookies[i], e = unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE)
 			return e
 		})
 		if err != nil {
@@ -201,7 +399,9 @@ func (s *socketRelay) attach(a, b *net.TCPConn) (t *attachment, ok, redirected b
 		}
 	}
 	for i, c := range pair {
-		key := t.cookies[1-i]
+		key := cookies[1-i]
+		d := &direction{relay: s, src: pair[1-i], dst: c, cookie: key, base: base[i], taken: taken[1-i]}
+		t.dirs[i] = d
 		if err := s.counts.Update(key, uint64(0), ebpf.UpdateNoExist); err != nil {
 			return fail(err)
 		}
@@ -210,9 +410,11 @@ func (s *socketRelay) attach(a, b *net.TCPConn) (t *attachment, ok, redirected b
 			return fail(err)
 		}
 		t.undo = append(t.undo, func() { s.targets.Delete(key) })
+		s.flows.Store(key, d)
+		t.undo = append(t.undo, func() { s.flows.Delete(key) })
 	}
 	for i, c := range pair {
-		if err := socketFD(c, func(fd uint32) error { return s.sources.Update(t.cookies[i], fd, ebpf.UpdateNoExist) }); err != nil {
+		if err := socketFD(c, func(fd uint32) error { return s.sources.Update(cookies[i], fd, ebpf.UpdateNoExist) }); err != nil {
 			if i == 0 {
 				return fail(err)
 			}
@@ -220,7 +422,7 @@ func (s *socketRelay) attach(a, b *net.TCPConn) (t *attachment, ok, redirected b
 			log.Printf("sockmap second direction: %v", err)
 			return t, false, true
 		}
-		cookie := t.cookies[i]
+		cookie := cookies[i]
 		t.undo = append(t.undo, func() { s.sources.Delete(cookie) })
 	}
 	for _, c := range pair {
@@ -244,22 +446,30 @@ func kickParser(c *net.TCPConn) error {
 }
 
 // A read waits for EOF. Payload goes to the other socket via SK_SKB.
-// Propagate each FIN independently.
-func (s *socketRelay) watchSockets(ctx context.Context, a, b *net.TCPConn, idle time.Duration, cookies, base [2]uint64) {
+// Propagate each FIN independently. A direction whose backlog check stopped
+// the redirect wakes up through the read deadline and continues with splice.
+func watchSockets(ctx context.Context, a, b *net.TCPConn, idle time.Duration, dirs [2]*direction) {
 	stop := context.AfterFunc(ctx, func() { a.Close(); b.Close() })
 	defer stop()
 	done := make(chan struct{}, 2)
-	watch := func(dst, src *net.TCPConn, i int) {
+	watch := func(d *direction) {
 		var buf [1]byte
-		var size uint64
-		if _, err := src.Read(buf[:]); err != io.EOF || s.counts.Lookup(cookies[i], &size) != nil || !drain(ctx, dst, base[1-i]+size, idle) || dst.CloseWrite() != nil {
+		n, err := d.src.Read(buf[:])
+		ok := false
+		switch {
+		case d.stopped.Load() && (err == nil || err == io.EOF || errors.Is(err, os.ErrDeadlineExceeded)):
+			ok = d.handOver(ctx, idle, buf[:n])
+		case err == io.EOF:
+			ok = d.settle(ctx, idle) && d.dst.CloseWrite() == nil
+		}
+		if !ok {
 			a.Close()
 			b.Close()
 		}
 		done <- struct{}{}
 	}
-	go watch(a, b, 1)
-	go watch(b, a, 0)
+	go watch(dirs[0])
+	go watch(dirs[1])
 	waitRelay(a, b, idle, done)
 }
 

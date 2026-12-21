@@ -4,6 +4,7 @@
 # W2_KERNEL_SMOKE=1 uses cmd/exitnode as W2_KERNEL_EXIT and tests dual-stack services instead of throughput.
 # W2_KERNEL_EXIT selects the experimental kernel binary (direct full exit only).
 # W2_KERNEL_IO_URING=true requires active io_uring splice in kernel smoke and download runs.
+# W2_KERNEL_BUFFERS=1 samples both TCP legs and pipe backlog in kernel downloads.
 # W2_BENCH_CONFIG selects a local template for congestion and TCP settings.
 # W2_EGRESS selects warp/direct. W2_BRUTAL_MBPS selects a per-peer target.
 # W2_ONE_WAY_MS and W2_LOSS_PERCENT apply to both WAN directions.
@@ -30,7 +31,7 @@ if [[ $io_uring == true && -z ${W2_KERNEL_EXIT:-} ]]; then
 fi
 if [[ ${W2_DOWNLOAD_NETNS:-} != 1 ]]; then
   exec sudo unshare --net --mount --fork --kill-child env W2_DOWNLOAD_NETNS=1 \
-    W2_KERNEL_IO_URING="$io_uring" \
+    W2_KERNEL_IO_URING="$io_uring" W2_KERNEL_BUFFERS="${W2_KERNEL_BUFFERS:-}" \
     W2_KERNEL_ROTATE="${W2_KERNEL_ROTATE:-false}" W2_KERNEL_NAT="${W2_KERNEL_NAT:-false}" \
     W2_KERNEL_SMOKE="${W2_KERNEL_SMOKE:-}" W2_KERNEL_EXIT="${W2_KERNEL_EXIT:-}" W2_BENCH_CONFIG="${W2_BENCH_CONFIG:-}" \
     W2_EGRESS="${W2_EGRESS:-warp}" W2_BRUTAL_MBPS="${W2_BRUTAL_MBPS:-}" \
@@ -332,8 +333,13 @@ print(next(ip for p in json.load(sys.stdin)["Peer"].values() for ip in p["Tailsc
     grep 'advertised exit routes' "$work/server.log"
   fi
 fi
+sampler=""
+if [[ ${W2_KERNEL_BUFFERS:-} == 1 ]]; then
+  [[ -n ${W2_KERNEL_EXIT:-} ]] || exit 2
+  sampler="$(dirname "$0")/kernel-buffers.py"
+fi
 result=0
-"${client[@]}" python3 - "${target:-${info[1]}}" "$server_pid" "$flows" "$seconds" "$target" <<'PY' || result=$?
+"${client[@]}" python3 - "${target:-${info[1]}}" "$server_pid" "$flows" "$seconds" "$target" "$sampler" <<'PY' || result=$?
 import datetime
 import http.client
 import os
@@ -344,7 +350,7 @@ import sys
 import threading
 import time
 
-peer, pid, count, seconds, warp_origin = sys.argv[1:]
+peer, pid, count, seconds, warp_origin, sampler = sys.argv[1:]
 seconds = int(seconds)
 
 def minimum_mbps(name):
@@ -361,7 +367,9 @@ minimum_interval = minimum_mbps("W2_MIN_INTERVAL_MBPS")
 received = [0] * int(count)
 errors = []
 def download(i):
-    buf = memoryview(bytearray(1 << 20))
+    # readinto waits for a full buffer. Count slow streams at finer resolution
+    # when measuring loss, rather than rounding each stream down by up to 1 MiB.
+    buf = memoryview(bytearray(16384 if sampler else 1 << 20))
     try:
         conn = http.client.HTTPConnection(peer, 8080, timeout=90)
         while True:
@@ -391,6 +399,7 @@ time.sleep(int(os.environ.get("W2_WARMUP", "18")))
 before = received.copy()
 start = time.monotonic()
 cpu_start = cpu_seconds()
+monitor = subprocess.Popen([sys.executable, sampler, pid, str(start + seconds)]) if sampler else None
 print(f"measurement start {datetime.datetime.now().astimezone().isoformat()}", flush=True)
 ping = subprocess.Popen(["ping", "-n", "-i", "0.25", "-w", str(seconds), peer],
                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -417,6 +426,8 @@ with open(f"/proc/{pid}/status") as f:
 print(f"{total*8/1e6/elapsed:.2f} Mbit/s, CPU {cpu/elapsed:.1%}, "
       f"{sum(n>0 for n in deltas)}/{count} active streams, {peak}")
 ping_output, _ = ping.communicate(timeout=5)
+if monitor and monitor.wait(timeout=5):
+    raise SystemExit("Exit buffer sampling failed")
 rtts = sorted(float(x) for x in re.findall(r"time=([0-9.]+) ms", ping_output))
 if rtts:
     print(f"loaded ICMP RTT P95 {rtts[math.ceil(.95*len(rtts))-1]:.1f} ms ({len(rtts)} replies)")

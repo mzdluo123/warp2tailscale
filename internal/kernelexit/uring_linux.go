@@ -49,6 +49,7 @@ type ringDir struct {
 	volume    int
 	buffered  int
 	readyNext *ringDir
+	readLimit int // zero until the first blocked write
 }
 
 func newUringRelay() (*uringRelay, error) {
@@ -328,6 +329,8 @@ func (l *ringLoop) pump(d *ringDir) {
 		in, out, size := d.src, d.pipe.fd[1], d.pipe.size
 		if !reading {
 			in, out, size = d.pipe.fd[0], d.dst, d.buffered
+		} else if d.readLimit != 0 {
+			size = min(size, d.readLimit)
 		}
 		n, err := unix.Splice(in, nil, out, nil, size, unix.SPLICE_F_NONBLOCK)
 		switch {
@@ -338,6 +341,9 @@ func (l *ringLoop) pump(d *ringDir) {
 				l.release(d)
 				l.q.poll(d.id, d.src, unix.POLLIN)
 			} else {
+				if d.readLimit == 0 {
+					d.readLimit = readAheadLimit(d.src, d.dst)
+				}
 				l.q.poll(d.id, d.dst, unix.POLLOUT)
 			}
 			return
@@ -365,7 +371,9 @@ func (l *ringLoop) pump(d *ringDir) {
 			return
 		}
 		if d.volume >= d.pipe.size {
-			l.pool.grow(d.pipe)
+			if d.readLimit == 0 || d.pipe.size < d.readLimit {
+				l.pool.grow(d.pipe)
+			}
 			d.volume = 0
 		}
 		if written >= maxPipe {
@@ -373,6 +381,33 @@ func (l *ringLoop) pump(d *ringDir) {
 			return
 		}
 	}
+}
+
+// Probe once, only on write backpressure. Keep the full pipe for nearby
+// consumers. For distant ones bound read-ahead and unsent data, not the TCP
+// send buffer: it also holds unacknowledged bytes needed for retransmission.
+func readAheadLimit(src, dst int) int {
+	const batch = 256 << 10
+	peer, err := unix.GetsockoptTCPInfo(dst, unix.IPPROTO_TCP, unix.TCP_INFO)
+	if err != nil || peer.Rtt < 10_000 { // TCP_INFO RTTs are in microseconds
+		return maxPipe
+	}
+	// POLLOUT fires below half the low-water mark, leaving a batch of
+	// headroom. Respect explicit socket settings. Tuning is best effort.
+	if low, err := unix.GetsockoptInt(dst, unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT); err == nil && low == 0 {
+		unix.SetsockoptInt(dst, unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, 2*batch)
+	}
+
+	// SO_RCVBUF locks Linux receive autotuning. Only shrink an already
+	// enlarged window on the short leg; never cap a long-haul producer.
+	producer, err := unix.GetsockoptTCPInfo(src, unix.IPPROTO_TCP, unix.TCP_INFO)
+	if err == nil && producer.Rtt > 0 && producer.Rtt <= 1_000 {
+		// Linux doubles the requested size for socket accounting.
+		if size, err := unix.GetsockoptInt(src, unix.SOL_SOCKET, unix.SO_RCVBUF); err == nil && size > 2*batch {
+			unix.SetsockoptInt(src, unix.SOL_SOCKET, unix.SO_RCVBUF, batch)
+		}
+	}
+	return batch
 }
 
 func (l *ringLoop) release(d *ringDir) {

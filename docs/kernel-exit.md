@@ -82,6 +82,8 @@ policy:
 
 **io_uring。** 代理先处理认证、解析、拨号与预读数据，再把两个原始 TCP socket 交给透明出口共用的转发逻辑。各连接共用一个 io_uring。持续传输时管道按需扩至 256 KiB、512 KiB 或 1 MiB，受系统限制时使用较小容量。最多保留 512 个管道，使用中和缓存的管道按内核实际容量合计不超过 32 MiB。预算用尽时排队等候；目标端写不动时暂停读取源端。该预算不包含 TCP 缓冲区或普通 splice 的管道，不是整机内存上限。内核不支持或安全策略禁止 io_uring 时，启动日志会提示并回退到普通 splice。首次使用时日志显示 `io_uring splice active`。
 
+每个方向首次写阻塞时，若目标 RTT 至少 10 ms，后续单次预读最多 256 KiB，并尝试将尚未发送的数据控制在 512 KiB 左右。已发送但未确认的数据不受这个阈值限制。如果源端 RTT 不超过 1 ms 且接收缓冲已扩大到 512 KiB 以上，还会收紧该方向的接收缓冲，关闭它的自动增长。这些调整只作用于当前连接，不修改系统参数；较小的批次可能增加 CPU 开销。
+
 **UDP 与 ping。** 宿主机的 `net.ipv4.ip_forward` 或 `net.ipv6.conf.all.forwarding` 为 0 时，程序启动时自动开启，并在自己的 nftables 表中只放行经 NAT veth 的转发，正常退出时恢复原值。开启 IPv6 转发前，原先 `accept_ra=1` 的接口改为 2，以免 IPv6 默认路由随路由通告过期，退出时一并恢复。已经开启的转发保持不变，由原有配置负责过滤。程序不覆盖现有防火墙的拒绝规则，宿主机防火墙也须允许 veth 转发。开启前先把要改的值和 NAT 表名写入身份文件旁的 `<state_file>.nat`。进程被强制终止或崩溃时，下次启动会据此恢复转发与 `accept_ra`、删除残留的表，日志显示 `cleaned up NAT state of a previous run`；期间被他人改过的值保持不变。仅在允许这类网络变化的机器上启用。
 
 - 创建随机命名的 `w2` 前缀 veth、IPv4 链路本地 /30 和可选 IPv6 ULA /126 直连路由，以及同名宿主机 nftables 表。私有命名空间和宿主机分别做一次 masquerade。宿主机默认路由保持原样。正常退出清理接口和表，强制终止后残留的表在下次启动时删除。
@@ -147,6 +149,8 @@ scripts/bench-tailscale-download.sh "$d/control" "$d" 0 8388608 1 49 10
 ```
 
 上述下载和功能测试均可加 `W2_KERNEL_IO_URING=true`。脚本会在探测源站后检查 `io_uring splice active` 日志，未实际启用则报错，避免把回退结果当成 io_uring 性能。
+
+内核下载测试可加 `W2_KERNEL_BUFFERS=1`（需 `nsenter`、`ss`），每 0.5 秒采样出口两侧的 TCP 和管道。模拟 200 ms RTT、双向各 5% 丢包、16 流时，设置 `W2_ONE_WAY_MS=100 W2_LOSS_PERCENT=5`，并将命令末尾的 `1 49 10` 改为 `16 49 10`。`tcp` 是两侧 `ss -m` 的 `r+w` 合计；`origin_rx`、`peer_tx` 是其中的主要组成。`queues`、`unsent` 和 `pipe_data` 统计排队的数据字节，`pipe_capacity` 是容量而非占用，不能把这些值与 `tcp` 或 RSS 直接相加。采样峰值不包含采样间隔内的瞬时尖峰。
 
 功能测试还可加 `W2_KERNEL_NAT=true`。加上 `W2_KERNEL_ROTATE=true` 可将周期缩短为 20 秒，换端口后再请求源站并检查客户端报告的直连地址。测试脚本只在隔离网络内打开转发。以下命令单独验证 io_uring 的跨网络命名空间转发、背压和半关闭，并在单核上比较两种转发方式：
 

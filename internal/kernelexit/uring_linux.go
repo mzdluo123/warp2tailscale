@@ -2,16 +2,12 @@
 
 package kernelexit
 
-// #include "uring.h"
-import "C"
-
 import (
 	"container/list"
 	"context"
 	"encoding/binary"
 	"log"
 	"net"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,7 +18,7 @@ import (
 // Only the loop touches the ring, the pipe pool and the direction state.
 // Control messages share a single eventfd; payload never passes through Go.
 type uringRelay struct {
-	ring    *C.struct_w2_ring
+	q       *ringQueue
 	wake    int
 	done    chan struct{}
 	mu      sync.Mutex
@@ -45,29 +41,27 @@ type ringFlow struct {
 }
 
 type ringDir struct {
-	flow     *ringFlow
-	id       uint64
-	src, dst int
-	polling  bool
-	waiting  *list.Element
-	pipe     *relayPipe
-	volume   int
-	buffered int
-	paired   int
-	first    int
+	flow      *ringFlow
+	id        uint64
+	src, dst  int
+	waiting   *list.Element
+	pipe      *relayPipe
+	volume    int
+	buffered  int
+	readyNext *ringDir
 }
 
 func newUringRelay() (*uringRelay, error) {
-	r, err := C.w2_ring_open(ringEntries)
-	if r == nil {
+	q, err := openRingQueue()
+	if err != nil {
 		return nil, err
 	}
 	wake, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
-		C.w2_ring_close(r)
+		q.close()
 		return nil, err
 	}
-	u := &uringRelay{ring: r, wake: wake, done: make(chan struct{})}
+	u := &uringRelay{q: q, wake: wake, done: make(chan struct{})}
 	go u.loop()
 	return u, nil
 }
@@ -102,9 +96,8 @@ func (u *uringRelay) close() {
 
 var ringEpoch = time.Now()
 
-// Keep both RawConn.Control calls live until the last CQE. In particular the
-// kernel can look up splice_fd_in in a worker long after submission. A racing
-// TCPConn.Close must not let the descriptor number be reused in the meantime.
+// Keep both descriptors pinned until the loop has retired both directions
+// and consumed any pending poll completions, even on concurrent Close.
 func (u *uringRelay) run(ctx context.Context, a, b *net.TCPConn, idle time.Duration) bool {
 	ra, err := a.SyscallConn()
 	if err != nil {
@@ -153,22 +146,20 @@ func (u *uringRelay) run(ctx context.Context, a, b *net.TCPConn, idle time.Durat
 }
 
 type ringLoop struct {
-	q       ringQueue
-	dirs    [dirLimit + 1]*ringDir // slot zero is the control eventfd
-	slots   [dirLimit]uint16
-	active  int
-	started bool
-	pool    pipePool
-	readers list.List // directions waiting for a pipe, FIFO
+	q                    *ringQueue
+	dirs                 [dirLimit + 1]*ringDir // slot zero is the control eventfd
+	slots                [dirLimit]uint16
+	active               int
+	started              bool
+	pool                 pipePool
+	readers              list.List // directions waiting for a pipe, FIFO
+	readyHead, readyTail *ringDir
 }
 
 func (u *uringRelay) loop() {
-	// Keep task-work and the io-wq worker pool on a single submitter.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 	defer close(u.done)
 	defer unix.Close(u.wake)
-	l := ringLoop{q: mappedQueue(u.ring)}
+	l := ringLoop{q: u.q}
 	for i := range l.slots {
 		l.slots[i] = uint16(i + 1)
 	}
@@ -176,18 +167,23 @@ func (u *uringRelay) loop() {
 	stopping := false
 	l.q.poll(0, u.wake, unix.POLLIN)
 	for !stopping || l.active != 0 {
-		tail, err := l.q.enter()
+		tail, err := l.q.enter(l.readyHead == nil)
 		if err != nil {
 			log.Printf("io_uring enter: %v; closing active flows, using ordinary splice for new flows", err)
 			l.abortAll()
 			break
 		}
-		now := int64(time.Since(ringEpoch))
 		for l.q.cqHead != tail {
 			cqe := &l.q.cq[l.q.cqHead&uint32(len(l.q.cq)-1)]
 			l.q.cqHead++
 			if cqe.user_data != 0 {
-				l.complete(uint64(cqe.user_data), int(cqe.res), now)
+				d := l.dirs[cqe.user_data]
+				// A submitter thread can exit while this goroutine runs
+				// elsewhere. A canceled poll transfers no data: retry I/O.
+				if cqe.res < 0 && int(cqe.res) != -int(unix.EINTR) && int(cqe.res) != -int(unix.ECANCELED) {
+					l.abort(d.flow)
+				}
+				l.ready(d)
 				continue
 			}
 			u.mu.Lock()
@@ -215,13 +211,9 @@ func (u *uringRelay) loop() {
 				l.q.poll(0, u.wake, unix.POLLIN)
 			}
 		}
-		for l.readers.Len() != 0 && l.pool.available() {
-			d := l.readers.Remove(l.readers.Front()).(*ringDir)
-			d.waiting = nil
-			l.startRead(d)
-		}
+		l.runReady()
 	}
-	C.w2_ring_close(u.ring)
+	l.q.close()
 	u.mu.Lock()
 	u.closed = true
 	for _, cmd := range u.pending {
@@ -247,14 +239,14 @@ func (l *ringLoop) abortAll() {
 }
 
 func (l *ringLoop) add(f *ringFlow) {
-	// Before the first submission ordinary splice is still safe.
+	// No bytes have moved yet, so ordinary splice is still safe.
 	if l.active+2 > dirLimit {
 		close(f.done)
 		return
 	}
 	if !l.started {
 		l.started = true
-		log.Print("io_uring splice active")
+		log.Print("io_uring splice active (poll only, nonblocking splice)")
 	}
 	f.handled = true
 	f.remaining = 2
@@ -262,132 +254,129 @@ func (l *ringLoop) add(f *ringFlow) {
 		d := &f.dirs[i]
 		slot := l.slots[l.active]
 		l.active++
-		d.id = uint64(slot) << 1 // low bit identifies the read in a linked pair
+		d.id = uint64(slot)
 		l.dirs[slot] = d
-	}
-	for i := range f.dirs {
-		l.read(&f.dirs[i])
+		l.ready(d)
 	}
 }
 
-func (l *ringLoop) waitSocket(d *ringDir) {
-	d.polling = true
-	if d.buffered == 0 {
-		l.q.poll(d.id, d.src, unix.POLLIN)
+// A live direction is either runnable, queued for a pipe, or waiting for a
+// single poll completion. Only the loop moves it between those states.
+func (l *ringLoop) ready(d *ringDir) {
+	if l.readyTail == nil {
+		l.readyHead = d
 	} else {
-		l.q.poll(d.id, d.dst, unix.POLLOUT)
+		l.readyTail.readyNext = d
 	}
+	l.readyTail = d
 }
 
-func (l *ringLoop) write(d *ringDir, size int) {
-	l.q.splice(d.id, d.pipe.fd[0], d.dst, size, false)
-}
-
-// No second read until the destination has accepted the entire first read.
-// The two CQEs can arrive in either order; cancellation also waits for both.
-func (l *ringLoop) complete(id uint64, n int, now int64) {
-	d := l.dirs[id>>1]
-	f := d.flow
-	if d.paired != 0 {
-		d.paired--
-		if d.paired != 0 {
-			d.first = n
-			return
+func (l *ringLoop) runReady() {
+	// Give at most 32 directions one turn each before checking for new
+	// events. Stop at the old tail even if a busy stream requeues itself.
+	last := l.readyTail
+	for range 32 {
+		d := l.readyHead
+		if d == nil {
+			break
 		}
-		read, written := d.first, n
-		if id&1 != 0 {
-			read, written = n, d.first
+		l.readyHead, d.readyNext = d.readyNext, nil
+		if l.readyHead == nil {
+			l.readyTail = nil
 		}
-		if read <= 0 {
-			// Empty nonblocking pipe: the linked write has nothing to send.
-			n = read
+		if d.flow.aborted {
+			l.finish(d)
+		} else if d.pipe == nil && (l.readers.Len() != 0 || !l.pool.available()) {
+			d.waiting = l.readers.PushBack(d)
 		} else {
-			if written < 0 {
-				f.last.Store(now)
-			}
-			d.buffered = read
-			d.volume += read
-			n = written
+			l.pump(d)
+		}
+		if d == last {
+			break
 		}
 	}
-	if f.aborted {
-		l.finish(d)
-		return
-	}
-	switch {
-	case n == -int(unix.EAGAIN):
-		if d.buffered == 0 && d.pipe != nil {
-			l.release(d)
-		}
-		l.waitSocket(d)
-	case n < 0 && n != -int(unix.EINTR):
-		l.abort(f)
-		l.finish(d)
-	case d.polling || n == -int(unix.EINTR):
-		d.polling = false
-		if d.buffered != 0 {
-			l.write(d, d.buffered)
-		} else if d.pipe != nil {
-			l.pair(d)
-		} else {
-			l.read(d)
-		}
-	case n == 0:
-		if d.buffered != 0 || unix.Shutdown(d.dst, unix.SHUT_WR) != nil {
-			l.abort(f)
-		}
-		l.finish(d)
-	default:
-		f.last.Store(now)
-		d.buffered -= n
-		if d.buffered > 0 {
-			l.write(d, d.buffered)
-		} else if l.readers.Len() != 0 {
-			// Yield the empty pipe to older readers, even on a busy stream.
-			l.release(d)
-			l.read(d)
-		} else {
-			// A short read may only mean the pipe ran out of page slots.
-			// Keep it hot until the socket actually returns EAGAIN.
-			if d.volume >= d.pipe.size {
-				l.pool.grow(d.pipe)
-				d.volume = 0
-			}
-			l.pair(d)
+	for l.readers.Len() != 0 && l.pool.available() {
+		d := l.readers.Remove(l.readers.Front()).(*ringDir)
+		d.waiting = nil
+		if l.acquire(d) {
+			l.ready(d)
 		}
 	}
 }
 
-func (l *ringLoop) read(d *ringDir) {
-	if l.readers.Len() != 0 || !l.pool.available() {
-		d.waiting = l.readers.PushBack(d)
-		return
-	}
-	l.startRead(d)
-}
-
-func (l *ringLoop) startRead(d *ringDir) {
+func (l *ringLoop) acquire(d *ringDir) bool {
 	p, err := l.pool.get()
 	if err != nil {
 		l.abort(d.flow)
 		l.finish(d)
-		return
+		return false
 	}
 	d.pipe = p
-	l.pair(d)
+	return true
 }
 
-func (l *ringLoop) pair(d *ringDir) {
-	// A soft link cancels the write on a short read. This empty, private
-	// pipe ensures a nonblocking hard-linked write can only send that read.
-	d.paired = 2
-	l.q.splice(d.id|1, d.src, d.pipe.fd[1], d.pipe.size, true)
-	l.write(d, d.pipe.size)
+// Splice directly on nonblocking TCP sockets and pipes. The pipe is empty
+// for every read and nonempty for every write, so EAGAIN always identifies
+// the socket to poll. A short write must drain before another read.
+func (l *ringLoop) pump(d *ringDir) {
+	if d.pipe == nil && !l.acquire(d) {
+		return
+	}
+	written := 0
+	for {
+		reading := d.buffered == 0
+		in, out, size := d.src, d.pipe.fd[1], d.pipe.size
+		if !reading {
+			in, out, size = d.pipe.fd[0], d.dst, d.buffered
+		}
+		n, err := unix.Splice(in, nil, out, nil, size, unix.SPLICE_F_NONBLOCK)
+		switch {
+		case err == unix.EINTR:
+			continue
+		case err == unix.EAGAIN:
+			if reading {
+				l.release(d)
+				l.q.poll(d.id, d.src, unix.POLLIN)
+			} else {
+				l.q.poll(d.id, d.dst, unix.POLLOUT)
+			}
+			return
+		case err != nil || n == 0:
+			if err != nil || !reading || unix.Shutdown(d.dst, unix.SHUT_WR) != nil {
+				l.abort(d.flow)
+			}
+			l.finish(d)
+			return
+		}
+		d.flow.last.Store(int64(time.Since(ringEpoch)))
+		if reading {
+			d.buffered = int(n)
+			d.volume += int(n)
+			continue
+		}
+		d.buffered -= int(n)
+		written += int(n)
+		if d.buffered != 0 {
+			continue
+		}
+		if l.readers.Len() != 0 {
+			l.release(d)
+			d.waiting = l.readers.PushBack(d)
+			return
+		}
+		if d.volume >= d.pipe.size {
+			l.pool.grow(d.pipe)
+			d.volume = 0
+		}
+		if written >= maxPipe {
+			l.ready(d)
+			return
+		}
+	}
 }
 
 func (l *ringLoop) release(d *ringDir) {
-	// An aborted read may have produced bytes even if its CQE was ignored.
-	l.pool.put(d.pipe, d.flow.aborted || d.buffered != 0)
+	l.pool.put(d.pipe, d.buffered != 0)
 	d.pipe = nil
 	d.volume = 0
 }
@@ -396,9 +385,8 @@ func (l *ringLoop) finish(d *ringDir) {
 	if d.pipe != nil {
 		l.release(d)
 	}
-	// All original completions have arrived, including both halves of a
-	// linked pair, so the slot is now safe to reuse without a generation.
-	slot := d.id >> 1
+	// No outstanding poll can still refer to this slot.
+	slot := d.id
 	l.dirs[slot] = nil
 	l.active--
 	l.slots[l.active] = uint16(slot)

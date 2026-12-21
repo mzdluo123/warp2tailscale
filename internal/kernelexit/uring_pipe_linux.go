@@ -54,7 +54,7 @@ func (p *pipePool) get() (*relayPipe, error) {
 }
 
 // Called only between transfers on an empty pipe. Keep headroom for new
-// readers and don't repeat denied resize syscalls on every hot-path CQE.
+// readers and don't repeat denied resize syscalls on every transfer.
 func (p *pipePool) grow(r *relayPipe) {
 	if r.size >= r.ceiling {
 		return

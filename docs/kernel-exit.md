@@ -60,9 +60,9 @@ congestion:
 - 透明监听器设为 brutal，连接建立后由程序设置速率和分组。设置失败（例如 v1 模块）时该连接改用 bbr，日志只提示一次。
 - 模块的 `brutalctl` 目的地址规则对所有网络命名空间生效。若宿主机有覆盖客户端地址的 locked 规则（例如 `brutalctl add 0.0.0.0/0 75`），IPv4 客户端连接会加入该规则的分组并拒绝程序设置速率，此时按规则速率发送，日志提示一次。需要按设备限速时，再添加更具体的 nolock 规则，例如 `brutalctl add 100.64.0.0/10 75 nolock noroute`。
 
-## 减少系统调用
+## TCP 转发与内核 NAT
 
-TCP 默认使用普通 splice，可用 `kernel.io_uring` 启用异步 splice。UDP 和 ping 的 `kernel.nat` 可独立开启。以下配置合并到 `config.kernel.example.yaml` 已有的同名段中。
+TCP 默认使用普通 splice。启用 `kernel.io_uring` 后，io_uring 只通知 TCP 读写就绪，转发线程直接执行非阻塞 splice。UDP 和 ping 的 `kernel.nat` 可独立开启。以下配置合并到 `config.kernel.example.yaml` 已有的同名段中。
 
 ```yaml
 kernel:
@@ -75,7 +75,7 @@ policy:
 
 | 流量 | 默认内核模式 | 开启两个开关后 |
 |---|---|---|
-| 透明 TCP、HTTP CONNECT、SOCKS5 CONNECT | 普通 splice | io_uring 异步 splice |
+| 透明 TCP、HTTP CONNECT、SOCKS5 CONNECT | 普通 splice | io_uring 就绪通知 + 非阻塞 splice |
 | 透明 UDP、直接请求公网 DNS 的 UDP | Go 逐包收发 | nftables 与 conntrack |
 | ICMP Echo | Go ping socket | 内核转发，本节点由内核应答 |
 | 普通 HTTP 正向代理、SOCKS5 UDP、PeerAPI DNS | Go | Go |

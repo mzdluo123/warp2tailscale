@@ -3,15 +3,15 @@
 #define _GNU_SOURCE
 #include "uring.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
-void w2_ring_close(struct w2_ring *r) {
+void w2_ring_free(struct w2_ring *r) {
     if (r->sqes != MAP_FAILED) munmap(r->sqes, r->sqe_size);
     if (r->ring != MAP_FAILED) munmap(r->ring, r->ring_size);
-    close(r->fd);
     free(r);
 }
 
@@ -28,16 +28,17 @@ struct w2_ring *w2_ring_open(unsigned entries) {
     r->fd = fd;
     r->ring = MAP_FAILED;
     r->sqes = MAP_FAILED;
+    // os.NewFile registers nonblocking descriptors with the Go netpoller.
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) goto fail;
     // Probe before accepting any stream, including on vendor kernels.
     struct {
         struct io_uring_probe probe;
-        struct io_uring_probe_op ops[IORING_OP_SPLICE + 1];
+        struct io_uring_probe_op ops[IORING_OP_POLL_ADD + 1];
     } info = {0};
     if (syscall(SYS_io_uring_register, fd, IORING_REGISTER_PROBE, &info,
-                IORING_OP_SPLICE + 1) < 0) goto fail;
+                IORING_OP_POLL_ADD + 1) < 0) goto fail;
     if (!(p.features & IORING_FEAT_SINGLE_MMAP) || !(p.features & IORING_FEAT_NODROP) ||
-        !(info.ops[IORING_OP_POLL_ADD].flags & IO_URING_OP_SUPPORTED) ||
-        !(info.ops[IORING_OP_SPLICE].flags & IO_URING_OP_SUPPORTED)) {
+        !(info.ops[IORING_OP_POLL_ADD].flags & IO_URING_OP_SUPPORTED)) {
         errno = EOPNOTSUPP;
         goto fail;
     }
@@ -61,7 +62,8 @@ struct w2_ring *w2_ring_open(unsigned entries) {
     return r;
 fail: {
     int saved = errno;
-    w2_ring_close(r);
+    w2_ring_free(r);
+    close(fd);
     errno = saved;
     return NULL;
 }

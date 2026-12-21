@@ -4,27 +4,22 @@
 #include <stdint.h>
 
 // cgo represents anonymous UAPI unions as opaque bytes. Name just the fields
-// needed by splice and poll so Go can fill the mapped SQEs directly.
+// needed by POLL_ADD so Go can fill the mapped SQEs directly.
 struct w2_sqe {
     uint8_t opcode, flags;
     uint16_t ioprio;
     int32_t fd;
-    uint64_t off, splice_off_in;
-    uint32_t len, splice_flags;
+    uint64_t reserved[2];
+    uint32_t len;
+    uint16_t poll_events, reserved2;
     uint64_t user_data;
-    uint32_t reserved;
-    int32_t splice_fd_in;
-    uint64_t pad[2];
+    uint64_t pad[3];
 };
 _Static_assert(sizeof(struct w2_sqe) == sizeof(struct io_uring_sqe), "SQE size");
 #define W2_OFFSET(f) _Static_assert(offsetof(struct w2_sqe, f) == offsetof(struct io_uring_sqe, f), #f)
 W2_OFFSET(fd);
-W2_OFFSET(off);
-W2_OFFSET(splice_off_in);
-W2_OFFSET(len);
-W2_OFFSET(splice_flags);
+W2_OFFSET(poll_events);
 W2_OFFSET(user_data);
-W2_OFFSET(splice_fd_in);
 #undef W2_OFFSET
 
 struct w2_ring {
@@ -38,4 +33,5 @@ struct w2_ring {
 };
 
 struct w2_ring *w2_ring_open(unsigned entries);
-void w2_ring_close(struct w2_ring *r);
+// On successful open Go owns r->fd. This releases only the mappings.
+void w2_ring_free(struct w2_ring *r);

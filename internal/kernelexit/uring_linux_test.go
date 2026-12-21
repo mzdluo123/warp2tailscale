@@ -68,7 +68,7 @@ func TestUringPipeBudget(t *testing.T) {
 }
 
 func TestIOUring(t *testing.T) {
-	for _, mode := range []string{"resume", "idle", "cancel", "shutdown", "duplex", "reuse"} {
+	for _, mode := range []string{"resume", "idle", "cancel", "shutdown", "duplex", "reuse", "wakeup"} {
 		t.Run(mode, func(t *testing.T) { testIOUring(t, mode) })
 	}
 	if os.Getenv("W2_TEST_IO_URING_NETNS") == "1" {
@@ -97,6 +97,32 @@ func testIOUring(t *testing.T, mode string) {
 		}
 	}
 	defer shutdown()
+	if mode == "wakeup" {
+		// There is no following write to rescue a lost readiness notification.
+		// Alternate senders through enough idle transitions to wrap the ring.
+		client, a := pair(t)
+		b, origin := pair(t)
+		until := time.Now().Add(10 * time.Second)
+		client.SetDeadline(until)
+		origin.SetDeadline(until)
+		done := make(chan bool, 1)
+		go func() { done <- u.run(t.Context(), a, b, time.Minute) }()
+		for i := range 2*ringEntries + 1 {
+			want := [1]byte{byte(i)}
+			if _, err := client.Write(want[:]); err != nil {
+				t.Fatal(err)
+			}
+			var got [1]byte
+			if _, err := io.ReadFull(origin, got[:]); err != nil || got != want {
+				t.Fatalf("handoff %d: got %x, want %x: %v", i, got, want, err)
+			}
+			client, origin = origin, client
+		}
+		client.CloseWrite()
+		origin.CloseWrite()
+		uringWait(t, done)
+		return
+	}
 	if mode == "reuse" {
 		// Reuse the same slots after a partial handshake and simultaneous
 		// prequeued data in both directions. Neither peer sends a second byte.
@@ -129,8 +155,8 @@ func testIOUring(t *testing.T, mode string) {
 		return
 	}
 	if mode == "duplex" {
-		// Cross the SQ/CQ wrap boundaries with simultaneous, distinct streams
-		// to catch stale completions or reuse of a pipe with bytes left in it.
+		// Simultaneous, distinct streams catch stale completions or reuse
+		// of a pipe with bytes left in it.
 		t.Run("shared", func(t *testing.T) {
 			for i := range 8 {
 				t.Run("pair", func(t *testing.T) {

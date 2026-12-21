@@ -126,7 +126,9 @@ func readNetSysctl(path string) string {
 }
 
 func writeNetSysctl(path, value string) error {
-	if err := os.WriteFile(sysctlRoot+path, []byte(value), 0); err != nil {
+	// The newline makes an empty value a real write: procfs ignores a
+	// zero-length write, which would leave e.g. reserved ports set.
+	if err := os.WriteFile(sysctlRoot+path, []byte(value+"\n"), 0); err != nil {
 		return fmt.Errorf("sysctl net/%s=%s: %w", path, value, err)
 	}
 	return nil

@@ -4,13 +4,17 @@ package kernelexit
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"golang.org/x/sys/unix"
+	"tailscale.com/types/key"
 )
 
 func csumFold(sum uint32) uint16 {
@@ -220,8 +224,167 @@ func TestFullConePrograms(t *testing.T) {
 	f.purge(nil)
 	var k [20]byte
 	var v [16]byte
-	if p.egress.Iterate().Next(&k, &v) {
+	it := p.egress.Iterate()
+	if it.Next(&k, &v) {
 		t.Fatal("purge left mappings")
+	}
+	if err := it.Err(); err != nil {
+		t.Fatal(err)
+	}
+	var iv [32]byte
+	if err := p.ingress.Lookup(uint32(p.lo)|4<<16, &iv); err != nil || iv != [32]byte{} {
+		t.Fatalf("purge changed reserved port: %x, %v", iv, err)
+	}
+}
+
+func TestFullConeBatch(t *testing.T) {
+	var b fcBatch[int, int]
+	calls, count := 0, 0
+	err := b.scan(func(_ *ebpf.MapBatchCursor, keys, values any, _ *ebpf.BatchOptions) (int, error) {
+		calls++
+		if calls == 1 {
+			for i := range fcBatchSize {
+				keys.([]int)[i], values.([]int)[i] = i, -i
+			}
+			return fcBatchSize, nil
+		}
+		keys.([]int)[0], values.([]int)[0] = fcBatchSize, -fcBatchSize
+		return 1, ebpf.ErrKeyNotExist
+	}, func(k, v *int) error {
+		if *k != count || *v != -count {
+			t.Fatalf("entry %d: got %d, %d", count, *k, *v)
+		}
+		count++
+		return nil
+	})
+	if err != nil || count != fcBatchSize+1 {
+		t.Fatalf("processed %d entries: %v", count, err)
+	}
+	for _, failure := range []error{unix.EIO, unix.EINVAL, unix.ENOSPC, ebpf.ErrNotSupported} {
+		var b fcBatch[int, int]
+		err := b.scan(func(*ebpf.MapBatchCursor, any, any, *ebpf.BatchOptions) (int, error) {
+			return 1, failure
+		}, func(*int, *int) error {
+			t.Fatal("processed invalid batch")
+			return nil
+		})
+		if failure == unix.EIO {
+			if !errors.Is(err, failure) || b.legacy {
+				t.Fatalf("lost batch error: %v", err)
+			}
+		} else if err != nil || !b.legacy {
+			t.Fatalf("no fallback for %v: %v", failure, err)
+		}
+	}
+}
+
+func TestFullConeSweep(t *testing.T) {
+	for _, mode := range []string{"batch", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			f := &fullCone{p: fcParams{lo: 40000, hi: 40500}}
+			f.out.legacy, f.in.legacy = mode == "legacy", mode == "legacy"
+			if err := newFCMaps(&f.p); err != nil {
+				if errors.Is(err, unix.EPERM) {
+					t.Skip("requires BPF map permissions")
+				}
+				t.Fatal(err)
+			}
+			defer f.close()
+			dev4 := netip.MustParseAddr("100.64.1.2")
+			dev6 := netip.MustParseAddr("fd7a:115c:a1e0::1")
+			put := func(dev netip.Addr, port uint16, out, in uint64) ([20]byte, uint32) {
+				t.Helper()
+				var k [20]byte
+				copy(k[:], dev.AsSlice())
+				binary.NativeEndian.PutUint16(k[16:], port)
+				k[18] = 6
+				if dev.Is4() {
+					k[18] = 4
+				}
+				var v [16]byte
+				binary.NativeEndian.PutUint16(v[:], port)
+				binary.NativeEndian.PutUint64(v[8:], out)
+				if err := f.p.egress.Put(&k, &v); err != nil {
+					t.Fatal(err)
+				}
+				ik := uint32(port) | uint32(k[18])<<16
+				var iv [32]byte
+				copy(iv[:], k[:])
+				binary.NativeEndian.PutUint64(iv[24:], in)
+				if err := f.p.ingress.Put(&ik, &iv); err != nil {
+					t.Fatal(err)
+				}
+				return k, ik
+			}
+			check := func(k [20]byte, ik uint32, want bool) {
+				t.Helper()
+				for _, err := range []error{f.p.egress.Lookup(&k, new([16]byte)), f.p.ingress.Lookup(&ik, new([32]byte))} {
+					if (want && err != nil) || (!want && !errors.Is(err, ebpf.ErrKeyNotExist)) {
+						t.Fatalf("mapping %x: want present=%t, lookup: %v", ik, want, err)
+					}
+				}
+			}
+			k4, i4 := put(dev4, 40000, 1, 11)
+			k6, i6 := put(dev6, 40000, 1, 10)
+			ko, io := put(dev6, 40001, 11, 1)
+			for i := range fcBatchSize {
+				put(dev4, uint16(40002+i), 1, 1)
+			}
+			f.sweep(func(last time.Duration) bool { return last > 10 }, nil)
+			check(k4, i4, true)
+			check(k6, i6, false)
+			check(ko, io, true)
+			f.purge(map[netip.Addr]key.NodePublic{dev4: {}})
+			check(k4, i4, true)
+			check(ko, io, false)
+			f.sweep(func(last time.Duration) bool { return last > 11 }, nil)
+			check(k4, i4, false)
+			for _, m := range []*ebpf.Map{f.p.ingress, f.p.egress} {
+				if k, err := m.NextKeyBytes(nil); err != nil || k != nil {
+					t.Fatalf("leftover key %x: %v", k, err)
+				}
+			}
+		})
+	}
+}
+
+// A mix of active senders and receive-only mappings exercises both maps.
+func BenchmarkFullConeSweep(b *testing.B) {
+	f := &fullCone{p: fcParams{lo: 40000, hi: 41023}}
+	if err := newFCMaps(&f.p); err != nil {
+		if errors.Is(err, unix.EPERM) {
+			b.Skip("requires BPF map permissions")
+		}
+		b.Fatal(err)
+	}
+	defer f.close()
+	for port := f.p.lo; port <= f.p.hi; port++ {
+		k := [20]byte{100, 64, 1, 2, 18: 4}
+		binary.NativeEndian.PutUint16(k[16:], port)
+		var v [16]byte
+		binary.NativeEndian.PutUint16(v[:], port)
+		binary.NativeEndian.PutUint64(v[8:], uint64(port%2))
+		if err := f.p.egress.Put(&k, &v); err != nil {
+			b.Fatal(err)
+		}
+		var iv [32]byte
+		copy(iv[:], k[:])
+		binary.NativeEndian.PutUint64(iv[24:], 1)
+		if err := f.p.ingress.Put(uint32(port)|4<<16, &iv); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, mode := range []string{"legacy", "batch"} {
+		b.Run(mode, func(b *testing.B) {
+			f.out.legacy, f.in.legacy = mode == "legacy", mode == "legacy"
+			b.ReportAllocs()
+			for b.Loop() {
+				f.sweep(func(last time.Duration) bool { return last > 0 }, nil)
+			}
+			if mode == "batch" && (f.out.legacy || f.in.legacy) {
+				b.Skip("batch lookup unavailable")
+			}
+		})
 	}
 }
 

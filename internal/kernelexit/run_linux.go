@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"tailscale.com/atomicfile"
 	"tailscale.com/control/controlclient"
 	"tailscale.com/health"
@@ -36,7 +37,32 @@ type identity struct {
 	Control string
 }
 
+// The identity and NAT record are replaced atomically, so lock a stable
+// sibling inode. Closing the descriptor releases the lock even on a crash.
+func lockState(state string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(state), 0700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(state+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("lock kernel state %s: %w", state, err)
+	}
+	return f, nil
+}
+
 func run(parent context.Context, cfg Config) error {
+	lock, err := lockState(cfg.State)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := recoverNAT(natRecordPath(cfg.State)); err != nil {
+		return fmt.Errorf("recover NAT %s: %w", natRecordPath(cfg.State), err)
+	}
 	ctx, fail := context.WithCancelCause(parent)
 	defer fail(nil)
 	id := identity{Control: cfg.Control}
@@ -133,8 +159,6 @@ func run(parent context.Context, cfg Config) error {
 			log.Printf("QUIC filter: eBPF tc unavailable, checking UDP/443 in userspace: %v", err)
 		}
 	}
-	// Before reading host forwarding state: undo what a crashed run left.
-	recoverNAT(natRecordPath(cfg.State))
 	if cfg.NAT {
 		if err := n.setupNAT(); err != nil {
 			return fmt.Errorf("kernel.nat: %w", err)
@@ -209,10 +233,6 @@ func run(parent context.Context, cfg Config) error {
 }
 
 func saveIdentity(path string, id identity) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
 	data, err := json.Marshal(id)
 	if err != nil {
 		return err

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -211,6 +212,126 @@ func TestResolverReconnectsAndFailsOver(t *testing.T) {
 	r = NewResolver(func(context.Context, netip.AddrPort) (net.Conn, error) { return nil, down }, nil, 0)
 	if _, err := r.Exchange(t.Context(), query(t, 1, "b.test.", dnsmessage.TypeA)); !errors.Is(err, down) {
 		t.Fatalf("all upstreams down: %v", err)
+	}
+}
+
+func TestResolverSilentUpstream(t *testing.T) {
+	for _, stall := range []string{"dial", "reply"} {
+		t.Run(stall, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				backup := &fakeUpstream{t: t}
+				var primaryCalls int
+				r := NewResolver(func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+					if dst == DefaultDNSUpstreams[1] {
+						return backup.dial(ctx, dst)
+					}
+					primaryCalls++
+					if stall == "dial" {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					c, s := net.Pipe()
+					go func() {
+						defer s.Close()
+						io.Copy(io.Discard, s) // Accept the entire query but never reply.
+					}()
+					return c, nil
+				}, DefaultDNSUpstreams[:2], 0)
+				defer r.Close()
+
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				for _, id := range []uint16{1, 2} {
+					answer, err := r.Exchange(ctx, query(t, id, "a.test.", dnsmessage.TypeA))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got, _ := answerTTL(t, answer); got != id {
+						t.Fatalf("reply ID %d, want %d", got, id)
+					}
+				}
+				if primaryCalls != 1 || backup.queries.Load() != 1 {
+					t.Fatalf("primary calls %d, backup queries %d; want one each before cache hit", primaryCalls, backup.queries.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestResolverQueuedWriteFailover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backup := &fakeUpstream{t: t}
+		c, s := net.Pipe()
+		defer s.Close()
+		r := NewResolver(func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+			if dst == DefaultDNSUpstreams[0] {
+				return c, nil
+			}
+			return backup.dial(ctx, dst)
+		}, DefaultDNSUpstreams[:2], -1)
+		defer r.Close()
+
+		// A long-lived query is stuck writing a frame to the primary.
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		first := query(t, 1, "slow.test.", dnsmessage.TypeA)
+		go r.Exchange(ctx, first)
+		synctest.Wait()
+		short, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		answer, err := r.Exchange(short, query(t, 2, "fast.test.", dnsmessage.TypeA))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id, _ := answerTTL(t, answer); id != 2 || backup.queries.Load() != 1 {
+			t.Fatalf("unexpected reply ID %d or backup query count %d", id, backup.queries.Load())
+		}
+	})
+}
+
+func TestResolverCallerCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var calls int
+		r := NewResolver(func(dialCtx context.Context, dst netip.AddrPort) (net.Conn, error) {
+			calls++
+			cancel()
+			<-dialCtx.Done()
+			return nil, dialCtx.Err()
+		}, nil, -1)
+		defer r.Close()
+		_, err := r.Exchange(ctx, query(t, 1, "a.test.", dnsmessage.TypeA))
+		if !errors.Is(err, context.Canceled) || calls != 1 {
+			t.Fatalf("canceled exchange: %v after %d calls", err, calls)
+		}
+	})
+}
+
+func TestResolverTotalTimeout(t *testing.T) {
+	for _, timeout := range []time.Duration{time.Second, dnsExchangeTimeout} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				if timeout != dnsExchangeTimeout {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, timeout)
+					defer cancel()
+				}
+				var calls int
+				r := NewResolver(func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+					calls++
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}, nil, -1)
+				defer r.Close()
+				start := time.Now()
+				_, err := r.Exchange(ctx, query(t, 1, "a.test.", dnsmessage.TypeA))
+				if !errors.Is(err, context.DeadlineExceeded) || calls != len(DefaultDNSUpstreams) || time.Since(start) != timeout {
+					t.Fatalf("exchange: %v after %d calls in %v, want all upstreams in %v", err, calls, time.Since(start), timeout)
+				}
+			})
+		})
 	}
 }
 

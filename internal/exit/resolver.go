@@ -70,6 +70,9 @@ func NewResolver(dial func(context.Context, netip.AddrPort) (net.Conn, error), u
 
 // Exchange answers one standard query. The reply carries the query's ID.
 func (r *Resolver) Exchange(ctx context.Context, q []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Only validated queries populate the cache. Match the entire wire query
 	// except the transaction ID, including name case, flags and EDNS options.
 	// Bound retained keys even for large, padded TCP queries.
@@ -89,19 +92,34 @@ func (r *Resolver) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 		ctx, cancel = context.WithTimeout(ctx, dnsExchangeTimeout)
 		defer cancel()
 	}
+	deadline, _ := ctx.Deadline()
 	var last error
-	for _, upstream := range r.upstreams {
+	for i, upstream := range r.upstreams {
+		// Share the remaining time among untried servers. Dial, exchange
+		// and any reconnect to this server all draw from the same share.
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if remaining := len(r.upstreams) - i; remaining > 1 {
+			now := time.Now()
+			attemptCtx, cancel = context.WithDeadline(ctx, now.Add(deadline.Sub(now)/time.Duration(remaining)))
+		}
 		var answer []byte
 		// A pooled connection may have been closed by the server between
 		// queries; retry once on a fresh one before moving on.
 		for attempt := 0; attempt < 2; attempt++ {
 			var c *dnsConn
-			if c, err = r.conn(ctx, upstream); err == nil {
-				answer, err = c.exchange(ctx, q)
+			if c, err = r.conn(attemptCtx, upstream); err == nil {
+				answer, err = c.exchange(attemptCtx, q)
 			}
-			if !errors.Is(err, errDNSConnBroken) || ctx.Err() != nil {
+			if !errors.Is(err, errDNSConnBroken) || attemptCtx.Err() != nil {
 				break
 			}
+		}
+		if cancel != nil {
+			cancel()
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		if err == nil {
 			err = checkAnswer(answer, h.ID, question)
@@ -113,9 +131,6 @@ func (r *Resolver) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 			return answer, nil
 		}
 		last = err
-		if ctx.Err() != nil {
-			break
-		}
 	}
 	return nil, last
 }
@@ -206,8 +221,8 @@ var errDNSConnBroken = errors.New("DNS upstream connection closed")
 
 // dnsConn pipelines queries on one TCP connection, matching replies by ID.
 type dnsConn struct {
-	c   net.Conn
-	wmu sync.Mutex
+	c       net.Conn
+	writing chan struct{} // serialize frames without exceeding a queued query's deadline
 
 	mu      sync.Mutex
 	pending map[uint16]chan []byte
@@ -217,7 +232,7 @@ type dnsConn struct {
 }
 
 func newDNSConn(c net.Conn) *dnsConn {
-	d := &dnsConn{c: c, pending: make(map[uint16]chan []byte)}
+	d := &dnsConn{c: c, writing: make(chan struct{}, 1), pending: make(map[uint16]chan []byte)}
 	d.idle = time.AfterFunc(dnsIdle, func() { d.closeIfIdle() })
 	go d.read()
 	return d
@@ -299,15 +314,25 @@ func (d *dnsConn) exchange(ctx context.Context, q []byte) ([]byte, error) {
 		d.mu.Unlock()
 	}
 
+	select {
+	case d.writing <- struct{}{}:
+	case <-ctx.Done():
+		forget()
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-d.writing
+		forget()
+		return nil, err
+	}
 	frame := make([]byte, 2+len(q))
 	binary.BigEndian.PutUint16(frame, uint16(len(q)))
 	copy(frame[2:], q)
 	binary.BigEndian.PutUint16(frame[2:], id)
-	d.wmu.Lock()
 	deadline, _ := ctx.Deadline()
 	d.c.SetWriteDeadline(deadline)
 	_, err := d.c.Write(frame)
-	d.wmu.Unlock()
+	<-d.writing
 	if err != nil {
 		forget()
 		d.close(errDNSConnBroken)

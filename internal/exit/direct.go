@@ -32,14 +32,33 @@ func checkDirectDestination(dst netip.AddrPort) error {
 	if !policy.Allowed(dst) {
 		return fmt.Errorf("unsupported destination %v", dst)
 	}
-	addrs, err := net.InterfaceAddrs()
+	local, err := isDirectHost(dst.Addr().WithZone("").Unmap())
 	if err != nil {
 		return fmt.Errorf("list host addresses: %w", err)
 	}
-	for _, addr := range addrs {
-		if subnet, ok := addr.(*net.IPNet); ok && subnet.IP.Equal(dst.Addr().AsSlice()) {
-			return fmt.Errorf("destination %v is assigned to the host", dst)
-		}
+	if local {
+		return fmt.Errorf("destination %v is assigned to the host", dst)
 	}
 	return nil
+}
+
+func interfaceIP(addr net.Addr) netip.Addr {
+	var ip net.IP
+	switch a := addr.(type) {
+	case *net.IPNet:
+		ip = a.IP
+	case *net.IPAddr:
+		ip = a.IP
+	}
+	v, _ := netip.AddrFromSlice(ip)
+	return v.Unmap()
+}
+
+func containsHostIP(addrs []net.Addr, ip netip.Addr) bool {
+	for _, addr := range addrs {
+		if interfaceIP(addr) == ip {
+			return true
+		}
+	}
+	return false
 }

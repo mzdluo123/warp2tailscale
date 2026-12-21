@@ -12,7 +12,9 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,71 +60,187 @@ type natRecord struct {
 var sysctlRoot = "/proc/sys/net/"
 
 func (l *natLink) close() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	if err := l.cleanup(); err != nil {
+		log.Printf("NAT cleanup: %v; retry on next start using %s", err, l.record)
+	}
+}
+
+// The record is written before attach. The filter may never have existed,
+// and after a reboot the same interface index can belong to another link.
+func removeFullConeFilter(index int) error {
+	want := fcInFilter(index, 0)
+	filters, err := netlink.FilterList(&netlink.Device{LinkAttrs: netlink.LinkAttrs{Index: index}}, want.Parent)
+	if err != nil {
+		return err
+	}
+	for _, filter := range filters {
+		f, ok := filter.(*netlink.BpfFilter)
+		if ok && f.Priority == want.Priority && f.Handle == want.Handle && f.Protocol == want.Protocol && f.Name == want.Name {
+			return netlink.FilterDel(want)
+		}
+	}
+	return nil
+}
+
+func (l *natLink) cleanup() error {
+	var failures []error
 	if l.filter > 0 {
-		if err := netlink.FilterDel(fcInFilter(l.filter, 0)); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENODEV) {
-			log.Printf("NAT cleanup: full cone filter: %v", err)
+		err := removeFullConeFilter(l.filter)
+		if err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENODEV) {
+			failures = append(failures, fmt.Errorf("full cone filter: %w", err))
+		} else {
+			l.filter = 0
 		}
 	}
 	l.fc.close()
-	// Closing the private network namespace also destroys both veth ends.
-	if _, err := net.InterfaceByName(l.name); err == nil {
-		_, _ = command(ctx, "", "ip", "link", "del", l.name)
+	// Closing the private network namespace may already have removed the veth.
+	link, err := netlink.LinkByName(l.name)
+	if err == nil {
+		err = netlink.LinkDel(link)
 	}
-	// Turn forwarding off before the guard rules disappear. A value someone
-	// else changed since is theirs now.
+	var missing netlink.LinkNotFoundError
+	if err != nil && !errors.As(err, &missing) && !errors.Is(err, unix.ENODEV) {
+		failures = append(failures, fmt.Errorf("remove link %s: %w", l.name, err))
+	}
+
+	// Only undo values we still own. Don't release ports while a filter
+	// still captures them, or restore accept_ra=1 before disabling forwarding.
+	var pending []sysctlChange
+	keepRA := false
 	for i := l.applied - 1; i >= 0; i-- {
 		c := l.changes[i]
-		if readNetSysctl(c.Path) != c.New {
+		if c.Path == reservedPorts && l.filter != 0 || keepRA && strings.HasSuffix(c.Path, "/accept_ra") {
+			pending = append(pending, c)
 			continue
 		}
-		if err := writeNetSysctl(c.Path, c.Old); err != nil {
-			log.Printf("NAT cleanup: %v", err)
+		if err := c.restore(); err != nil {
+			failures = append(failures, err)
+			pending = append(pending, c)
+			if c.Path == forward6 {
+				keepRA = true
+			}
 		}
 	}
-	// Adding first makes the deletion succeed when the table is already gone.
-	if _, err := command(ctx, fmt.Sprintf("add table inet %[1]s\ndelete table inet %[1]s\n", l.name), "nft", "-f", "-"); err != nil {
-		log.Printf("NAT cleanup: %v", err)
-	}
-	if l.record != "" {
-		if err := os.Remove(l.record); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("NAT cleanup: %v", err)
+	// Keep the guard in place until forwarding has been restored.
+	if len(failures) == 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		// Adding first makes the deletion succeed when the table is already gone.
+		if _, err := command(ctx, fmt.Sprintf("add table inet %[1]s\ndelete table inet %[1]s\n", l.name), "nft", "-f", "-"); err != nil {
+			failures = append(failures, err)
 		}
 	}
+	if len(failures) != 0 {
+		// Don't replay already restored values on a later retry: an admin
+		// may have changed them back in the meantime.
+		slices.Reverse(pending)
+		l.changes, l.applied = pending, len(pending)
+		if err := l.writeRecord(l.record); err != nil {
+			failures = append(failures, err)
+		}
+		return errors.Join(failures...)
+	}
+	if err := os.Remove(l.record); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // natRecordPath keeps the record next to the node identity.
 func natRecordPath(state string) string { return state + ".nat" }
 
-// recoverNAT undoes the host changes of a previous run that did not exit
-// cleanly: sysctls it turned on, its nftables table and its veth.
-func recoverNAT(path string) {
+// recoverNAT must finish before a new run can overwrite the record.
+func recoverNAT(path string) error {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return
-	}
-	var r natRecord
-	if err == nil {
-		err = json.Unmarshal(data, &r)
-	}
-	// The name goes into nft and ip commands: w2 and 12 hex digits.
-	if err == nil && (len(r.Link) != 14 || !strings.HasPrefix(r.Link, "w2") || strings.Trim(r.Link[2:], "0123456789abcdef") != "") {
-		err = fmt.Errorf("bad link name %q", r.Link)
+		return nil
 	}
 	if err != nil {
-		log.Printf("ignoring invalid NAT record %s: %v", path, err)
-		os.Remove(path)
-		return
+		return err
+	}
+	var r natRecord
+	if err := json.Unmarshal(data, &r); err != nil {
+		return err
+	}
+	// The name goes into nft: w2 and 12 hex digits.
+	if len(r.Link) != 14 || !strings.HasPrefix(r.Link, "w2") || strings.Trim(r.Link[2:], "0123456789abcdef") != "" {
+		return fmt.Errorf("bad link name %q", r.Link)
+	}
+	for _, c := range r.Sysctls {
+		switch c.Path {
+		case forward4, forward6, reservedPorts:
+		default:
+			if ok, _ := filepath.Match("ipv6/conf/*/accept_ra", c.Path); !ok || filepath.Clean(c.Path) != c.Path {
+				return fmt.Errorf("bad sysctl path %q", c.Path)
+			}
+		}
 	}
 	l := &natLink{name: r.Link, changes: r.Sysctls, applied: len(r.Sysctls), record: path, filter: r.Filter}
-	l.close()
+	if err := l.cleanup(); err != nil {
+		return err
+	}
 	log.Printf("cleaned up NAT state of a previous run: link=%s sysctls=%d", r.Link, len(r.Sysctls))
+	return nil
 }
 
-func readNetSysctl(path string) string {
-	b, _ := os.ReadFile(sysctlRoot + path)
-	return strings.TrimSpace(string(b))
+const (
+	forward4      = "ipv4/ip_forward"
+	forward6      = "ipv6/conf/all/forwarding"
+	reservedPorts = "ipv4/ip_local_reserved_ports"
+)
+
+func readNetSysctl(path string) (string, error) {
+	b, err := os.ReadFile(sysctlRoot + path)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+func (c sysctlChange) restore() error {
+	now, err := readNetSysctl(c.Path)
+	if err != nil {
+		// Per-interface sysctls disappear when their interface is removed.
+		if errors.Is(err, os.ErrNotExist) && strings.HasSuffix(c.Path, "/accept_ra") {
+			return nil
+		}
+		return err
+	}
+	if now != c.New && (c.Path != reservedPorts || !samePorts(now, c.New)) {
+		return nil
+	}
+	return writeNetSysctl(c.Path, c.Old)
+}
+
+// The kernel merges and sorts ranges. Compare sets even if the process
+// crashed immediately after the write, before it could read anything back.
+func samePorts(a, b string) bool {
+	type ports [65536 / 64]uint64
+	parse := func(s string, set *ports) bool {
+		if s == "" {
+			return true
+		}
+		for item := range strings.SplitSeq(s, ",") {
+			first, last, span := strings.Cut(item, "-")
+			lo, err := strconv.ParseUint(first, 10, 16)
+			if err != nil {
+				return false
+			}
+			hi := lo
+			if span {
+				hi, err = strconv.ParseUint(last, 10, 16)
+				if err != nil || hi < lo {
+					return false
+				}
+			}
+			for p := lo; p <= hi; p++ {
+				set[p/64] |= 1 << (p % 64)
+			}
+		}
+		return true
+	}
+	var x, y ports
+	return parse(a, &x) && parse(b, &y) && x == y
 }
 
 func writeNetSysctl(path, value string) error {
@@ -134,29 +252,44 @@ func writeNetSysctl(path, value string) error {
 	return nil
 }
 
-// forwardingPlan lists the sysctls that turn on the host forwarding found
-// off. IPv6 forwarding makes interfaces ignore router advertisements, so
-// interfaces that accept them switch to accept_ra=2 first.
-func forwardingPlan(four, six bool, link string) ([]sysctlChange, error) {
-	var plan []sysctlChange
-	add := func(path, value string) { plan = append(plan, sysctlChange{path, readNetSysctl(path), value}) }
-	if four {
-		add("ipv4/ip_forward", "1")
+// planForwarding snapshots each value once, before making any changes.
+// Interfaces accepting router advertisements must switch to accept_ra=2
+// before IPv6 forwarding is enabled.
+func (l *natLink) planForwarding() (four, six bool, err error) {
+	v4, err := readNetSysctl(forward4)
+	if err != nil {
+		return false, false, err
 	}
-	if !six {
-		return plan, nil
+	four = v4 != "1"
+	if four {
+		l.changes = append(l.changes, sysctlChange{forward4, v4, "1"})
+	}
+	if !l.six {
+		return four, false, nil
+	}
+	v6, err := readNetSysctl(forward6)
+	if err != nil || v6 == "1" {
+		return four, false, err
 	}
 	dirs, err := os.ReadDir(sysctlRoot + "ipv6/conf")
 	if err != nil {
-		return nil, err
+		return false, false, err
 	}
 	for _, d := range dirs {
-		if p := "ipv6/conf/" + d.Name() + "/accept_ra"; d.Name() != "all" && d.Name() != link && readNetSysctl(p) == "1" {
-			add(p, "2")
+		if d.Name() == "all" || d.Name() == l.name {
+			continue
+		}
+		p := "ipv6/conf/" + d.Name() + "/accept_ra"
+		ra, err := readNetSysctl(p)
+		if err != nil {
+			return false, false, err
+		}
+		if ra == "1" {
+			l.changes = append(l.changes, sysctlChange{p, ra, "2"})
 		}
 	}
-	add("ipv6/conf/all/forwarding", "1")
-	return plan, nil
+	l.changes = append(l.changes, sysctlChange{forward6, v6, "1"})
+	return four, true, nil
 }
 
 // writeRecord saves the link name and planned sysctls before any host change.
@@ -173,27 +306,26 @@ func (l *natLink) writeRecord(path string) error {
 }
 
 func (l *natLink) enableForwarding() error {
-	for i, c := range l.changes {
+	for _, c := range l.changes {
 		if err := writeNetSysctl(c.Path, c.New); err != nil {
 			return err
 		}
 		l.applied++
-		// The kernel normalizes lists such as reserved ports; cleanup
-		// compares against what it reports.
-		l.changes[i].New = readNetSysctl(c.Path)
 	}
 	return nil
 }
 
 // reservePorts keeps host ephemeral ports out of the full-cone range.
-func reservePorts(lo, hi uint16) sysctlChange {
-	const path = "ipv4/ip_local_reserved_ports"
-	old := readNetSysctl(path)
+func reservePorts(lo, hi uint16) (sysctlChange, error) {
+	old, err := readNetSysctl(reservedPorts)
+	if err != nil {
+		return sysctlChange{}, err
+	}
 	ports := fmt.Sprintf("%d-%d", lo, hi)
 	if old != "" {
 		ports = old + "," + ports
 	}
-	return sysctlChange{path, old, ports}
+	return sysctlChange{reservedPorts, old, ports}, nil
 }
 
 func (n *node) setupNAT() error {
@@ -214,13 +346,16 @@ func (n *node) setupNAT() error {
 	}
 	// Forwarding this program turns on carries only the NAT link's traffic;
 	// the guard is in place before forwarding starts.
-	four := readNetSysctl("ipv4/ip_forward") != "1"
-	six := l.six && readNetSysctl("ipv6/conf/all/forwarding") != "1"
-	if l.changes, err = forwardingPlan(four, six, l.name); err != nil {
+	four, six, err := l.planForwarding()
+	if err != nil {
 		return fmt.Errorf("host forwarding: %w", err)
 	}
 	if n.cfg.FullCone {
-		l.changes = append(l.changes, reservePorts(n.cfg.FullConePorts[0], n.cfg.FullConePorts[1]))
+		reservation, err := reservePorts(n.cfg.FullConePorts[0], n.cfg.FullConePorts[1])
+		if err != nil {
+			return fmt.Errorf("host port reservation: %w", err)
+		}
+		l.changes = append(l.changes, reservation)
 	}
 	if err = l.writeRecord(natRecordPath(n.cfg.State)); err != nil {
 		return fmt.Errorf("NAT record: %w", err)

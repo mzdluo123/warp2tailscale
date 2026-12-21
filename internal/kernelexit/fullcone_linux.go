@@ -535,6 +535,9 @@ type fullCone struct {
 	// mu orders sweeps before closing the maps.
 	mu     sync.Mutex
 	closed bool
+	out    fcBatch[[20]byte, [16]byte]
+	in     fcBatch[uint32, [32]byte]
+	recent [2][65536 / 64]uint64 // one bit per family and external port
 }
 
 func newFCMaps(p *fcParams) error {
@@ -725,48 +728,153 @@ func (f *fullCone) expire(ctx context.Context) {
 			return
 		case <-t.C:
 			now := monotonic()
-			f.sweep(func(_ netip.Addr, last time.Duration) bool { return now-last < f.timeout })
+			f.sweep(func(last time.Duration) bool { return now-last < f.timeout }, nil)
 		}
 	}
 }
 
 // purge drops the mappings of devices that are no longer peers.
 func (f *fullCone) purge(peers map[netip.Addr]key.NodePublic) {
-	f.sweep(func(a netip.Addr, _ time.Duration) bool { _, ok := peers[a]; return ok })
+	f.sweep(nil, peers)
 }
 
-// sweep removes mappings rejected by keep, given the device address and
-// the latest use in either direction.
-func (f *fullCone) sweep(keep func(netip.Addr, time.Duration) bool) {
-	type entry struct {
-		ekey []byte
-		ikey uint32
+const fcBatchSize = 256
+
+// Both maps are hashes. Their batch cursor advances by bucket, so a
+// visitor may delete the current entry without invalidating the cursor.
+type fcBatch[K, V any] struct {
+	keys   [fcBatchSize]K
+	values [fcBatchSize]V
+	legacy bool
+}
+
+func (b *fcBatch[K, V]) scan(lookup func(*ebpf.MapBatchCursor, any, any, *ebpf.BatchOptions) (int, error), visit func(*K, *V) error) error {
+	var cursor ebpf.MapBatchCursor
+	keys, values := any(b.keys[:]), any(b.values[:])
+	for {
+		n, err := lookup(&cursor, keys, values, nil)
+		done := errors.Is(err, ebpf.ErrKeyNotExist)
+		if err != nil && !done {
+			// Older kernels lack the command. A hash bucket larger
+			// than our fixed buffers also requires scalar iteration.
+			if errors.Is(err, ebpf.ErrNotSupported) || errors.Is(err, unix.EINVAL) ||
+				errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSPC) {
+				b.legacy = true
+				return nil
+			}
+			return err
+		}
+		// The final batch can contain data even with ErrKeyNotExist.
+		for i := range n {
+			if err := visit(&b.keys[i], &b.values[i]); err != nil {
+				return err
+			}
+		}
+		if done {
+			return nil
+		}
+		if n == 0 {
+			return errors.New("empty BPF batch without end of map")
+		}
 	}
+}
+
+func (b *fcBatch[K, V]) walk(m *ebpf.Map, visit func(*K, *V) error) error {
+	if !b.legacy {
+		if err := b.scan(m.BatchLookup, visit); !b.legacy {
+			return err
+		}
+	}
+	// Read one ahead: deleting the iterator's current key would restart
+	// the hash walk. Reuse two slots rather than saving all deletions.
+	it := m.Iterate()
+	i := 0
+	for more := it.Next(&b.keys[i], &b.values[i]); more; i ^= 1 {
+		more = it.Next(&b.keys[i^1], &b.values[i^1])
+		if err := visit(&b.keys[i], &b.values[i]); err != nil {
+			return err
+		}
+	}
+	return it.Err()
+}
+
+func (f *fullCone) indexIngress(active func(time.Duration) bool) error {
+	clear(f.recent[:])
+	return f.in.walk(f.p.ingress, func(key *uint32, value *[32]byte) error {
+		if value[18] != 0 && active(time.Duration(binary.NativeEndian.Uint64(value[24:]))) {
+			fam, port := *key>>16, uint16(*key)
+			f.recent[(fam-4)/2][port/64] |= 1 << (port % 64)
+		}
+		return nil
+	})
+}
+
+// sweep expires idle mappings, or purges non-peers when active is nil.
+func (f *fullCone) sweep(active func(time.Duration) bool, peers map[netip.Addr]key.NodePublic) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
 		return
 	}
-	var drop []entry
-	k, v, iv := make([]byte, 20), make([]byte, 16), make([]byte, 32)
-	it := f.p.egress.Iterate()
-	for it.Next(&k, &v) {
+	// Most mappings need only the egress timestamp. Scan ingress at
+	// most once, only if there is a potentially idle mapping. Keep just
+	// a bitmap, not a second copy of the reverse table.
+	indexed := false
+	var current [16]byte
+	var reverse [32]byte
+	var ikey uint32
+	err := f.out.walk(f.p.egress, func(k *[20]byte, v *[16]byte) error {
 		fam := k[18]
-		addr := netip.AddrFrom16([16]byte(k[:16]))
-		if fam == 4 {
-			addr = netip.AddrFrom4([4]byte(k[:4]))
+		port := binary.NativeEndian.Uint16(v[:2])
+		ikey = uint32(port) | uint32(fam)<<16
+		if active == nil {
+			addr := netip.AddrFrom16([16]byte(k[:16]))
+			if fam == 4 {
+				addr = netip.AddrFrom4([4]byte(k[:4]))
+			}
+			if _, ok := peers[addr]; ok {
+				return nil
+			}
+		} else {
+			if active(time.Duration(binary.NativeEndian.Uint64(v[8:]))) {
+				return nil
+			}
+			if !indexed {
+				if err := f.indexIngress(active); err != nil {
+					return fmt.Errorf("scan ingress: %w", err)
+				}
+				indexed = true
+			}
+			if f.recent[(fam-4)/2][port/64]&(1<<(port%64)) != 0 {
+				return nil
+			}
+			// Egress may have been refreshed while we indexed ingress.
+			if err := f.p.egress.Lookup(k, &current); err != nil {
+				return err
+			}
+			if active(time.Duration(binary.NativeEndian.Uint64(current[8:]))) {
+				return nil
+			}
 		}
-		ikey := uint32(binary.NativeEndian.Uint16(v[0:2])) | uint32(fam)<<16
-		last := binary.NativeEndian.Uint64(v[8:16])
-		if f.p.ingress.Lookup(ikey, &iv) == nil {
-			last = max(last, binary.NativeEndian.Uint64(iv[24:32]))
+		// Recheck only deletion candidates. A packet may have refreshed
+		// ingress during the scan; a reserved port has no device key.
+		err := f.p.ingress.Lookup(&ikey, &reverse)
+		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return err
 		}
-		if !keep(addr, time.Duration(last)) {
-			drop = append(drop, entry{append([]byte(nil), k...), ikey})
+		owned := err == nil && [20]byte(reverse[:20]) == *k
+		if owned && active != nil && active(time.Duration(binary.NativeEndian.Uint64(reverse[24:]))) {
+			return nil
 		}
-	}
-	for _, e := range drop {
-		f.p.egress.Delete(e.ekey)
-		f.p.ingress.Delete(e.ikey)
+		if err := f.p.egress.Delete(k); err != nil {
+			return err
+		}
+		if owned {
+			return f.p.ingress.Delete(&ikey)
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("full cone NAT: sweep: %v", err)
 	}
 }

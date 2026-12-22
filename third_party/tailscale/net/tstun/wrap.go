@@ -976,6 +976,10 @@ func (q *injectionQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error
 		case <-t.closed:
 			return 0, io.EOF
 		}
+		// The scheduler runs a woken reader ahead of senders that became
+		// ready at the same time, such as paced TCP flows on one tick. Let
+		// them queue their packets so that all share this batch.
+		runtime.Gosched()
 	}
 	n, err := t.injectedRead(r, slab, packets, tun.ReadPacketSpacing)
 	// Append injected packets that are already queued, while they fit, so

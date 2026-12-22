@@ -10,8 +10,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tailscale/wireguard-go/tun"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -154,6 +156,27 @@ func TestReadInjectedBatchDefersGSO(t *testing.T) {
 		if end+tun.ReadPacketSpacing > len(slab) {
 			t.Fatal("no trailing spacing")
 		}
+	}
+}
+
+// Senders that become ready together must share one read even though the first
+// of them wakes the reader.
+func TestReadInjectedBatchWaitsForReadySenders(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
+	defer w.Close()
+	w.Start()
+	first := make(chan int)
+	go func() {
+		n, _ := w.injectionQueue.Read(make([]byte, 64<<10), make([]tun.ReadPacket, 8))
+		first <- n
+	}()
+	time.Sleep(10 * time.Millisecond) // let the reader block
+	for range 4 {
+		go w.InjectOutbound(bytes.Repeat([]byte{0x45}, 100))
+	}
+	if n := <-first; n < 2 {
+		t.Fatalf("first read returned %d packet", n)
 	}
 }
 

@@ -346,6 +346,7 @@ func TestBrutalBatchFitsRefundedInterval(t *testing.T) {
 	clock := faketime.NewManualClock()
 	st := stack.New(stack.Options{Clock: clock})
 	defer st.Close()
+	clock.Advance(3 * time.Millisecond) // the slot at 5.5 ms belongs to the tick at 4 ms
 	now := clock.NowMonotonic()
 	g := &brutalGroup{next: now.Add(8 * time.Millisecond)}
 	// Another flow owns [5,8) ms. A canceled middle slot has 2.5 ms.
@@ -357,7 +358,7 @@ func TestBrutalBatchFitsRefundedInterval(t *testing.T) {
 	if b.sendBudget(now, 3000, 1000) != 0 || b.start != now.Add(2500*time.Microsecond) {
 		t.Fatal("failed to book the middle slot")
 	}
-	clock.Advance(2500 * time.Microsecond)
+	clock.Advance(time.Millisecond)
 	// More data arrived before wakeup. Keep this appointment and send
 	// two MSS from the larger batch, leaving the half millisecond free.
 	if got := b.sendBudget(clock.NowMonotonic(), 8000, 1000); got != 2000 {
@@ -403,14 +404,38 @@ func TestBrutalBatchShrinksBehindQueue(t *testing.T) {
 	}
 
 	now := clock.NowMonotonic()
-	var got []time.Duration
+	var got, wake []time.Duration
 	for range 6 {
 		b := flow(10000000)
-		b.sendBudget(now, b.batchLimit(), mss)
+		if b.sendBudget(now, b.batchLimit(), mss) != 0 {
+			wake = append(wake, 0)
+		} else {
+			wake = append(wake, b.s.pacingTimer.target.Sub(now))
+		}
 		got = append(got, b.reserved)
 	}
 	full, small := 3200*time.Microsecond, 900*time.Microsecond
 	if want := []time.Duration{full, full, full, small, small, small}; !slices.Equal(got, want) {
 		t.Errorf("reservations %v, want %v", got, want)
+	}
+	// Slots start at 0, 3.2, 6.4, 9.6, 10.5 and 11.4 ms. Those in one tick
+	// share its wakeup, and none is later than its slot.
+	const ms = time.Millisecond
+	if want := []time.Duration{0, 0, 4 * ms, 8 * ms, 8 * ms, 8 * ms}; !slices.Equal(wake, want) {
+		t.Errorf("wakeups %v, want %v", wake, want)
+	}
+}
+
+// Faster groups use a finer tick, so that a tick releases a bounded burst.
+func TestBrutalTick(t *testing.T) {
+	for rate, want := range map[int64]time.Duration{
+		62500:     4 * time.Millisecond,
+		10000000:  4 * time.Millisecond,
+		20000000:  2 * time.Millisecond,
+		125000000: time.Millisecond,
+	} {
+		if got := (&brutalController{target: rate}).tick(); got != want {
+			t.Errorf("rate %d: tick %v, want %v", rate, got, want)
+		}
 	}
 }

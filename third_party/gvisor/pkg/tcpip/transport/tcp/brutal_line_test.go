@@ -53,8 +53,10 @@ func TestBrutalLineBudgets(t *testing.T) {
 		t.Fatal("wrong line sharing across groups")
 	}
 	now := clock.NowMonotonic()
-	l.charge(now, a.client, 60000)
-	if b.ready(now, 1200) || b.s.pacingTimer.target.Sub(now) != 6*time.Millisecond {
+	// Alice may send after 9 ms and the server after 6 ms. Both times round
+	// down to a 4 ms tick.
+	l.charge(now, a.client, 90000)
+	if b.ready(now, 1200) || b.s.pacingTimer.target.Sub(now) != 8*time.Millisecond {
 		t.Fatal("same client missed download cap")
 	}
 	if c.ready(now, 1200) || c.s.pacingTimer.target.Sub(now) != 4*time.Millisecond {
@@ -70,7 +72,7 @@ func TestBrutalLineBudgets(t *testing.T) {
 	a.leave()
 	b.leave()
 	d := flow("alice#speed=62500")
-	if l.delay(now, d.client) != 2*time.Millisecond {
+	if l.delay(now, d.client) != 5*time.Millisecond {
 		t.Fatal("reconnect lost download debt")
 	}
 	d.leave()

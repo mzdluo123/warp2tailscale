@@ -1,9 +1,9 @@
 diff --git a/net/tstun/exit_copy_test.go b/net/tstun/exit_copy_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..0d1227ca99583bc2426b136cdb303aafd0734687
+index 0000000000000000000000000000000000000000..5868525994b6d46b92ff1be1a87555b95a387cbd
 --- /dev/null
 +++ b/net/tstun/exit_copy_test.go
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,243 @@
 +// Copyright (c) Tailscale Inc & contributors
 +// SPDX-License-Identifier: BSD-3-Clause
 +
@@ -16,8 +16,10 @@ index 0000000000000000000000000000000000000000..0d1227ca99583bc2426b136cdb303aaf
 +	"encoding/binary"
 +	"fmt"
 +	"net/netip"
++	"runtime"
 +	"sync/atomic"
 +	"testing"
++	"time"
 +
 +	"github.com/tailscale/wireguard-go/tun"
 +	"gvisor.dev/gvisor/pkg/buffer"
@@ -163,6 +165,27 @@ index 0000000000000000000000000000000000000000..0d1227ca99583bc2426b136cdb303aaf
 +	}
 +}
 +
++// Senders that become ready together must share one read even though the first
++// of them wakes the reader.
++func TestReadInjectedBatchWaitsForReadySenders(t *testing.T) {
++	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
++	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
++	defer w.Close()
++	w.Start()
++	first := make(chan int)
++	go func() {
++		n, _ := w.injectionQueue.Read(make([]byte, 64<<10), make([]tun.ReadPacket, 8))
++		first <- n
++	}()
++	time.Sleep(10 * time.Millisecond) // let the reader block
++	for range 4 {
++		go w.InjectOutbound(bytes.Repeat([]byte{0x45}, 100))
++	}
++	if n := <-first; n < 2 {
++		t.Fatalf("first read returned %d packet", n)
++	}
++}
++
 +func TestReadInjectedBatchRespectsSlab(t *testing.T) {
 +	_, w := newFakeTUN(t.Logf, eventbustest.NewBus(t), false)
 +	defer w.Close()
@@ -225,7 +248,7 @@ index 0000000000000000000000000000000000000000..0d1227ca99583bc2426b136cdb303aaf
 +	}
 +}
 diff --git a/net/tstun/wrap.go b/net/tstun/wrap.go
-index 2be51f756a55275ef5107d1dee16d6ef917681ad..c1489eaf6c65b74ed7d4a0a80d9dd352270b2cc4 100644
+index 2be51f756a55275ef5107d1dee16d6ef917681ad..fbf1b7946588ed7e5e83359363d97eb19e504444 100644
 --- a/net/tstun/wrap.go
 +++ b/net/tstun/wrap.go
 @@ -155,6 +155,8 @@ type Wrapper struct {
@@ -286,7 +309,7 @@ index 2be51f756a55275ef5107d1dee16d6ef917681ad..c1489eaf6c65b74ed7d4a0a80d9dd352
  	for {
  		select {
  		case r := <-t.injectionQueue.ch:
-@@ -947,17 +969,102 @@ func (q *injectionQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error
+@@ -947,17 +969,106 @@ func (q *injectionQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error
  	if !t.started.Load() {
  		t.awaitStart()
  	}
@@ -302,6 +325,10 @@ index 2be51f756a55275ef5107d1dee16d6ef917681ad..c1489eaf6c65b74ed7d4a0a80d9dd352
 +		case <-t.closed:
 +			return 0, io.EOF
 +		}
++		// The scheduler runs a woken reader ahead of senders that became
++		// ready at the same time, such as paced TCP flows on one tick. Let
++		// them queue their packets so that all share this batch.
++		runtime.Gosched()
 +	}
 +	n, err := t.injectedRead(r, slab, packets, tun.ReadPacketSpacing)
 +	// Append injected packets that are already queued, while they fit, so
@@ -321,8 +348,7 @@ index 2be51f756a55275ef5107d1dee16d6ef917681ad..c1489eaf6c65b74ed7d4a0a80d9dd352
 +			packets[i].Offset += base
 +		}
 +		n += added
- 	}
--	return t.injectedRead(r, slab, packets, tun.ReadPacketSpacing)
++	}
 +	return n, err
 +}
 +
@@ -361,7 +387,8 @@ index 2be51f756a55275ef5107d1dee16d6ef917681ad..c1489eaf6c65b74ed7d4a0a80d9dd352
 +		// Close may have drained the queue before we stashed r.
 +		q.w.drainIfClosed()
 +		return tunInjectedRead{}, false
-+	}
+ 	}
+-	return t.injectedRead(r, slab, packets, tun.ReadPacketSpacing)
 +	return r, true
 +}
 +
@@ -395,7 +422,7 @@ index 2be51f756a55275ef5107d1dee16d6ef917681ad..c1489eaf6c65b74ed7d4a0a80d9dd352
  )
  
  func stackGSOToTunGSO(pkt []byte, gso netstack_GSO) (tun.GSOOptions, error) {
-@@ -1196,6 +1303,9 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
+@@ -1196,6 +1307,9 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
  		return filter.DropSilently, gro
  	}
  

@@ -313,6 +313,22 @@ func (b *brutalController) batchLimit() int {
 	return max(brutalBatch(rate, mss, time.Millisecond), min(brutalBatch(rate, mss, brutalBatchTime), brutalBatchSegments*mss))
 }
 
+// brutalTickBytes bounds what one group releases at a tick.
+const brutalTickBytes = 48 << 10
+
+// tick is the grid that send times are rounded down to. Flows of one device
+// have the same target, so slots in the same tick leave on a single wakeup and
+// can share an encryption batch and a send syscall. Rounding down never delays
+// a packet; it sends at most one tick, or brutalTickBytes, ahead of schedule.
+func (b *brutalController) tick() time.Duration {
+	for t := brutalBatchTime; t > time.Millisecond; t /= 2 {
+		if b.target*int64(t)/int64(time.Second) <= brutalTickBytes {
+			return t
+		}
+	}
+	return time.Millisecond
+}
+
 // reserve and refund run under the group lock. A sender may have already
 // armed a timer for any interval outside gaps, so those deadlines stay fixed.
 func (b *brutalController) reserve(now tcpip.MonotonicTime, bytes, quantum int) {
@@ -418,6 +434,7 @@ func (b *brutalController) sendBudget(now tcpip.MonotonicTime, bytes, quantum in
 	if b.limits != nil {
 		delay = max(delay, b.limits.delay(now, b.client))
 	}
+	delay -= time.Duration((monotonicNanos(now) + int64(delay)) % int64(b.tick()))
 	if delay > 0 {
 		if !b.s.pacingTimer.enabled() || now.Add(delay).Before(b.s.pacingTimer.target) {
 			b.s.pacingTimer.enable(delay)

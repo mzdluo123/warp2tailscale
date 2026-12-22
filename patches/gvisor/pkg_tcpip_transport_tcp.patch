@@ -1606,10 +1606,10 @@ index 0000000000000000000000000000000000000000..3e3265aed2f9c3c7e846a64e057ab0bf
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal.go b/pkg/tcpip/transport/tcp/brutal.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..d6438ec9864f7e0b4b55008ca642053a23cd8dcf
+index 0000000000000000000000000000000000000000..89f3dbb6e5d5482f63724ab5c907d67bc6446780
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/brutal.go
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,519 @@
 +// User-space implementation of TCP Brutal v2.0.1 pacing and window behavior.
 +// Reference: HyNetworks/tcp-brutal, d2397ff8 (brutal.h and brutal_cc.c).
 +package tcp
@@ -1925,6 +1925,22 @@ index 0000000000000000000000000000000000000000..d6438ec9864f7e0b4b55008ca642053a
 +	return max(brutalBatch(rate, mss, time.Millisecond), min(brutalBatch(rate, mss, brutalBatchTime), brutalBatchSegments*mss))
 +}
 +
++// brutalTickBytes bounds what one group releases at a tick.
++const brutalTickBytes = 48 << 10
++
++// tick is the grid that send times are rounded down to. Flows of one device
++// have the same target, so slots in the same tick leave on a single wakeup and
++// can share an encryption batch and a send syscall. Rounding down never delays
++// a packet; it sends at most one tick, or brutalTickBytes, ahead of schedule.
++func (b *brutalController) tick() time.Duration {
++	for t := brutalBatchTime; t > time.Millisecond; t /= 2 {
++		if b.target*int64(t)/int64(time.Second) <= brutalTickBytes {
++			return t
++		}
++	}
++	return time.Millisecond
++}
++
 +// reserve and refund run under the group lock. A sender may have already
 +// armed a timer for any interval outside gaps, so those deadlines stay fixed.
 +func (b *brutalController) reserve(now tcpip.MonotonicTime, bytes, quantum int) {
@@ -2030,6 +2046,7 @@ index 0000000000000000000000000000000000000000..d6438ec9864f7e0b4b55008ca642053a
 +	if b.limits != nil {
 +		delay = max(delay, b.limits.delay(now, b.client))
 +	}
++	delay -= time.Duration((monotonicNanos(now) + int64(delay)) % int64(b.tick()))
 +	if delay > 0 {
 +		if !b.s.pacingTimer.enabled() || now.Add(delay).Before(b.s.pacingTimer.target) {
 +			b.s.pacingTimer.enable(delay)
@@ -2272,10 +2289,10 @@ index 0000000000000000000000000000000000000000..d100ba4158bdcd51ebe56e72b8fa0ac6
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal_line_test.go b/pkg/tcpip/transport/tcp/brutal_line_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..be4fb8794960d841fc4978c9fe4ce9c920c566e6
+index 0000000000000000000000000000000000000000..94fb9ffd35e45fc4f628f775f866a675314d1f5f
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/brutal_line_test.go
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,169 @@
 +package tcp
 +
 +import (
@@ -2331,8 +2348,10 @@ index 0000000000000000000000000000000000000000..be4fb8794960d841fc4978c9fe4ce9c9
 +		t.Fatal("wrong line sharing across groups")
 +	}
 +	now := clock.NowMonotonic()
-+	l.charge(now, a.client, 60000)
-+	if b.ready(now, 1200) || b.s.pacingTimer.target.Sub(now) != 6*time.Millisecond {
++	// Alice may send after 9 ms and the server after 6 ms. Both times round
++	// down to a 4 ms tick.
++	l.charge(now, a.client, 90000)
++	if b.ready(now, 1200) || b.s.pacingTimer.target.Sub(now) != 8*time.Millisecond {
 +		t.Fatal("same client missed download cap")
 +	}
 +	if c.ready(now, 1200) || c.s.pacingTimer.target.Sub(now) != 4*time.Millisecond {
@@ -2348,7 +2367,7 @@ index 0000000000000000000000000000000000000000..be4fb8794960d841fc4978c9fe4ce9c9
 +	a.leave()
 +	b.leave()
 +	d := flow("alice#speed=62500")
-+	if l.delay(now, d.client) != 2*time.Millisecond {
++	if l.delay(now, d.client) != 5*time.Millisecond {
 +		t.Fatal("reconnect lost download debt")
 +	}
 +	d.leave()
@@ -2445,10 +2464,10 @@ index 0000000000000000000000000000000000000000..be4fb8794960d841fc4978c9fe4ce9c9
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal_test.go b/pkg/tcpip/transport/tcp/brutal_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..163c240b8e15890215d1069070af5d1b075d97ee
+index 0000000000000000000000000000000000000000..ce3cadfe76ac6edea11596b444751c603d71adef
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/brutal_test.go
-@@ -0,0 +1,416 @@
+@@ -0,0 +1,441 @@
 +package tcp
 +
 +import (
@@ -2797,6 +2816,7 @@ index 0000000000000000000000000000000000000000..163c240b8e15890215d1069070af5d1b
 +	clock := faketime.NewManualClock()
 +	st := stack.New(stack.Options{Clock: clock})
 +	defer st.Close()
++	clock.Advance(3 * time.Millisecond) // the slot at 5.5 ms belongs to the tick at 4 ms
 +	now := clock.NowMonotonic()
 +	g := &brutalGroup{next: now.Add(8 * time.Millisecond)}
 +	// Another flow owns [5,8) ms. A canceled middle slot has 2.5 ms.
@@ -2808,7 +2828,7 @@ index 0000000000000000000000000000000000000000..163c240b8e15890215d1069070af5d1b
 +	if b.sendBudget(now, 3000, 1000) != 0 || b.start != now.Add(2500*time.Microsecond) {
 +		t.Fatal("failed to book the middle slot")
 +	}
-+	clock.Advance(2500 * time.Microsecond)
++	clock.Advance(time.Millisecond)
 +	// More data arrived before wakeup. Keep this appointment and send
 +	// two MSS from the larger batch, leaving the half millisecond free.
 +	if got := b.sendBudget(clock.NowMonotonic(), 8000, 1000); got != 2000 {
@@ -2854,15 +2874,39 @@ index 0000000000000000000000000000000000000000..163c240b8e15890215d1069070af5d1b
 +	}
 +
 +	now := clock.NowMonotonic()
-+	var got []time.Duration
++	var got, wake []time.Duration
 +	for range 6 {
 +		b := flow(10000000)
-+		b.sendBudget(now, b.batchLimit(), mss)
++		if b.sendBudget(now, b.batchLimit(), mss) != 0 {
++			wake = append(wake, 0)
++		} else {
++			wake = append(wake, b.s.pacingTimer.target.Sub(now))
++		}
 +		got = append(got, b.reserved)
 +	}
 +	full, small := 3200*time.Microsecond, 900*time.Microsecond
 +	if want := []time.Duration{full, full, full, small, small, small}; !slices.Equal(got, want) {
 +		t.Errorf("reservations %v, want %v", got, want)
++	}
++	// Slots start at 0, 3.2, 6.4, 9.6, 10.5 and 11.4 ms. Those in one tick
++	// share its wakeup, and none is later than its slot.
++	const ms = time.Millisecond
++	if want := []time.Duration{0, 0, 4 * ms, 8 * ms, 8 * ms, 8 * ms}; !slices.Equal(wake, want) {
++		t.Errorf("wakeups %v, want %v", wake, want)
++	}
++}
++
++// Faster groups use a finer tick, so that a tick releases a bounded burst.
++func TestBrutalTick(t *testing.T) {
++	for rate, want := range map[int64]time.Duration{
++		62500:     4 * time.Millisecond,
++		10000000:  4 * time.Millisecond,
++		20000000:  2 * time.Millisecond,
++		125000000: time.Millisecond,
++	} {
++		if got := (&brutalController{target: rate}).tick(); got != want {
++			t.Errorf("rate %d: tick %v, want %v", rate, got, want)
++		}
 +	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal_transfer_test.go b/pkg/tcpip/transport/tcp/brutal_transfer_test.go

@@ -1046,19 +1046,7 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 	// We abuse the flags field to determine if we have already
 	// assigned a sequence number to this segment.
 	if b, ok := s.cc.(*brutalController); ok {
-		// Match a roughly one-millisecond TCP segmentation batch at this rate.
-		mss := s.MaxPayloadSize
-		rate := b.rate
-		if b.limits != nil {
-			if upload := b.limits.upload.rate; upload > 0 {
-				rate = min(rate, upload)
-			}
-			if b.client != nil {
-				rate = min(rate, b.client.rate)
-			}
-		}
-		quantum := max(2, rate/1024/int64(mss)) * int64(mss)
-		limit = int(min(int64(limit), quantum))
+		limit = min(limit, b.batchLimit())
 	}
 	newData := !s.isAssignedSequenceNumber(seg)
 	if newData {

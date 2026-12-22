@@ -1,6 +1,7 @@
 package tcp
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -365,5 +366,51 @@ func TestBrutalBatchFitsRefundedInterval(t *testing.T) {
 	b.settle(2000)
 	if len(g.gaps) != 1 || g.gaps[0] != (pacingInterval{now.Add(4500 * time.Microsecond), now.Add(5 * time.Millisecond)}) || g.next != now.Add(8*time.Millisecond) {
 		t.Fatalf("remaining intervals=%v tail=%v", g.gaps, g.next)
+	}
+}
+
+// A short queue sends 4 ms batches. Once other flows have booked the group
+// further ahead, a sender takes 1 ms so that short flows keep their turn.
+func TestBrutalBatchShrinksBehindQueue(t *testing.T) {
+	clock := faketime.NewManualClock()
+	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
+	t.Cleanup(st.Close)
+	const mss = 1000
+	flow := func(rate int64) *brutalController {
+		if err := ConfigureBrutal(st, rate, 20); err != nil {
+			t.Fatal(err)
+		}
+		b := testConnectedSender(st, "brutal").snd.cc.(*brutalController)
+		b.s.MaxPayloadSize = mss
+		b.s.pacingTimer.init(clock, func() {})
+		t.Cleanup(func() { b.leave(); b.s.pacingTimer.cleanup() })
+		return b
+	}
+	for _, tc := range []struct {
+		rate int64
+		want int
+	}{
+		{62500, 2 * mss},       // at least two segments
+		{2500000, 9 * mss},     // 4 ms
+		{10000000, 32 * mss},   // capped
+		{125000000, 122 * mss}, // 1 ms already exceeds the cap
+	} {
+		b := flow(tc.rate)
+		if got := b.batchLimit(); got != tc.want {
+			t.Errorf("rate %d: batch %d, want %d", tc.rate, got, tc.want)
+		}
+		b.leave()
+	}
+
+	now := clock.NowMonotonic()
+	var got []time.Duration
+	for range 6 {
+		b := flow(10000000)
+		b.sendBudget(now, b.batchLimit(), mss)
+		got = append(got, b.reserved)
+	}
+	full, small := 3200*time.Microsecond, 900*time.Microsecond
+	if want := []time.Duration{full, full, full, small, small, small}; !slices.Equal(got, want) {
+		t.Errorf("reservations %v, want %v", got, want)
 	}
 }

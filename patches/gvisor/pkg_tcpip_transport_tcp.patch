@@ -1606,10 +1606,10 @@ index 0000000000000000000000000000000000000000..3e3265aed2f9c3c7e846a64e057ab0bf
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal.go b/pkg/tcpip/transport/tcp/brutal.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..3260e402c4b9cd7f2ee53d9c95dbe171ea8352a9
+index 0000000000000000000000000000000000000000..d6438ec9864f7e0b4b55008ca642053a23cd8dcf
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/brutal.go
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,502 @@
 +// User-space implementation of TCP Brutal v2.0.1 pacing and window behavior.
 +// Reference: HyNetworks/tcp-brutal, d2397ff8 (brutal.h and brutal_cc.c).
 +package tcp
@@ -1896,6 +1896,35 @@ index 0000000000000000000000000000000000000000..3260e402c4b9cd7f2ee53d9c95dbe171
 +	return max(time.Nanosecond, time.Duration(int64(n)*int64(time.Second)/b.rate))
 +}
 +
++// A batch covers up to 4 ms at the paced rate, but no more than 32 segments
++// unless 1 ms alone exceeds that. Every batch costs a timer wakeup, a pass
++// through the WireGuard pipeline and a send syscall, whatever its size.
++// Once a group is booked further ahead than brutalBacklog, senders return to
++// 1 ms so that many bulk flows do not delay a short one.
++const (
++	brutalBatchTime     = 4 * time.Millisecond
++	brutalBatchSegments = 32
++	brutalBacklog       = 8 * time.Millisecond
++)
++
++// brutalBatch returns whole segments worth about d at rate, at least two.
++func brutalBatch(rate int64, mss int, d time.Duration) int {
++	return int(max(2, rate*int64(d/time.Millisecond)/1024/int64(mss))) * mss
++}
++
++func (b *brutalController) batchLimit() int {
++	rate, mss := b.rate, b.s.MaxPayloadSize
++	if b.limits != nil {
++		if upload := b.limits.upload.rate; upload > 0 {
++			rate = min(rate, upload)
++		}
++		if b.client != nil {
++			rate = min(rate, b.client.rate)
++		}
++	}
++	return max(brutalBatch(rate, mss, time.Millisecond), min(brutalBatch(rate, mss, brutalBatchTime), brutalBatchSegments*mss))
++}
++
 +// reserve and refund run under the group lock. A sender may have already
 +// armed a timer for any interval outside gaps, so those deadlines stay fixed.
 +func (b *brutalController) reserve(now tcpip.MonotonicTime, bytes, quantum int) {
@@ -1925,6 +1954,9 @@ index 0000000000000000000000000000000000000000..3260e402c4b9cd7f2ee53d9c95dbe171
 +	b.start = g.next
 +	if b.start.Before(floor) {
 +		b.start = floor
++	}
++	if b.start.Sub(now) > brutalBacklog {
++		bytes = min(bytes, brutalBatch(b.rate, quantum, time.Millisecond))
 +	}
 +	b.reserved = b.duration(bytes)
 +	g.next = b.start.Add(b.reserved)
@@ -2413,13 +2445,14 @@ index 0000000000000000000000000000000000000000..be4fb8794960d841fc4978c9fe4ce9c9
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal_test.go b/pkg/tcpip/transport/tcp/brutal_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f3ef0dd9d03f848eb3ea7c3adf83044e3e7f8f94
+index 0000000000000000000000000000000000000000..163c240b8e15890215d1069070af5d1b075d97ee
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/brutal_test.go
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,416 @@
 +package tcp
 +
 +import (
++	"slices"
 +	"testing"
 +	"time"
 +
@@ -2784,6 +2817,52 @@ index 0000000000000000000000000000000000000000..f3ef0dd9d03f848eb3ea7c3adf83044e
 +	b.settle(2000)
 +	if len(g.gaps) != 1 || g.gaps[0] != (pacingInterval{now.Add(4500 * time.Microsecond), now.Add(5 * time.Millisecond)}) || g.next != now.Add(8*time.Millisecond) {
 +		t.Fatalf("remaining intervals=%v tail=%v", g.gaps, g.next)
++	}
++}
++
++// A short queue sends 4 ms batches. Once other flows have booked the group
++// further ahead, a sender takes 1 ms so that short flows keep their turn.
++func TestBrutalBatchShrinksBehindQueue(t *testing.T) {
++	clock := faketime.NewManualClock()
++	st := stack.New(stack.Options{Clock: clock, TransportProtocols: []stack.TransportProtocolFactory{NewProtocol}})
++	t.Cleanup(st.Close)
++	const mss = 1000
++	flow := func(rate int64) *brutalController {
++		if err := ConfigureBrutal(st, rate, 20); err != nil {
++			t.Fatal(err)
++		}
++		b := testConnectedSender(st, "brutal").snd.cc.(*brutalController)
++		b.s.MaxPayloadSize = mss
++		b.s.pacingTimer.init(clock, func() {})
++		t.Cleanup(func() { b.leave(); b.s.pacingTimer.cleanup() })
++		return b
++	}
++	for _, tc := range []struct {
++		rate int64
++		want int
++	}{
++		{62500, 2 * mss},       // at least two segments
++		{2500000, 9 * mss},     // 4 ms
++		{10000000, 32 * mss},   // capped
++		{125000000, 122 * mss}, // 1 ms already exceeds the cap
++	} {
++		b := flow(tc.rate)
++		if got := b.batchLimit(); got != tc.want {
++			t.Errorf("rate %d: batch %d, want %d", tc.rate, got, tc.want)
++		}
++		b.leave()
++	}
++
++	now := clock.NowMonotonic()
++	var got []time.Duration
++	for range 6 {
++		b := flow(10000000)
++		b.sendBudget(now, b.batchLimit(), mss)
++		got = append(got, b.reserved)
++	}
++	full, small := 3200*time.Microsecond, 900*time.Microsecond
++	if want := []time.Duration{full, full, full, small, small, small}; !slices.Equal(got, want) {
++		t.Errorf("reservations %v, want %v", got, want)
 +	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/brutal_transfer_test.go b/pkg/tcpip/transport/tcp/brutal_transfer_test.go
@@ -5169,7 +5248,7 @@ index 0000000000000000000000000000000000000000..f6a0bf7ebcd254e9df89b4e7a5127e31
 +	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/snd.go b/pkg/tcpip/transport/tcp/snd.go
-index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed976f03a8 100644
+index b69c1d7d97812e1963439c1c3379f84091cd5fef..9bf49951918eb9d6b887e03b2ba722f4e23a58a0 100644
 --- a/pkg/tcpip/transport/tcp/snd.go
 +++ b/pkg/tcpip/transport/tcp/snd.go
 @@ -17,7 +17,7 @@ package tcp
@@ -5610,29 +5689,17 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  			}
  		}
  	}
-@@ -860,6 +1045,21 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
+@@ -860,6 +1045,9 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
  func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (sent bool) {
  	// We abuse the flags field to determine if we have already
  	// assigned a sequence number to this segment.
 +	if b, ok := s.cc.(*brutalController); ok {
-+		// Match a roughly one-millisecond TCP segmentation batch at this rate.
-+		mss := s.MaxPayloadSize
-+		rate := b.rate
-+		if b.limits != nil {
-+			if upload := b.limits.upload.rate; upload > 0 {
-+				rate = min(rate, upload)
-+			}
-+			if b.client != nil {
-+				rate = min(rate, b.client.rate)
-+			}
-+		}
-+		quantum := max(2, rate/1024/int64(mss)) * int64(mss)
-+		limit = int(min(int64(limit), quantum))
++		limit = min(limit, b.batchLimit())
 +	}
  	newData := !s.isAssignedSequenceNumber(seg)
  	if newData {
  		// Merge segments if allowed.
-@@ -997,6 +1197,14 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
+@@ -997,6 +1185,14 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
  			available = s.MaxPayloadSize
  		}
  
@@ -5647,7 +5714,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  		if newData {
  			seg.flags = header.TCPFlagAck | header.TCPFlagPsh
  		}
-@@ -1017,7 +1225,7 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
+@@ -1017,7 +1213,7 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
  	// TODO(b/379932042): Below is the only place we update SND.NXT besides
  	// initialization. It's possible that we're increasing SND.NXT by
  	// trying to write a segment that isn't in the write list.
@@ -5656,7 +5723,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  		panic("attempted to send segment not in write list")
  	}
  
-@@ -1121,6 +1329,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
+@@ -1121,6 +1317,7 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
  // +checklocksexclude:s.rtt.rttMutex
  func (s *sender) sendData() {
  	limit := s.MaxPayloadSize
@@ -5664,7 +5731,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  	if s.gso {
  		limit = int(s.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
  	}
-@@ -1130,9 +1339,14 @@ func (s *sender) sendData() {
+@@ -1130,9 +1327,14 @@ func (s *sender) sendData() {
  	// "A TCP SHOULD set cwnd to no more than RW before beginning
  	// transmission if the TCP has not sent data in the interval exceeding
  	// the retrasmission timeout."
@@ -5682,7 +5749,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  			s.cc.HandleWindowRestart()
  		}
  	}
-@@ -1150,7 +1364,15 @@ func (s *sender) sendData() {
+@@ -1150,7 +1352,15 @@ func (s *sender) sendData() {
  			s.updateWriteNext(seg.Next())
  			continue
  		}
@@ -5699,7 +5766,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  			break
  		}
  		dataSent = true
-@@ -1227,48 +1449,99 @@ func (s *sender) SetPipe() {
+@@ -1227,48 +1437,99 @@ func (s *sender) SetPipe() {
  	if !s.ep.SACKPermitted || !s.FastRecovery.Active {
  		return
  	}
@@ -5801,7 +5868,8 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  		}
 +		s.Outstanding = pipe
 +		return
-+	}
+ 	}
+-	s.Outstanding = pipe
 +	// The rest lies above HighRxt. Walk down from the last segment sent
 +	// until every piece left is lost.
 +	bound, bounded := board.lossBound()
@@ -5828,13 +5896,12 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
 +		}
 +		from := sackScan{remaining: ranges[k:], bytes: above, threshold: scan.threshold}
 +		high += from.pipePieces(cur.sequenceNumber, end, smss, 0)
- 	}
--	s.Outstanding = pipe
++	}
 +	s.Outstanding = pipe + high
  }
  
  // shouldEnterRecovery returns true if the sender should enter fast recovery
-@@ -1370,14 +1643,15 @@ func (s *sender) isDupAck(seg *segment) bool {
+@@ -1370,14 +1631,15 @@ func (s *sender) isDupAck(seg *segment) bool {
  // steps 2 and 3.
  //
  // +checklocks:s.ep.mu
@@ -5853,7 +5920,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  		dsackBlock := rcvdSeg.parsedOptions.SACKBlocks[0]
  		numDSACK := uint64(dsackBlock.End-dsackBlock.Start) / uint64(s.MaxPayloadSize)
  		// numDSACK can be zero when DSACK is sent for subsegments.
-@@ -1385,39 +1659,98 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
+@@ -1385,39 +1647,98 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
  			numDSACK = 1
  		}
  		s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(numDSACK)
@@ -5974,7 +6041,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  // checkDSACK checks if a DSACK is reported.
  func checkDSACK(rcvdSeg *segment) bool {
  	n := len(rcvdSeg.parsedOptions.SACKBlocks)
-@@ -1559,6 +1892,7 @@ func (s *sender) inRecovery() bool {
+@@ -1559,6 +1880,7 @@ func (s *sender) inRecovery() bool {
  // +checklocksexclude:s.rtt.rttMutex
  func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  	bestRTT := unknownRTT
@@ -5982,7 +6049,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  
  	// Check if we can extract an RTT measurement from this ack. Measure against
  	// the ACK's ingress time (rcvdSeg.rcvdTime), not the current clock: if the
-@@ -1576,8 +1910,20 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1576,8 +1898,20 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		s.ep.updateRecentTimestamp(rcvdSeg.parsedOptions.TSVal, s.MaxSentAck, rcvdSeg.sequenceNumber)
  	}
  
@@ -6003,7 +6070,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  	if s.ep.SACKPermitted {
  		for _, sb := range rcvdSeg.parsedOptions.SACKBlocks {
  			// Only insert the SACK block if the following holds
-@@ -1593,7 +1939,21 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1593,7 +1927,21 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  			// which have start/end before sndUna and are used to
  			// indicate spurious retransmissions.
  			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
@@ -6026,7 +6093,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  				rcvdSeg.hasNewSACKInfo = true
  			}
  		}
-@@ -1612,7 +1972,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1612,7 +1960,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		//		RACK.fack, then the corresponding packet has been
  		//		reordered and RACK.reord is set to TRUE.
  		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
@@ -6035,7 +6102,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  		}
  		s.SetPipe()
  	}
-@@ -1696,6 +2056,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1696,6 +2044,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		// Remove all acknowledged data from the write list.
  		acked := s.SndUna.Size(ack)
  		s.SndUna = ack
@@ -6044,7 +6111,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  		ackLeft := acked
  		originalOutstanding := s.Outstanding
  		for ackLeft > 0 {
-@@ -1709,11 +2071,25 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1709,11 +2059,25 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  			}
  
  			datalen := seg.logicalLen()
@@ -6071,7 +6138,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  				break
  			}
  
-@@ -1727,6 +2103,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1727,6 +2091,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  				s.rc.detectReorder(seg)
  			}
  
@@ -6081,7 +6148,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  			s.writeList.Remove(seg)
  
  			// If SACK is enabled then only reduce outstanding if
-@@ -1741,8 +2120,17 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1741,8 +2108,17 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  			ackLeft -= datalen
  		}
  
@@ -6100,7 +6167,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  
  		// Eifel compares the ACK's echo to the retransmission time (RFC 3522, section 3.2).
  		// Like Linux, treat a zero echo as unavailable for this comparison.
-@@ -1755,13 +2143,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1755,13 +2131,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		if !s.FastRecovery.Active {
  			s.cc.Update(originalOutstanding-s.Outstanding, bestRTT, rcvdSeg.rcvdTime)
  			if s.FastRecovery.Last.LessThan(s.SndUna) {
@@ -6116,7 +6183,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  				s.reorderTimer.disable()
  			}
  		}
-@@ -1789,6 +2177,16 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1789,6 +2165,16 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		}
  	}
  
@@ -6133,7 +6200,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  	if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
  		// Update RACK reorder window.
  		// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
-@@ -1813,6 +2211,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+@@ -1813,6 +2199,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
  		}
  	}
  
@@ -6144,7 +6211,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  	// Now that we've popped all acknowledged data from the retransmit
  	// queue, retransmit if needed.
  	if s.FastRecovery.Active && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection == 0 {
-@@ -1847,10 +2249,36 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
+@@ -1847,10 +2237,36 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
  		}
  	}
  	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
@@ -6183,7 +6250,7 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..c24e0e903f9f15940856d2012f3693ed
  
  	if seg.payloadSize() != 0 {
  		switch {
-@@ -1858,12 +2286,17 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
+@@ -1858,12 +2274,17 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
  			if !s.resendTimer.enabled() {
  				s.resendTimer.enable(s.RTO)
  			}

@@ -284,6 +284,35 @@ func (b *brutalController) duration(n int) time.Duration {
 	return max(time.Nanosecond, time.Duration(int64(n)*int64(time.Second)/b.rate))
 }
 
+// A batch covers up to 4 ms at the paced rate, but no more than 32 segments
+// unless 1 ms alone exceeds that. Every batch costs a timer wakeup, a pass
+// through the WireGuard pipeline and a send syscall, whatever its size.
+// Once a group is booked further ahead than brutalBacklog, senders return to
+// 1 ms so that many bulk flows do not delay a short one.
+const (
+	brutalBatchTime     = 4 * time.Millisecond
+	brutalBatchSegments = 32
+	brutalBacklog       = 8 * time.Millisecond
+)
+
+// brutalBatch returns whole segments worth about d at rate, at least two.
+func brutalBatch(rate int64, mss int, d time.Duration) int {
+	return int(max(2, rate*int64(d/time.Millisecond)/1024/int64(mss))) * mss
+}
+
+func (b *brutalController) batchLimit() int {
+	rate, mss := b.rate, b.s.MaxPayloadSize
+	if b.limits != nil {
+		if upload := b.limits.upload.rate; upload > 0 {
+			rate = min(rate, upload)
+		}
+		if b.client != nil {
+			rate = min(rate, b.client.rate)
+		}
+	}
+	return max(brutalBatch(rate, mss, time.Millisecond), min(brutalBatch(rate, mss, brutalBatchTime), brutalBatchSegments*mss))
+}
+
 // reserve and refund run under the group lock. A sender may have already
 // armed a timer for any interval outside gaps, so those deadlines stay fixed.
 func (b *brutalController) reserve(now tcpip.MonotonicTime, bytes, quantum int) {
@@ -313,6 +342,9 @@ func (b *brutalController) reserve(now tcpip.MonotonicTime, bytes, quantum int) 
 	b.start = g.next
 	if b.start.Before(floor) {
 		b.start = floor
+	}
+	if b.start.Sub(now) > brutalBacklog {
+		bytes = min(bytes, brutalBatch(b.rate, quantum, time.Millisecond))
 	}
 	b.reserved = b.duration(bytes)
 	g.next = b.start.Add(b.reserved)

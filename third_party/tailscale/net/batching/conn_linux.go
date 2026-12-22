@@ -18,7 +18,6 @@ import (
 	"time"
 	"unsafe"
 
-	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 	"tailscale.com/control/controlknobs"
@@ -686,14 +685,11 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, rxqOverflowsMetr
 			},
 		},
 	}
-	switch network {
-	case "udp4":
-		b.xpc = ipv4.NewPacketConn(uc)
-	case "udp6":
-		b.xpc = ipv6.NewPacketConn(uc)
-	default:
-		panic("bogus network")
+	xpc, err := newMmsgConn(uc)
+	if err != nil {
+		return pconn
 	}
+	b.xpc = xpc
 	var txOffload bool
 	txOffload, b.rxOffload = tryEnableUDPOffload(uc, knobs)
 	b.txOffload.Store(txOffload)

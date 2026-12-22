@@ -1,3 +1,34 @@
+diff --git a/net/batching/conn_linux.go b/net/batching/conn_linux.go
+index ccdca10b09bddf93dd97001f041a1bcc2ecbda59..6448acb2822077cec629bc0e13e1d62e53eaeb30 100644
+--- a/net/batching/conn_linux.go
++++ b/net/batching/conn_linux.go
+@@ -18,7 +18,6 @@
+ 	"time"
+ 	"unsafe"
+ 
+-	"golang.org/x/net/ipv4"
+ 	"golang.org/x/net/ipv6"
+ 	"golang.org/x/sys/unix"
+ 	"tailscale.com/control/controlknobs"
+@@ -686,14 +685,11 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, rxqOverflowsMetr
+ 			},
+ 		},
+ 	}
+-	switch network {
+-	case "udp4":
+-		b.xpc = ipv4.NewPacketConn(uc)
+-	case "udp6":
+-		b.xpc = ipv6.NewPacketConn(uc)
+-	default:
+-		panic("bogus network")
++	xpc, err := newMmsgConn(uc)
++	if err != nil {
++		return pconn
+ 	}
++	b.xpc = xpc
+ 	var txOffload bool
+ 	txOffload, b.rxOffload = tryEnableUDPOffload(uc, knobs)
+ 	b.txOffload.Store(txOffload)
 diff --git a/net/batching/conn_linux_test.go b/net/batching/conn_linux_test.go
 index 91d29d39736e8e8a9cc0fff27add2f66b3bc817b..52589f5ae2d44fad62977e7d946cb09cdb88b27d 100644
 --- a/net/batching/conn_linux_test.go
@@ -64,5 +95,370 @@ index 91d29d39736e8e8a9cc0fff27add2f66b3bc817b..52589f5ae2d44fad62977e7d946cb09c
 +	n, err := c.ReadBatch(slab, packets)
 +	if err != nil || n != 1 || slab[packets[0].Offset] != 42 || packets[0].Size != 1 {
 +		t.Fatalf("ReadBatch = %d, %v, first packet %+v", n, err, packets[0])
++	}
++}
+diff --git a/net/batching/mmsg_linux.go b/net/batching/mmsg_linux.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0296dd6b89a4833e59db60e3b9ef33d83033bb3
+--- /dev/null
++++ b/net/batching/mmsg_linux.go
+@@ -0,0 +1,231 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package batching
++
++import (
++	"encoding/binary"
++	"net"
++	"os"
++	"strconv"
++	"sync"
++	"syscall"
++	"unsafe"
++
++	"golang.org/x/net/ipv6"
++	"golang.org/x/sys/unix"
++)
++
++// mmsgConn batches i/o on a UDP socket like golang.org/x/net/ipv4.PacketConn
++// and ipv6.PacketConn, but with raw system calls.
++//
++// The socket is nonblocking, so neither call sleeps in the kernel. Telling the
++// Go scheduler about them anyway is expensive on a paced sender, which goes
++// idle between batches: the first ordinary system call after an idle period
++// wakes the runtime's monitor thread, which then polls every 20 µs, and a call
++// that outlasts one poll loses its P to another thread. On a single slow core
++// this costs more than encrypting the packets.
++type mmsgConn struct {
++	pc  *net.UDPConn
++	rc  syscall.RawConn
++	ops sync.Pool // of *mmsgOp
++
++	// The following belong to ReadBatch, which must not run concurrently.
++	// Message addresses are valid until the next call.
++	readAddrs []net.UDPAddr
++	zones     map[uint32]string
++}
++
++func newMmsgConn(pc *net.UDPConn) (*mmsgConn, error) {
++	rc, err := pc.SyscallConn()
++	if err != nil {
++		return nil, err
++	}
++	c := &mmsgConn{pc: pc, rc: rc}
++	c.ops.New = func() any {
++		op := new(mmsgOp)
++		op.fn = op.run
++		return op
++	}
++	return c, nil
++}
++
++type mmsghdr struct {
++	hdr unix.Msghdr
++	n   uint32
++}
++
++// mmsgOp holds the kernel structures for one call. fn is op.run, bound once so
++// that passing it to RawConn does not allocate.
++type mmsgOp struct {
++	trap  uintptr
++	hdrs  []mmsghdr
++	iovs  []unix.Iovec
++	names []unix.RawSockaddrInet6 // large enough for either family
++	fn    func(fd uintptr) bool
++	n     int
++	errno syscall.Errno
++}
++
++func (op *mmsgOp) run(fd uintptr) bool {
++	n, _, errno := syscall.RawSyscall6(op.trap, fd, uintptr(unsafe.Pointer(&op.hdrs[0])), uintptr(len(op.hdrs)), unix.MSG_DONTWAIT, 0, 0)
++	op.n, op.errno = int(n), errno
++	return errno != syscall.EAGAIN
++}
++
++func (c *mmsgConn) getOp(trap uintptr, msgs []ipv6.Message) *mmsgOp {
++	op := c.ops.Get().(*mmsgOp)
++	op.trap, op.n, op.errno = trap, 0, 0
++	iovs := 0
++	for i := range msgs {
++		iovs += len(msgs[i].Buffers)
++	}
++	if cap(op.hdrs) < len(msgs) {
++		op.hdrs = make([]mmsghdr, len(msgs))
++		op.names = make([]unix.RawSockaddrInet6, len(msgs))
++	}
++	if cap(op.iovs) < iovs {
++		op.iovs = make([]unix.Iovec, iovs)
++	}
++	op.hdrs, op.names, op.iovs = op.hdrs[:len(msgs)], op.names[:len(msgs)], op.iovs[:iovs]
++	rest := op.iovs
++	for i := range msgs {
++		m, h := &msgs[i], &op.hdrs[i].hdr
++		for j, b := range m.Buffers {
++			if len(b) > 0 {
++				rest[j].Base = &b[0]
++				rest[j].SetLen(len(b))
++			}
++		}
++		if len(m.Buffers) > 0 {
++			h.Iov = &rest[0]
++			h.SetIovlen(len(m.Buffers))
++			rest = rest[len(m.Buffers):]
++		}
++		if len(m.OOB) > 0 {
++			h.Control = &m.OOB[0]
++			h.SetControllen(len(m.OOB))
++		}
++		h.Name = (*byte)(unsafe.Pointer(&op.names[i]))
++	}
++	return op
++}
++
++// putOp drops every reference to packet memory before reuse.
++func (c *mmsgConn) putOp(op *mmsgOp) {
++	clear(op.hdrs)
++	clear(op.iovs)
++	clear(op.names)
++	c.ops.Put(op)
++}
++
++func (c *mmsgConn) opError(op, call string, err error, errno syscall.Errno) error {
++	if err == nil {
++		if errno == 0 {
++			return nil
++		}
++		err = os.NewSyscallError(call, errno)
++	}
++	return &net.OpError{Op: op, Net: "udp", Source: c.pc.LocalAddr(), Err: err}
++}
++
++func (c *mmsgConn) ReadBatch(msgs []ipv6.Message, _ int) (int, error) {
++	if len(msgs) == 0 {
++		return 0, nil
++	}
++	op := c.getOp(unix.SYS_RECVMMSG, msgs)
++	defer c.putOp(op)
++	for i := range op.hdrs {
++		op.hdrs[i].hdr.Namelen = unix.SizeofSockaddrInet6
++	}
++	err := c.rc.Read(op.fn)
++	if err := c.opError("read", "recvmmsg", err, op.errno); err != nil {
++		return 0, err
++	}
++	if len(c.readAddrs) < op.n {
++		c.readAddrs = make([]net.UDPAddr, len(msgs))
++	}
++	for i := range op.n {
++		h := &op.hdrs[i]
++		msgs[i].N = int(h.n)
++		msgs[i].NN = int(h.hdr.Controllen)
++		msgs[i].Flags = int(h.hdr.Flags)
++		msgs[i].Addr = c.readAddr(&c.readAddrs[i], &op.names[i])
++	}
++	return op.n, nil
++}
++
++func (c *mmsgConn) readAddr(a *net.UDPAddr, name *unix.RawSockaddrInet6) *net.UDPAddr {
++	a.Zone = ""
++	if name.Family == unix.AF_INET {
++		sa := (*unix.RawSockaddrInet4)(unsafe.Pointer(name))
++		a.IP = append(a.IP[:0], sa.Addr[:]...)
++	} else {
++		a.IP = append(a.IP[:0], name.Addr[:]...)
++		if name.Scope_id != 0 {
++			a.Zone = c.zone(name.Scope_id)
++		}
++	}
++	// The port has the same offset in both families, in network byte order.
++	a.Port = int(binary.BigEndian.Uint16((*[2]byte)(unsafe.Pointer(&name.Port))[:]))
++	return a
++}
++
++func (c *mmsgConn) zone(index uint32) string {
++	name, ok := c.zones[index]
++	if !ok {
++		name = strconv.Itoa(int(index))
++		if ifi, err := net.InterfaceByIndex(int(index)); err == nil {
++			name = ifi.Name
++		}
++		if c.zones == nil {
++			c.zones = make(map[uint32]string)
++		}
++		c.zones[index] = name
++	}
++	return name
++}
++
++func (c *mmsgConn) WriteBatch(msgs []ipv6.Message, _ int) (int, error) {
++	if len(msgs) == 0 {
++		return 0, nil
++	}
++	op := c.getOp(unix.SYS_SENDMMSG, msgs)
++	defer c.putOp(op)
++	for i := range msgs {
++		n, err := putSockaddr(&op.names[i], msgs[i].Addr.(*net.UDPAddr))
++		if err != nil {
++			return 0, c.opError("write", "", err, 0)
++		}
++		op.hdrs[i].hdr.Namelen = n
++	}
++	err := c.rc.Write(op.fn)
++	if err := c.opError("write", "sendmmsg", err, op.errno); err != nil {
++		return 0, err
++	}
++	return op.n, nil
++}
++
++func putSockaddr(name *unix.RawSockaddrInet6, a *net.UDPAddr) (uint32, error) {
++	binary.BigEndian.PutUint16((*[2]byte)(unsafe.Pointer(&name.Port))[:], uint16(a.Port))
++	if ip4 := a.IP.To4(); ip4 != nil {
++		sa := (*unix.RawSockaddrInet4)(unsafe.Pointer(name))
++		sa.Family = unix.AF_INET
++		copy(sa.Addr[:], ip4)
++		return unix.SizeofSockaddrInet4, nil
++	}
++	name.Family = unix.AF_INET6
++	copy(name.Addr[:], a.IP)
++	if a.Zone != "" {
++		index, err := strconv.ParseUint(a.Zone, 10, 32)
++		if err != nil {
++			ifi, err := net.InterfaceByName(a.Zone)
++			if err != nil {
++				return 0, err
++			}
++			index = uint64(ifi.Index)
++		}
++		name.Scope_id = uint32(index)
++	}
++	return unix.SizeofSockaddrInet6, nil
++}
+diff --git a/net/batching/mmsg_linux_test.go b/net/batching/mmsg_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a69fcecb0ded8bfecabcf40a5bfa08c7fc0c2724
+--- /dev/null
++++ b/net/batching/mmsg_linux_test.go
+@@ -0,0 +1,122 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package batching
++
++import (
++	"bytes"
++	"errors"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"tailscale.com/net/packet"
++	"tailscale.com/types/nettype"
++)
++
++func upgradedConn(t testing.TB, network, addr string) (*linuxBatchingConn, netip.AddrPort) {
++	t.Helper()
++	uc, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(addr)))
++	if err != nil {
++		t.Skipf("%s: %v", network, err)
++	}
++	t.Cleanup(func() { uc.Close() })
++	c, ok := TryUpgradeToConn(nettype.PacketConn(uc), network, "", nil).(*linuxBatchingConn)
++	if !ok {
++		t.Skip("no batching support")
++	}
++	return c, uc.LocalAddr().(*net.UDPAddr).AddrPort()
++}
++
++func readAll(t testing.TB, c *linuxBatchingConn, want int, from netip.AddrPort) [][]byte {
++	t.Helper()
++	c.SetReadDeadline(time.Now().Add(5 * time.Second))
++	slab := make([]byte, 4*ReadSlabMultiple)
++	packets := make([]ReceivedPacket, 4*MinimumReadBatchSize)
++	var got [][]byte
++	for len(got) < want {
++		n, err := c.ReadBatch(slab, packets)
++		if err != nil {
++			t.Fatalf("after %d of %d packets: %v", len(got), want, err)
++		}
++		for _, p := range packets[:n] {
++			if p.Source != from {
++				t.Fatalf("source %v, want %v", p.Source, from)
++			}
++			got = append(got, bytes.Clone(slab[p.Offset:p.Offset+p.Size]))
++		}
++	}
++	return got
++}
++
++// The batch must survive real sockets in both address families, with and
++// without segmentation offload, including mixed sizes that split a GSO run.
++func TestMmsgConnRoundTrip(t *testing.T) {
++	for _, tc := range []struct{ network, addr string }{{"udp4", "127.0.0.1:0"}, {"udp6", "[::1]:0"}} {
++		for _, offload := range []bool{true, false} {
++			t.Run(tc.network, func(t *testing.T) {
++				tx, txAddr := upgradedConn(t, tc.network, tc.addr)
++				rx, rxAddr := upgradedConn(t, tc.network, tc.addr)
++				if !offload {
++					tx.txOffload.Store(false)
++				}
++				for round := range 3 { // reuses pooled headers with other lengths
++					var bufs [][]byte
++					for i := range 40 >> round {
++						size := 1200
++						if i%7 == 6 {
++							size = 100 + i
++						}
++						// Spare capacity lets the GSO path append in place.
++						b := make([]byte, size, 64<<10)
++						for j := range b {
++							b[j] = byte(i + j + round)
++						}
++						bufs = append(bufs, b)
++					}
++					if err := tx.WriteBatchTo(bufs, rxAddr, packet.GeneveHeader{}, 0); err != nil {
++						t.Fatal(err)
++					}
++					got := readAll(t, rx, len(bufs), txAddr)
++					if len(got) != len(bufs) {
++						t.Fatalf("got %d packets, want %d", len(got), len(bufs))
++					}
++					for i := range bufs {
++						if !bytes.Equal(got[i], bufs[i]) {
++							t.Fatalf("round %d packet %d differs (%d vs %d bytes)", round, i, len(got[i]), len(bufs[i]))
++						}
++					}
++				}
++			})
++		}
++	}
++}
++
++// ReadBatch must sleep in the poller until data arrives, and both a deadline
++// and a close have to interrupt it with the errors callers test for.
++func TestMmsgConnBlocksAndUnblocks(t *testing.T) {
++	rx, rxAddr := upgradedConn(t, "udp4", "127.0.0.1:0")
++	tx, txAddr := upgradedConn(t, "udp4", "127.0.0.1:0")
++	time.AfterFunc(50*time.Millisecond, func() {
++		tx.WriteBatchTo([][]byte{[]byte("late")}, rxAddr, packet.GeneveHeader{}, 0)
++	})
++	if got := readAll(t, rx, 1, txAddr); string(got[0]) != "late" {
++		t.Fatalf("got %q", got[0])
++	}
++	slab := make([]byte, ReadSlabMultiple)
++	packets := make([]ReceivedPacket, MinimumReadBatchSize)
++	rx.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
++	var ne net.Error
++	if _, err := rx.ReadBatch(slab, packets); !errors.As(err, &ne) || !ne.Timeout() {
++		t.Fatalf("deadline: %v", err)
++	}
++	rx.SetReadDeadline(time.Time{})
++	time.AfterFunc(20*time.Millisecond, func() { rx.Close() })
++	if _, err := rx.ReadBatch(slab, packets); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("close: %v", err)
++	}
++	if err := rx.WriteBatchTo([][]byte{[]byte("x")}, txAddr, packet.GeneveHeader{}, 0); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("write after close: %v", err)
 +	}
 +}

@@ -1,12 +1,12 @@
 diff --git a/go.mod b/go.mod
-index 0535e305395d147513b09e030540edb65d9b55d2..f8e6b2ee5eb3d812087ff85ecf10638235292c29 100644
+index 0535e305395d147513b09e030540edb65d9b55d2..a9aa2e35fc20610b16365e9318be28b4e18fe6ba 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -1,16 +1,17 @@
  module github.com/Diniboy1123/usque
  
 -go 1.25.5
-+go 1.26.0
++go 1.27.3
  
  require (
 -	github.com/Diniboy1123/connect-ip-go v0.0.0-20251011145655-7be32d5976d9
@@ -24,19 +24,22 @@ index 0535e305395d147513b09e030540edb65d9b55d2..f8e6b2ee5eb3d812087ff85ecf106382
  )
  
  require (
-@@ -21,12 +22,19 @@ require (
+@@ -19,14 +20,22 @@ require (
+ 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+ 	github.com/quic-go/qpack v0.6.0 // indirect
  	github.com/spf13/pflag v1.0.10 // indirect
++	github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889 // indirect
  	github.com/vishvananda/netns v0.0.5 // indirect
  	go.uber.org/mock v0.6.0 // indirect
 -	golang.org/x/crypto v0.49.0 // indirect
-+	golang.org/x/crypto v0.54.0 // indirect
++	golang.org/x/crypto v0.57.0 // indirect
  	golang.org/x/exp v0.0.0-20260312153236-7ab1446f8b90 // indirect
 -	golang.org/x/net v0.52.0 // indirect
 -	golang.org/x/sys v0.42.0 // indirect
 -	golang.org/x/text v0.35.0 // indirect
-+	golang.org/x/net v0.56.0 // indirect
-+	golang.org/x/sys v0.47.0 // indirect
-+	golang.org/x/text v0.40.0 // indirect
++	golang.org/x/net v0.60.0 // indirect
++	golang.org/x/sys v0.48.0 // indirect
++	golang.org/x/text v0.42.0 // indirect
  	golang.org/x/time v0.15.0 // indirect
  	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 -	gvisor.dev/gvisor v0.0.0-20260408064518-65a410b0d584 // indirect
@@ -50,7 +53,7 @@ index 0535e305395d147513b09e030540edb65d9b55d2..f8e6b2ee5eb3d812087ff85ecf106382
 +
 +replace github.com/Diniboy1123/connect-ip-go => ../connect-ip-go
 diff --git a/go.sum b/go.sum
-index 1d427636384599fa1a9f833dba0d2562ef91bb67..93213d88aeb11302882a44b921689de539770c2a 100644
+index 1d427636384599fa1a9f833dba0d2562ef91bb67..9e36f88f0e6c8f7608fb6b4ec201763b0381e0aa 100644
 --- a/go.sum
 +++ b/go.sum
 @@ -1,20 +1,14 @@
@@ -76,7 +79,7 @@ index 1d427636384599fa1a9f833dba0d2562ef91bb67..93213d88aeb11302882a44b921689de5
  github.com/russross/blackfriday/v2 v2.1.0/go.mod h1:+Rmxgy9KzJVeS9/2gXHxylqXiyQDYRxCVz55jmeOWTM=
  github.com/songgao/water v0.0.0-20200317203138-2b4b6d7c09d8 h1:TG/diQgUe0pntT/2D9tmUCz4VNwm9MfrtPr0SU2qSX8=
  github.com/songgao/water v0.0.0-20200317203138-2b4b6d7c09d8/go.mod h1:P5HUIBuIWKbyjl083/loAegFkfbFNx5i2qEP4CNbm7E=
-@@ -23,8 +17,8 @@ github.com/spf13/cobra v1.10.2/go.mod h1:7C1pvHqHw5A4vrJfjNwvOdzYu0Gml16OCs2GRiT
+@@ -23,8 +17,10 @@ github.com/spf13/cobra v1.10.2/go.mod h1:7C1pvHqHw5A4vrJfjNwvOdzYu0Gml16OCs2GRiT
  github.com/spf13/pflag v1.0.9/go.mod h1:McXfInJRrz4CZXVZOBLb0bTZqETkiAhM9Iw0y3An2Bg=
  github.com/spf13/pflag v1.0.10 h1:4EBh2KAYBwaONj6b2Ye1GiHfwjqyROoF4RwYO+vPwFk=
  github.com/spf13/pflag v1.0.10/go.mod h1:McXfInJRrz4CZXVZOBLb0bTZqETkiAhM9Iw0y3An2Bg=
@@ -84,10 +87,12 @@ index 1d427636384599fa1a9f833dba0d2562ef91bb67..93213d88aeb11302882a44b921689de5
 -github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 +github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 +github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
++github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889 h1:+09PwX5hiw7SSqiZfQ186I4e/UGLeml0ocuyd1F84xQ=
++github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889/go.mod h1:Hl7pyu83xNjc1LY5e9apq2mWm8Hl76wRtJbwZ2XISqY=
  github.com/things-go/go-socks5 v0.1.1 h1:48hy9cHEXPKeG91G/g4n8zW4uynzPUQy/FkcrJ7r5AY=
  github.com/things-go/go-socks5 v0.1.1/go.mod h1:1YBHVYG7Oli5ae+Pwkp630cPAwY1pjUPmohO1n0Emg0=
  github.com/vishvananda/netlink v1.3.1 h1:3AEMt62VKqz90r0tmNhog0r/PpWKmrEShJU0wJW6bV0=
-@@ -36,26 +30,22 @@ github.com/yosida95/uritemplate/v3 v3.0.2/go.mod h1:ILOh0sOhIJR3+L/8afwt/kE++YT0
+@@ -36,26 +32,30 @@ github.com/yosida95/uritemplate/v3 v3.0.2/go.mod h1:ILOh0sOhIJR3+L/8afwt/kE++YT0
  go.uber.org/mock v0.6.0 h1:hyF9dfmbgIX5EfOdasqLsWD6xqpNZlXblLB/Dbnwv3Y=
  go.uber.org/mock v0.6.0/go.mod h1:KiVJ4BqZJaMj4svdfmHM0AUx4NJYO8ZNpPnZn1Z+BBU=
  go.yaml.in/yaml/v3 v3.0.4/go.mod h1:DhzuOOF2ATzADvBadXxruRBLzYTpT36CKvDb3+aBEFg=
@@ -97,12 +102,16 @@ index 1d427636384599fa1a9f833dba0d2562ef91bb67..93213d88aeb11302882a44b921689de5
 +go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
 +golang.org/x/crypto v0.54.0 h1:YLIA59K4fiNzHzjnZt2tUJQjQtUWfWbeHBqKtk3eScw=
 +golang.org/x/crypto v0.54.0/go.mod h1:KWL8ny2AZdGR2cWmzeHrp2azQPGogOv+HeQaVEXC2dk=
++golang.org/x/crypto v0.57.0 h1:3ZVCjf8Ggz7zneR/EHRVx68Ctf+2pmIMP2UFhh9cC6M=
++golang.org/x/crypto v0.57.0/go.mod h1:Fdz0i5U6CoizGwLda9DttjSk6qlZo25zYNtR+ycvuZA=
  golang.org/x/exp v0.0.0-20260312153236-7ab1446f8b90 h1:jiDhWWeC7jfWqR9c/uplMOqJ0sbNlNWv0UkzE0vX1MA=
  golang.org/x/exp v0.0.0-20260312153236-7ab1446f8b90/go.mod h1:xE1HEv6b+1SCZ5/uscMRjUBKtIxworgEcEi+/n9NQDQ=
 -golang.org/x/net v0.52.0 h1:He/TN1l0e4mmR3QqHMT2Xab3Aj3L9qjbhRm78/6jrW0=
 -golang.org/x/net v0.52.0/go.mod h1:R1MAz7uMZxVMualyPXb+VaqGSa3LIaUqk0eEt3w36Sw=
 +golang.org/x/net v0.56.0 h1:Rw8j/hFzGvJUZwNBXnAtf5sVDVt+65SK2C7IxCxZt5o=
 +golang.org/x/net v0.56.0/go.mod h1:D3Ku6r+V6JROoZK144D2XfMHFcMq/0zSfLelVTCFKec=
++golang.org/x/net v0.60.0 h1:79p50tfZlm0J9YfoDsSi639qSXNGVwEzOPLCxM2FsYU=
++golang.org/x/net v0.60.0/go.mod h1:2DA/G1UfVbCpQPeWTmMPGY7Cs2PkBkwu743bVX5PIVg=
  golang.org/x/sys v0.2.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
  golang.org/x/sys v0.10.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
 -golang.org/x/sys v0.42.0 h1:omrd2nAlyT5ESRdCLYdm3+fMfNFE/+Rf4bDIQImRJeo=
@@ -111,8 +120,12 @@ index 1d427636384599fa1a9f833dba0d2562ef91bb67..93213d88aeb11302882a44b921689de5
 -golang.org/x/text v0.35.0/go.mod h1:khi/HExzZJ2pGnjenulevKNX1W67CUy0AsXcNubPGCA=
 +golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
 +golang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
++golang.org/x/sys v0.48.0 h1:bbX/i/6MgT9BVLM9RT1thmxL04yeTAhbEz4SyadbXoo=
++golang.org/x/sys v0.48.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
 +golang.org/x/text v0.40.0 h1:Ub2Z6/xjgF1WrYQz2nuITOEegKFtiIy+rieRJ5lHZKs=
 +golang.org/x/text v0.40.0/go.mod h1:hpnzDAfGV753zIKo+wk3u1bVKCGPbrnF7+7LBF/UHVY=
++golang.org/x/text v0.42.0 h1:JbOZXgfeCPU9gacVtYliJqOhD+zhrEqK4LfdpmlUZqI=
++golang.org/x/text v0.42.0/go.mod h1:ojzP1Z+2QtioaF8DTtO8K5q7JWVVYwZKenzujK0Zd0E=
  golang.org/x/time v0.15.0 h1:bbrp8t3bGUeFOx08pvsMYRTCVSMk89u4tKbNOZbp88U=
  golang.org/x/time v0.15.0/go.mod h1:Y4YMaQmXwGQZoFaVFk4YpCt4FLQMYKZe9oeV/f4MSno=
  golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 h1:B82qJJgjvYKsXS9jeunTOisW56dUokqW/FOteYJJ/yg=

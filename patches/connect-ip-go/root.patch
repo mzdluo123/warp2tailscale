@@ -828,10 +828,10 @@ index 1ef92df8c6811f1888cf27df13b1fecd98aac915..5b6840422afa641d37cab327b41b6f3c
 +	require.Equal(t, 1, n)
 +}
 diff --git a/go.mod b/go.mod
-index e4e1da523dafcac3c07a34b7315794a7f9da7ba9..78744e6846a7f2d605eded49477cc54f1d9f54d7 100644
+index e4e1da523dafcac3c07a34b7315794a7f9da7ba9..8d679b373f2b204e2a903782a3e411eb3ad19fb1 100644
 --- a/go.mod
 +++ b/go.mod
-@@ -1,22 +1,21 @@
+@@ -1,22 +1,22 @@
  module github.com/Diniboy1123/connect-ip-go
  
 -go 1.24
@@ -858,6 +858,7 @@ index e4e1da523dafcac3c07a34b7315794a7f9da7ba9..78744e6846a7f2d605eded49477cc54f
 -	golang.org/x/sys v0.35.0 // indirect
 -	golang.org/x/text v0.28.0 // indirect
 -	gopkg.in/yaml.v3 v3.0.1 // indirect
++	github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889 // indirect
 +	go.yaml.in/yaml/v3 v3.0.5 // indirect
 +	golang.org/x/crypto v0.54.0 // indirect
 +	golang.org/x/sys v0.47.0 // indirect
@@ -866,10 +867,10 @@ index e4e1da523dafcac3c07a34b7315794a7f9da7ba9..78744e6846a7f2d605eded49477cc54f
 +
 +replace github.com/quic-go/quic-go => ../quic-go
 diff --git a/go.sum b/go.sum
-index 31e603a6d244b901ebcc327598734f2bb4a0eab7..c3bb3bacb0d67bd8070d1d2bb8b313a6389ce7fe 100644
+index 31e603a6d244b901ebcc327598734f2bb4a0eab7..73b03819c06f8c2dd6311614cf7c4922bbf84b09 100644
 --- a/go.sum
 +++ b/go.sum
-@@ -1,36 +1,22 @@
+@@ -1,36 +1,24 @@
 -github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 -github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 -github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
@@ -895,6 +896,8 @@ index 31e603a6d244b901ebcc327598734f2bb4a0eab7..c3bb3bacb0d67bd8070d1d2bb8b313a6
 -github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 +github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 +github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
++github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889 h1:+09PwX5hiw7SSqiZfQ186I4e/UGLeml0ocuyd1F84xQ=
++github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889/go.mod h1:Hl7pyu83xNjc1LY5e9apq2mWm8Hl76wRtJbwZ2XISqY=
  github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
  github.com/yosida95/uritemplate/v3 v3.0.2/go.mod h1:ILOh0sOhIJR3+L/8afwt/kE++YT040gmv5BQTMR2HP4=
  go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=

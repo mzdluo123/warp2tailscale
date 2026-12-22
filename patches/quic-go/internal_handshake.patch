@@ -1,0 +1,69 @@
+diff --git a/internal/handshake/chacha20poly1305_amd64.go b/internal/handshake/chacha20poly1305_amd64.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..464ef747db1535bdbf75d4eb0dc1bd53f3b7fa8b
+--- /dev/null
++++ b/internal/handshake/chacha20poly1305_amd64.go
+@@ -0,0 +1,22 @@
++//go:build amd64 && gc && !purego
++
++package handshake
++
++import (
++	"crypto/cipher"
++
++	"golang.org/x/crypto/chacha20poly1305"
++	"golang.org/x/sys/cpu"
++
++	ssse3 "github.com/tailscale/wireguard-go/tsasm/amd64/chacha20poly1305"
++)
++
++// x/crypto only has an AVX2 kernel and otherwise runs generic Go.
++var useSSSE3ChaCha = ssse3.Available() && !(cpu.X86.HasAVX2 && cpu.X86.HasBMI2)
++
++func newChaCha20Poly1305(key []byte) (cipher.AEAD, error) {
++	if useSSSE3ChaCha {
++		return ssse3.New(key)
++	}
++	return chacha20poly1305.New(key)
++}
+diff --git a/internal/handshake/chacha20poly1305_other.go b/internal/handshake/chacha20poly1305_other.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..040beaac6f6029efacf45477097dbfe30b4485a1
+--- /dev/null
++++ b/internal/handshake/chacha20poly1305_other.go
+@@ -0,0 +1,13 @@
++//go:build !(amd64 && gc && !purego)
++
++package handshake
++
++import (
++	"crypto/cipher"
++
++	"golang.org/x/crypto/chacha20poly1305"
++)
++
++func newChaCha20Poly1305(key []byte) (cipher.AEAD, error) {
++	return chacha20poly1305.New(key)
++}
+diff --git a/internal/handshake/cipher_suite.go b/internal/handshake/cipher_suite.go
+index ca7c963fbc082605891d868d835b766bca937288..8cae9e3b4b450233965fea37b39b19e5ea0ecc8a 100644
+--- a/internal/handshake/cipher_suite.go
++++ b/internal/handshake/cipher_suite.go
+@@ -9,8 +9,6 @@ import (
+ 	"fmt"
+ 
+ 	"github.com/quic-go/quic-go/internal/protocol"
+-
+-	"golang.org/x/crypto/chacha20poly1305"
+ )
+ 
+ // These cipher suite implementations are copied from the standard library crypto/tls package.
+@@ -83,7 +81,7 @@ func aeadChaCha20Poly1305(key, nonceMask []byte) cipher.AEAD {
+ 	if len(nonceMask) != aeadNonceLength {
+ 		panic("tls: internal error: wrong nonce length")
+ 	}
+-	aead, err := chacha20poly1305.New(key)
++	aead, err := newChaCha20Poly1305(key)
+ 	if err != nil {
+ 		panic(err)
+ 	}

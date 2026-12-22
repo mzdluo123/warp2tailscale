@@ -9,8 +9,6 @@ import (
 	"fmt"
 
 	"github.com/quic-go/quic-go/internal/protocol"
-
-	"golang.org/x/crypto/chacha20poly1305"
 )
 
 // These cipher suite implementations are copied from the standard library crypto/tls package.
@@ -83,7 +81,7 @@ func aeadChaCha20Poly1305(key, nonceMask []byte) cipher.AEAD {
 	if len(nonceMask) != aeadNonceLength {
 		panic("tls: internal error: wrong nonce length")
 	}
-	aead, err := chacha20poly1305.New(key)
+	aead, err := newChaCha20Poly1305(key)
 	if err != nil {
 		panic(err)
 	}

@@ -281,3 +281,28 @@ index e72618637b4306f8310a5033e9c60f4524476f97..581c27043324c659eae9508a38eac3a3
 +		require.Equal(t, maxDatagramRcvQueueLen, newDatagramQueue(func() {}, utils.DefaultLogger, nil).rcvLimit, invalid)
 +	}
 +}
+diff --git a/go.mod b/go.mod
+index 36fecc7a509f58ed86a8fd2076f7470cba1ec1b3..477fa5bd44ca311329a08b6442d7ef1f5a6dcde6 100644
+--- a/go.mod
++++ b/go.mod
+@@ -6,6 +6,7 @@ require (
+ 	github.com/quic-go/go-ossfuzz-seeds v0.1.0
+ 	github.com/quic-go/qpack v0.6.0
+ 	github.com/stretchr/testify v1.12.1
++	github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889
+ 	go.uber.org/mock v0.5.2
+ 	golang.org/x/crypto v0.54.0
+ 	golang.org/x/net v0.56.0
+diff --git a/go.sum b/go.sum
+index 731060113605eb4875989323bdd1804870f19005..1d5f01297fd690ac256a00ccca701afc1916aac7 100644
+--- a/go.sum
++++ b/go.sum
+@@ -12,6 +12,8 @@ github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+
+ github.com/stretchr/testify v1.6.1/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
+ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
+ github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
++github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889 h1:+09PwX5hiw7SSqiZfQ186I4e/UGLeml0ocuyd1F84xQ=
++github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889/go.mod h1:Hl7pyu83xNjc1LY5e9apq2mWm8Hl76wRtJbwZ2XISqY=
+ github.com/yuin/goldmark v1.4.13/go.mod h1:6yULJ656Px+3vBD8DxQVa3kxgyrAnzto9xy5taEt/CY=
+ go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=
+ go.uber.org/mock v0.5.2/go.mod h1:wLlUxC2vVTPTaE3UD51E0BGOAElKrILxhVSDYQLld5o=

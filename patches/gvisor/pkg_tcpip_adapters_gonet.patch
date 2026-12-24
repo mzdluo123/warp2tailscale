@@ -1,8 +1,8 @@
 diff --git a/pkg/tcpip/adapters/gonet/gonet.go b/pkg/tcpip/adapters/gonet/gonet.go
-index cc2df7a5f02c48ce281298b64cd0ec472ca12646..a46e65976c8f8ed31b45a206ab1e3b7d5dea58c5 100644
+index cc2df7a5f02c48ce281298b64cd0ec472ca12646..b1e61254a67ef3910be12b87ac0254478240a294 100644
 --- a/pkg/tcpip/adapters/gonet/gonet.go
 +++ b/pkg/tcpip/adapters/gonet/gonet.go
-@@ -739,3 +739,59 @@ func (c *UDPConn) LocalAddr() net.Addr {
+@@ -739,3 +739,69 @@ func (c *UDPConn) LocalAddr() net.Addr {
  	}
  	return fullToUDPAddr(a)
  }
@@ -29,6 +29,16 @@ index cc2df7a5f02c48ce281298b64cd0ec472ca12646..a46e65976c8f8ed31b45a206ab1e3b7d
 +		return tcp.BrutalMetrics{}, false
 +	}
 +	return ep.BrutalMetrics()
++}
++
++// TailCopyMetrics reports copies of the end of write bursts and the loss
++// estimate that governs them, if configured.
++func (c *TCPConn) TailCopyMetrics() (tcp.TailCopyMetrics, bool) {
++	ep, ok := c.ep.(*tcp.Endpoint)
++	if !ok {
++		return tcp.TailCopyMetrics{}, false
++	}
++	return ep.TailCopyMetrics()
 +}
 +
 +// SetBrutal sets the pacing group, payload bytes per second and cwnd gain in tenths.

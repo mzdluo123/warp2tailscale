@@ -764,6 +764,16 @@ func (c *TCPConn) BrutalMetrics() (tcp.BrutalMetrics, bool) {
 	return ep.BrutalMetrics()
 }
 
+// TailCopyMetrics reports copies of the end of write bursts and the loss
+// estimate that governs them, if configured.
+func (c *TCPConn) TailCopyMetrics() (tcp.TailCopyMetrics, bool) {
+	ep, ok := c.ep.(*tcp.Endpoint)
+	if !ok {
+		return tcp.TailCopyMetrics{}, false
+	}
+	return ep.TailCopyMetrics()
+}
+
 // SetBrutal sets the pacing group, payload bytes per second and cwnd gain in tenths.
 func (c *TCPConn) SetBrutal(key string, rate int64, gain int) error {
 	return c.SetBrutalWithDataCopies(key, rate, gain, false)

@@ -45,6 +45,13 @@ tcp:
   client_send_buffer_bytes: 0  # Tailscale stack only (client downloads); 0 inherits send_buffer_bytes
   idle_timeout: 1h  # close a relayed TCP flow after no bytes in either direction; 0 uses 1h
   shutdown_grace_period: 2s
+  # Send the last packets of a response once more, so that losing one costs no extra
+  # round trip. Only for devices that lose about 2% or more, until below about 1%.
+  tail_copies:
+    enabled: false
+    delay: 15ms  # between a packet and its copy, 1ms..100ms
+    max_packets: 10  # copied per response, 1..256
+    share_percent: 5  # more copies for a continuing stream, as a share of its new data, 0..100
 policy:
   udp: all  # all / dns-only
   block_quic_443: true  # drop detected QUIC to UDP/443; false allows HTTP/3

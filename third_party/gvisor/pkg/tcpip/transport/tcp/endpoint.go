@@ -1234,6 +1234,8 @@ func (e *Endpoint) cleanupLocked() {
 		e.snd.pacingTimer.cleanup()
 		e.snd.reorderTimer.cleanup()
 		e.snd.corkTimer.cleanup()
+		e.snd.tail.timer.cleanup()
+		e.snd.tailLeave()
 	}
 
 	if e.finWait2Timer != nil {

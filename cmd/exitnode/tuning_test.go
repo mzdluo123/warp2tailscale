@@ -332,7 +332,9 @@ func TestTailCopyConfig(t *testing.T) {
 policy: {udp: all}
 congestion: {type: bbr}
 `
-	want := tcp.TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5, MaxCopies: 1}
+	want := tcp.TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5, MaxCopies: 1, MaxRate: 1_250_000}
+	observe := want
+	observe.ObserveOnly = true
 	for _, tc := range []struct {
 		yaml string
 		want tcp.TailCopySettings
@@ -341,7 +343,10 @@ congestion: {type: bbr}
 		{"", tcp.TailCopySettings{}, true},
 		{"tcp: {tail_copies: {delay: 20ms}}", tcp.TailCopySettings{}, true},
 		{"tcp: {tail_copies: {enabled: true}}", want, true},
-		{"tcp: {tail_copies: {enabled: true, delay: 20ms, max_packets: 4, share_percent: 0, max_copies: 2}}", tcp.TailCopySettings{Packets: 4, Delay: 20 * time.Millisecond, MaxCopies: 2}, true},
+		{"tcp: {tail_copies: {enabled: true, delay: 20ms, max_packets: 4, share_percent: 0, max_copies: 2, max_mbps_per_peer: 0}}", tcp.TailCopySettings{Packets: 4, Delay: 20 * time.Millisecond, MaxCopies: 2}, true},
+		{"tcp: {tail_copies: {enabled: true, observe_only: true}}", observe, true},
+		{"tcp: {tail_copies: {enabled: true, max_mbps_per_peer: -1}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, max_mbps_per_peer: 1000001}}", want, false},
 		{"tcp: {tail_copies: {enabled: true, delay: 0s}}", want, false},
 		{"tcp: {tail_copies: {enabled: true, delay: 101ms}}", want, false},
 		{"tcp: {tail_copies: {enabled: true, max_packets: 0}}", want, false},

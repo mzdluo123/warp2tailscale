@@ -205,7 +205,7 @@ func TestTailCopyRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	if mode == "tail" {
-		if err := tcp.ConfigureTailCopies(server, tcp.TailCopySettings{Packets: int(tailEnv("PACKETS", 10)), Delay: time.Duration(tailEnv("COPY_MS", 15) * float64(time.Millisecond)), SharePercent: int(tailEnv("SHARE", 5)), MaxCopies: int(tailEnv("COPIES", 1)), Always: tailEnv("ALWAYS", 0) != 0}); err != nil {
+		if err := tcp.ConfigureTailCopies(server, tcp.TailCopySettings{Packets: int(tailEnv("PACKETS", 10)), Delay: time.Duration(tailEnv("COPY_MS", 15) * float64(time.Millisecond)), SharePercent: int(tailEnv("SHARE", 5)), MaxCopies: int(tailEnv("COPIES", 1)), MaxRate: int64(tailEnv("MAX_MBPS", 10) * 125000), ObserveOnly: tailEnv("OBSERVE", 0) != 0, Always: tailEnv("ALWAYS", 0) != 0}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -360,9 +360,9 @@ func TestTailCopyRequests(t *testing.T) {
 	tail, _ := last.Load().TailCopyMetrics()
 	st := server.Stats().TCP
 	n := float64(len(resp))
-	fmt.Printf("TAILSIM mode=%s cc=%s bytes=%d loss=%g burst=%v seed=%d n=%d slow=%.1f%% mean=%.0f p50=%.0f p95=%.0f p99=%.0f req_p95=%.0f wire_per_payload=%.3f retrans/resp=%.3f rto/resp=%.4f measured_loss=%.3f se_slow=%.1f copies/resp=%.2f repaired/resp=%.3f est_loss=%.3f active=%t switches=%d\n",
+	fmt.Printf("TAILSIM mode=%s cc=%s bytes=%d loss=%g burst=%v seed=%d n=%d slow=%.1f%% mean=%.0f p50=%.0f p95=%.0f p99=%.0f req_p95=%.0f wire_per_payload=%.3f retrans/resp=%.3f rto/resp=%.4f measured_loss=%.3f se_slow=%.1f copies/resp=%.2f repaired/resp=%.3f est_loss=%.3f state=%s switches=%d skipped/resp=%.2f congested=%d\n",
 		mode, cc, size, tailEnv("LOSS", .15), burst, seed, len(resp), 100*float64(slow)/n, mean, pct(resp, .5), pct(resp, .95), pct(resp, .99), pct(total, .95),
 		float64(down.bytes.Load())/float64(size*conns*(reqs+1)), float64(st.Retransmits.Value())/n, float64(st.Timeouts.Value())/n, float64(down.lost.Load())/float64(down.packets.Load()),
 		100*math.Sqrt(float64(slow)/n*(1-float64(slow)/n)/n),
-		float64(tail.Copies)/n, float64(tail.Repaired)/n, tail.Loss, tail.Active, tail.Switches)
+		float64(tail.Copies)/n, float64(tail.Repaired)/n, tail.Loss, tail.State, tail.Switches, float64(tail.Skipped)/n, tail.Congested)
 }

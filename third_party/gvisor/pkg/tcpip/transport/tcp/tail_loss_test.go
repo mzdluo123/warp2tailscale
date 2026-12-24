@@ -36,9 +36,10 @@ func TestTailGate(t *testing.T) {
 			for i, s := range tc.steps {
 				now = now.Add(s.after)
 				if s.packets != 0 || s.lost != 0 {
-					d.record(now, s.packets, s.lost, 0)
+					d.record(now, s.packets, s.lost, 0, 0)
 				}
-				if on := d.active(now); on != s.on {
+				d.active(now)
+				if on := d.on.Load(); on != s.on {
 					t.Fatalf("step %d: on=%t with %v lost of %v", i, on, d.lost, d.packets)
 				}
 			}
@@ -230,7 +231,7 @@ func TestTailHeavyLoss(t *testing.T) {
 		packets, lost int
 		heavy         bool
 	}{{99, 20, false}, {1, 0, true}, {150, 0, true}, {50, 0, false}, {0, 9, false}, {0, 1, true}} {
-		if d.record(tcpip.MonotonicTime{}, s.packets, s.lost, 0); d.heavy.Load() != s.heavy {
+		if d.record(tcpip.MonotonicTime{}, s.packets, s.lost, 0, 0); d.heavy.Load() != s.heavy {
 			t.Fatalf("step %d: heavy=%t with %v lost of %v", i, !s.heavy, d.lost, d.packets)
 		}
 	}

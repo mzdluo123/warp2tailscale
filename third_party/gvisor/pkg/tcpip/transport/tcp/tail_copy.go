@@ -25,13 +25,19 @@ type TailCopySettings struct {
 	// Delay separates a copy from its original, so that one loss burst is
 	// less likely to take both.
 	Delay time.Duration
-	// SharePercent is what new payload adds to the allowance of a flight that
-	// goes on, such as a stream whose source delivers in pieces.
+	// SharePercent is how many copies 100 new packets add to the allowance of
+	// a flight that goes on, such as a stream whose source delivers in pieces.
 	SharePercent int
 	// MaxCopies is how often a packet is copied at most, Delay apart. Copies
 	// after the first are sent only to devices with heavy loss, where the
 	// first is often lost as well. 0 means 1.
 	MaxCopies int
+	// MaxRate bounds the copies of one device, in payload bytes per second.
+	// 0 means no bound.
+	MaxRate int64
+	// ObserveOnly estimates loss and counts the copies that would be sent,
+	// but sends none.
+	ObserveOnly bool
 	// Always sends copies whatever the loss, for tests and experiments.
 	// Otherwise a device gets them only while it loses packets (tail_loss.go).
 	Always bool
@@ -39,7 +45,7 @@ type TailCopySettings struct {
 
 // DefaultTailCopies returns the settings to start from.
 func DefaultTailCopies() TailCopySettings {
-	return TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5, MaxCopies: 1}
+	return TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5, MaxCopies: 1, MaxRate: 1_250_000}
 }
 
 // Validate reports settings out of range.
@@ -56,6 +62,8 @@ func (cfg TailCopySettings) Validate() error {
 		return fmt.Errorf("tail copy share must be 0..100 percent, got %d", cfg.SharePercent)
 	case cfg.MaxCopies < 0 || cfg.MaxCopies > 3:
 		return fmt.Errorf("tail copies of a packet must be 1..3, got %d", cfg.MaxCopies)
+	case cfg.MaxRate < 0:
+		return fmt.Errorf("tail copy rate must not be negative, got %d", cfg.MaxRate)
 	}
 	return nil
 }
@@ -75,7 +83,7 @@ func ConfigureTailCopies(st *stack.Stack, cfg TailCopySettings) error {
 type tailCopier struct {
 	cfg    TailCopySettings
 	timer  timer
-	budget int          // payload bytes this flight may still copy
+	budget int          // percent of a packet this flight may still copy
 	copied seqnum.Value // everything below was copied, or passed over
 	ranges *SACKScoreboard
 	again  header.SACKBlock // copied last, and to be copied again
@@ -114,12 +122,12 @@ func (s *sender) tailCopyNewData(seg *segment) {
 	if t.copied.LessThan(s.SndUna) {
 		t.copied = s.SndUna // or it falls out of the sequence window
 	}
-	limit := t.cfg.Packets * s.MaxPayloadSize
+	limit := t.cfg.Packets * 100
 	if s.SndUna == s.SndNxt {
 		t.budget = limit
 		return
 	}
-	t.budget = min(limit, t.budget+seg.payloadSize()*t.cfg.SharePercent/100)
+	t.budget = min(limit, t.budget+s.pCount(seg, s.MaxPayloadSize)*t.cfg.SharePercent)
 }
 
 // tailCopySchedule restarts the wait whenever sending stops on an empty queue.
@@ -130,7 +138,7 @@ func (s *sender) tailCopySchedule(dataSent bool) {
 	if t.cfg.Packets == 0 || !dataSent {
 		return
 	}
-	if s.writeNext != nil || !s.tailEligible() || !t.cfg.Always && !t.device.on.Load() {
+	if s.writeNext != nil || !s.tailEligible() || !t.cfg.Always && !t.device.copying.Load() {
 		t.timer.disable()
 		return
 	}
@@ -163,7 +171,7 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 		from = t.copied
 	}
 	// Find where the allowance, counted back from the end, begins.
-	left := t.budget
+	left := t.budget / 100
 	first := (*segment)(nil)
 	skip := 0
 	for seg := s.writeList.Back(); seg != nil; seg = seg.Prev() {
@@ -177,21 +185,17 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 		if seg.acked {
 			continue
 		}
-		if n > left {
-			// Only whole packets from the end of a GSO aggregate.
-			packets := (n + mss - 1) / mss
-			for skip = 0; skip < packets && n-skip*mss > left; skip++ {
-			}
-			if skip < packets {
-				first = seg
-			} else {
-				skip = 0
+		packets := (n + mss - 1) / mss
+		if packets > left {
+			// Only the last packets of a GSO aggregate.
+			if left > 0 {
+				first, skip = seg, packets-left
 			}
 			break
 		}
-		first, left = seg, left-n
+		first, left = seg, left-packets
 	}
-	sent, packets := 0, 0
+	sent, packets, skipped := 0, 0, 0
 	fresh := header.SACKBlock{Start: s.SndNxt, End: s.SndNxt}
 	for seg := first; seg != nil; seg = seg.Next() {
 		n := seg.payloadSize()
@@ -202,6 +206,10 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 		off := skip * mss
 		skip = 0
 		seq := seg.sequenceNumber.Add(seqnum.Size(off))
+		if t.cfg.ObserveOnly || !t.device.take(now, n-off, t.cfg.MaxRate) {
+			skipped += (n - off + mss - 1) / mss
+			continue
+		}
 		ts := s.ep.tsValNow()
 		if s.tailSend(seg, off) != nil {
 			break
@@ -224,11 +232,16 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 			})
 		}
 	}
-	if extra := len(t.records) - tailRecords; extra > 0 {
+	if extra := len(t.records) - tailRecords - t.cfg.Packets; extra > 0 {
 		t.records = slices.Delete(t.records, 0, extra)
 	}
 	t.copied = s.SndNxt
-	t.budget -= sent
+	t.budget -= 100 * (packets + skipped)
+	if skipped > 0 {
+		t.device.mu.Lock()
+		t.device.total.Skipped += uint64(skipped)
+		t.device.mu.Unlock()
+	}
 	if sent > 0 {
 		t.again, t.rounds = fresh, t.cfg.MaxCopies-1
 	} else {
@@ -247,6 +260,7 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 	t.sent += uint64(packets)
 	t.device.mu.Lock()
 	t.device.total.Copies += uint64(packets)
+	t.device.trial.copies += packets
 	t.device.mu.Unlock()
 	// Copies are paid for from the same pacing budget as other data.
 	switch cc := s.cc.(type) {
@@ -296,7 +310,7 @@ func (s *sender) tailCopyAgain(b header.SACKBlock) (sent, packets int) {
 		if off >= n {
 			continue
 		}
-		if s.tailSend(seg, off) != nil {
+		if !s.tail.device.take(s.ep.stack.Clock().NowMonotonic(), n-off, s.tail.cfg.MaxRate) || s.tailSend(seg, off) != nil {
 			break
 		}
 		sent += n - off

@@ -6513,10 +6513,10 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..d37fb8fdc4830fccb4685f4bb097f3c1
  
 diff --git a/pkg/tcpip/transport/tcp/tail_copy.go b/pkg/tcpip/transport/tcp/tail_copy.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392698e9486
+index 0000000000000000000000000000000000000000..e15a47af0843af29c1916184619ac797175a425a
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/tail_copy.go
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,340 @@
 +package tcp
 +
 +import (
@@ -6544,13 +6544,19 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +	// Delay separates a copy from its original, so that one loss burst is
 +	// less likely to take both.
 +	Delay time.Duration
-+	// SharePercent is what new payload adds to the allowance of a flight that
-+	// goes on, such as a stream whose source delivers in pieces.
++	// SharePercent is how many copies 100 new packets add to the allowance of
++	// a flight that goes on, such as a stream whose source delivers in pieces.
 +	SharePercent int
 +	// MaxCopies is how often a packet is copied at most, Delay apart. Copies
 +	// after the first are sent only to devices with heavy loss, where the
 +	// first is often lost as well. 0 means 1.
 +	MaxCopies int
++	// MaxRate bounds the copies of one device, in payload bytes per second.
++	// 0 means no bound.
++	MaxRate int64
++	// ObserveOnly estimates loss and counts the copies that would be sent,
++	// but sends none.
++	ObserveOnly bool
 +	// Always sends copies whatever the loss, for tests and experiments.
 +	// Otherwise a device gets them only while it loses packets (tail_loss.go).
 +	Always bool
@@ -6558,7 +6564,7 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +
 +// DefaultTailCopies returns the settings to start from.
 +func DefaultTailCopies() TailCopySettings {
-+	return TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5, MaxCopies: 1}
++	return TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5, MaxCopies: 1, MaxRate: 1_250_000}
 +}
 +
 +// Validate reports settings out of range.
@@ -6575,6 +6581,8 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +		return fmt.Errorf("tail copy share must be 0..100 percent, got %d", cfg.SharePercent)
 +	case cfg.MaxCopies < 0 || cfg.MaxCopies > 3:
 +		return fmt.Errorf("tail copies of a packet must be 1..3, got %d", cfg.MaxCopies)
++	case cfg.MaxRate < 0:
++		return fmt.Errorf("tail copy rate must not be negative, got %d", cfg.MaxRate)
 +	}
 +	return nil
 +}
@@ -6594,7 +6602,7 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +type tailCopier struct {
 +	cfg    TailCopySettings
 +	timer  timer
-+	budget int          // payload bytes this flight may still copy
++	budget int          // percent of a packet this flight may still copy
 +	copied seqnum.Value // everything below was copied, or passed over
 +	ranges *SACKScoreboard
 +	again  header.SACKBlock // copied last, and to be copied again
@@ -6633,12 +6641,12 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +	if t.copied.LessThan(s.SndUna) {
 +		t.copied = s.SndUna // or it falls out of the sequence window
 +	}
-+	limit := t.cfg.Packets * s.MaxPayloadSize
++	limit := t.cfg.Packets * 100
 +	if s.SndUna == s.SndNxt {
 +		t.budget = limit
 +		return
 +	}
-+	t.budget = min(limit, t.budget+seg.payloadSize()*t.cfg.SharePercent/100)
++	t.budget = min(limit, t.budget+s.pCount(seg, s.MaxPayloadSize)*t.cfg.SharePercent)
 +}
 +
 +// tailCopySchedule restarts the wait whenever sending stops on an empty queue.
@@ -6649,7 +6657,7 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +	if t.cfg.Packets == 0 || !dataSent {
 +		return
 +	}
-+	if s.writeNext != nil || !s.tailEligible() || !t.cfg.Always && !t.device.on.Load() {
++	if s.writeNext != nil || !s.tailEligible() || !t.cfg.Always && !t.device.copying.Load() {
 +		t.timer.disable()
 +		return
 +	}
@@ -6682,7 +6690,7 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +		from = t.copied
 +	}
 +	// Find where the allowance, counted back from the end, begins.
-+	left := t.budget
++	left := t.budget / 100
 +	first := (*segment)(nil)
 +	skip := 0
 +	for seg := s.writeList.Back(); seg != nil; seg = seg.Prev() {
@@ -6696,21 +6704,17 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +		if seg.acked {
 +			continue
 +		}
-+		if n > left {
-+			// Only whole packets from the end of a GSO aggregate.
-+			packets := (n + mss - 1) / mss
-+			for skip = 0; skip < packets && n-skip*mss > left; skip++ {
-+			}
-+			if skip < packets {
-+				first = seg
-+			} else {
-+				skip = 0
++		packets := (n + mss - 1) / mss
++		if packets > left {
++			// Only the last packets of a GSO aggregate.
++			if left > 0 {
++				first, skip = seg, packets-left
 +			}
 +			break
 +		}
-+		first, left = seg, left-n
++		first, left = seg, left-packets
 +	}
-+	sent, packets := 0, 0
++	sent, packets, skipped := 0, 0, 0
 +	fresh := header.SACKBlock{Start: s.SndNxt, End: s.SndNxt}
 +	for seg := first; seg != nil; seg = seg.Next() {
 +		n := seg.payloadSize()
@@ -6721,6 +6725,10 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +		off := skip * mss
 +		skip = 0
 +		seq := seg.sequenceNumber.Add(seqnum.Size(off))
++		if t.cfg.ObserveOnly || !t.device.take(now, n-off, t.cfg.MaxRate) {
++			skipped += (n - off + mss - 1) / mss
++			continue
++		}
 +		ts := s.ep.tsValNow()
 +		if s.tailSend(seg, off) != nil {
 +			break
@@ -6743,11 +6751,16 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +			})
 +		}
 +	}
-+	if extra := len(t.records) - tailRecords; extra > 0 {
++	if extra := len(t.records) - tailRecords - t.cfg.Packets; extra > 0 {
 +		t.records = slices.Delete(t.records, 0, extra)
 +	}
 +	t.copied = s.SndNxt
-+	t.budget -= sent
++	t.budget -= 100 * (packets + skipped)
++	if skipped > 0 {
++		t.device.mu.Lock()
++		t.device.total.Skipped += uint64(skipped)
++		t.device.mu.Unlock()
++	}
 +	if sent > 0 {
 +		t.again, t.rounds = fresh, t.cfg.MaxCopies-1
 +	} else {
@@ -6766,6 +6779,7 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +	t.sent += uint64(packets)
 +	t.device.mu.Lock()
 +	t.device.total.Copies += uint64(packets)
++	t.device.trial.copies += packets
 +	t.device.mu.Unlock()
 +	// Copies are paid for from the same pacing budget as other data.
 +	switch cc := s.cc.(type) {
@@ -6815,7 +6829,7 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +		if off >= n {
 +			continue
 +		}
-+		if s.tailSend(seg, off) != nil {
++		if !s.tail.device.take(s.ep.stack.Clock().NowMonotonic(), n-off, s.tail.cfg.MaxRate) || s.tailSend(seg, off) != nil {
 +			break
 +		}
 +		sent += n - off
@@ -6845,10 +6859,10 @@ index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392
 +}
 diff --git a/pkg/tcpip/transport/tcp/tail_copy_test.go b/pkg/tcpip/transport/tcp/tail_copy_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..9d044962d2a2c4c4800842ccbd0586a662813abf
+index 0000000000000000000000000000000000000000..005f38229579ee497e0e511413f67f5b84f7ff1f
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/tail_copy_test.go
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,416 @@
 +package tcp_test
 +
 +import (
@@ -7123,7 +7137,8 @@ index 0000000000000000000000000000000000000000..9d044962d2a2c4c4800842ccbd0586a6
 +	}
 +	loss.Store(20)
 +	m = tailRequests(t, server, client, ip, 8094, 40, 10, nil)
-+	if !m.Active || m.Copies < 600 || m.Repaired < 60 || m.Switches != 1 {
++	// Loss has just risen, so a trial may be under way.
++	if m.State != "on" && m.State != "paused" || m.Copies < 400 || m.Repaired < 40 || m.Switches != 1 || m.Congested != 0 {
 +		t.Fatalf("on a lossy path: %+v", m)
 +	}
 +	// 360 clean packets before 1200 with 20% loss.
@@ -7170,6 +7185,7 @@ index 0000000000000000000000000000000000000000..9d044962d2a2c4c4800842ccbd0586a6
 +		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: 3}, true},
 +		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: 4}, false},
 +		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: -1}, false},
++		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxRate: -1}, false},
 +	} {
 +		if err := tcp.ConfigureTailCopies(st, tc.cfg); (err == nil) != tc.ok {
 +			t.Errorf("%+v: %v", tc.cfg, err)
@@ -7198,12 +7214,77 @@ index 0000000000000000000000000000000000000000..9d044962d2a2c4c4800842ccbd0586a6
 +		}
 +	}
 +}
++
++func TestTailCopyObserveOnly(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
++	defer cancel()
++	rng := rand.New(rand.NewSource(1))
++	cfg := tcp.DefaultTailCopies()
++	cfg.ObserveOnly = true
++	server, client, ip, _, _ := tailLink(t, ctx, false, cfg, func(_ header.TCP, n int) bool {
++		return n > 0 && rng.Int63n(100) < 20
++	})
++	m := tailRequests(t, server, client, ip, 8095, 40, 6, nil)
++	if m.State != "observe" || m.Active || m.Copies != 0 || m.Skipped < 200 || m.Loss < .14 || m.Loss > .26 {
++		t.Fatalf("%+v", m)
++	}
++}
++
++func TestTailCopyMaxRate(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
++	defer cancel()
++	cfg := tailOn
++	cfg.MaxRate = 10_000 // beyond what 64 KiB of savings cover
++	server, client, ip, _, _ := tailLink(t, ctx, false, cfg, func(header.TCP, int) bool { return false })
++	start := time.Now()
++	m := tailRequests(t, server, client, ip, 8096, 20, 6, nil)
++	// Each response is 3000 bytes in 3 packets.
++	most := uint64((64<<10+10_000*time.Since(start).Seconds())/1000) + 1
++	if m.Copies > most || m.Copies < 40 || m.Copies+m.Skipped < 300 {
++		t.Fatalf("want at most %d copies: %+v", most, m)
++	}
++}
++
++// The allowance is in packets, however small they are.
++func TestTailCopyCountsSmallPackets(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	server, client, ip, _, _ := tailLink(t, ctx, false, tailOn, func(header.TCP, int) bool { return false })
++	addr := tcpip.FullAddress{NIC: 1, Addr: ip, Port: 8097}
++	ln, err := gonet.ListenTCP(server, addr, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	receiver, err := gonet.DialContextTCP(ctx, client, addr, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer receiver.Close()
++	conn, err := ln.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	c := conn.(*gonet.TCPConn)
++	for _, n := range []int{10, 20} { // the window begins at 10
++		for range n {
++			if _, err := c.Write(make([]byte, 50)); err != nil {
++				t.Fatal(err)
++			}
++		}
++		time.Sleep(200 * time.Millisecond)
++	}
++	if m, _ := c.TailCopyMetrics(); m.Packets != 30 || m.ConnCopies != 20 {
++		t.Fatalf("%+v", m)
++	}
++}
 diff --git a/pkg/tcpip/transport/tcp/tail_loss.go b/pkg/tcpip/transport/tcp/tail_loss.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136f0e9dd02
+index 0000000000000000000000000000000000000000..a01ec28d93327b544c27a887104ea095f11df2dc
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/tail_loss.go
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,526 @@
 +package tcp
 +
 +import (
@@ -7244,7 +7325,8 @@ index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136
 +// tailDevice is what the connections of one device know about its path.
 +type tailDevice struct {
 +	key     string
-+	on      atomic.Bool
++	on      atomic.Bool         // lossy enough for copies
++	copying atomic.Bool         // on, and copies may be sent now (tail_trial.go)
 +	heavy   atomic.Bool         // on, and worth more than one copy
 +	members int                 // guarded by tailDevices.mu
 +	idle    tcpip.MonotonicTime // when members became 0, guarded by tailDevices.mu
@@ -7255,22 +7337,49 @@ index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136
 +	reported      tcpip.MonotonicTime
 +	unreported    bool
 +	total         TailCopyMetrics
++	trial         tailTrial
++	tokens        float64 // bytes of copies MaxRate allows now
++	refilled      tcpip.MonotonicTime
 +}
 +
 +// TailCopyMetrics compares what copies cost with what they are worth. Counts
 +// are packets, and cover the device's connections unless marked otherwise.
 +type TailCopyMetrics struct {
 +	Device       string
-+	Active       bool    // whether the device's loss calls for copies now
++	State        string  // off, on, paused, congested or observe
++	Active       bool    // whether copies are sent now
 +	Loss         float64 // recent loss estimate of the device, 0..1
 +	Sample       int     // recent packets behind Loss
 +	Packets      uint64  // sent, each counted once
 +	Lost         uint64  // of these, lost the first time
 +	Copies       uint64
++	Skipped      uint64 // copies not sent, for ObserveOnly or MaxRate
++	Congested    uint64 // times copies were found to cause loss
 +	Repaired     uint64 // originals whose loss a copy made good
 +	Switches     uint64 // times copies were turned on or off
 +	ConnCopies   uint64 // Copies of this connection alone
 +	ConnRepaired uint64
++}
++
++// take asks to send n bytes out of rate, of which a quarter of a second may
++// be saved up.
++func (d *tailDevice) take(now tcpip.MonotonicTime, n int, rate int64) bool {
++	if rate == 0 {
++		return true
++	}
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	full := max(float64(rate)/4, 64<<10)
++	if d.refilled == (tcpip.MonotonicTime{}) {
++		d.tokens = full
++	}
++	d.tokens = min(full, d.tokens+now.Sub(d.refilled).Seconds()*float64(rate))
++	d.refilled = now
++	if d.tokens < float64(n) {
++		return false
++	}
++	d.tokens -= float64(n)
++	return true
 +}
 +
 +func (d *tailDevice) fadeLocked(now tcpip.MonotonicTime) {
@@ -7299,20 +7408,23 @@ index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136
 +		d.on.Store(on)
 +		d.total.Switches++
 +	}
++	d.trialLocked(now)
 +}
 +
-+// active is on, less what has faded since the last ACK.
++// active says whether copies may be sent, less what has faded since the last
++// ACK.
 +func (d *tailDevice) active(now tcpip.MonotonicTime) bool {
 +	d.mu.Lock()
 +	defer d.mu.Unlock()
 +	d.fadeLocked(now)
-+	return d.on.Load()
++	return d.copying.Load()
 +}
 +
 +// record adds to the sample. lost is negative when a loss turns
 +// out not to have been one.
-+func (d *tailDevice) record(now tcpip.MonotonicTime, packets, lost, repaired int) {
++func (d *tailDevice) record(now tcpip.MonotonicTime, packets, lost, repaired int, rtt time.Duration) {
 +	d.mu.Lock()
++	d.trial.add(now, packets, lost, rtt)
 +	d.packets += float64(packets)
 +	d.lost = max(0, d.lost+float64(lost))
 +	d.total.Packets += uint64(packets)
@@ -7333,7 +7445,8 @@ index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136
 +
 +func (d *tailDevice) metricsLocked() TailCopyMetrics {
 +	m := d.total
-+	m.Device, m.Active, m.Sample = d.key, d.on.Load(), int(d.packets)
++	m.Device, m.Sample = d.key, int(d.packets)
++	m.Active, m.State = d.copying.Load() && !d.trial.observe, d.stateLocked()
 +	if d.packets > 0 {
 +		m.Loss = d.lost / d.packets
 +	}
@@ -7341,8 +7454,8 @@ index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136
 +}
 +
 +func (m TailCopyMetrics) log() {
-+	log.Printf("tail_copies device=%q active=%t est_loss=%.2f%% sample=%d packets=%d lost=%d copies=%d repaired=%d switches=%d",
-+		m.Device, m.Active, 100*m.Loss, m.Sample, m.Packets, m.Lost, m.Copies, m.Repaired, m.Switches)
++	log.Printf("tail_copies device=%q state=%s est_loss=%.2f%% sample=%d packets=%d lost=%d copies=%d skipped=%d repaired=%d switches=%d congested=%d",
++		m.Device, m.State, 100*m.Loss, m.Sample, m.Packets, m.Lost, m.Copies, m.Skipped, m.Repaired, m.Switches, m.Congested)
 +}
 +
 +// tailDevices outlive their connections, which are often shorter than it
@@ -7626,6 +7739,7 @@ index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136
 +// tailReportSample passes on what the ACK just handled has shown.
 +//
 +// +checklocks:s.ep.mu
++// +checklocksexclude:s.rtt.rttMutex
 +func (s *sender) tailReportSample() {
 +	t := &s.tail
 +	if !s.tailEligible() {
@@ -7640,7 +7754,10 @@ index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136
 +	needless := min(n.needless, n.charged+n.resent)
 +	lost := n.resent + n.lost - needless
 +	if n.packets != 0 || lost != 0 {
-+		t.device.record(s.ep.stack.Clock().NowMonotonic(), n.packets, lost, n.repaired)
++		s.rtt.Lock()
++		rtt := s.rtt.TCPRTTState.SRTT
++		s.rtt.Unlock()
++		t.device.record(s.ep.stack.Clock().NowMonotonic(), n.packets, lost, n.repaired, rtt)
 +	}
 +	t.repaired += uint64(n.repaired)
 +	left := n.needless - needless
@@ -7665,6 +7782,9 @@ index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136
 +func (s *sender) tailJoin(key string) {
 +	s.tail.device = s.ep.protocol.tailDevices.join(key, s.ep.stack.Clock().NowMonotonic())
 +	s.tail.joined = true
++	s.tail.device.mu.Lock()
++	s.tail.device.trial.observe = s.tail.cfg.ObserveOnly
++	s.tail.device.mu.Unlock()
 +}
 +
 +// tailLeave keeps the device for metrics read after the connection ended.
@@ -7693,10 +7813,10 @@ index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136
 +}
 diff --git a/pkg/tcpip/transport/tcp/tail_loss_test.go b/pkg/tcpip/transport/tcp/tail_loss_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..e7c60348d377fb221f0a3db33aa1df238c772bf2
+index 0000000000000000000000000000000000000000..12e3fe1d0b03c835b4d107fa5c5dae9233a0680f
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/tail_loss_test.go
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,325 @@
 +package tcp
 +
 +import (
@@ -7735,9 +7855,10 @@ index 0000000000000000000000000000000000000000..e7c60348d377fb221f0a3db33aa1df23
 +			for i, s := range tc.steps {
 +				now = now.Add(s.after)
 +				if s.packets != 0 || s.lost != 0 {
-+					d.record(now, s.packets, s.lost, 0)
++					d.record(now, s.packets, s.lost, 0, 0)
 +				}
-+				if on := d.active(now); on != s.on {
++				d.active(now)
++				if on := d.on.Load(); on != s.on {
 +					t.Fatalf("step %d: on=%t with %v lost of %v", i, on, d.lost, d.packets)
 +				}
 +			}
@@ -7929,7 +8050,7 @@ index 0000000000000000000000000000000000000000..e7c60348d377fb221f0a3db33aa1df23
 +		packets, lost int
 +		heavy         bool
 +	}{{99, 20, false}, {1, 0, true}, {150, 0, true}, {50, 0, false}, {0, 9, false}, {0, 1, true}} {
-+		if d.record(tcpip.MonotonicTime{}, s.packets, s.lost, 0); d.heavy.Load() != s.heavy {
++		if d.record(tcpip.MonotonicTime{}, s.packets, s.lost, 0, 0); d.heavy.Load() != s.heavy {
 +			t.Fatalf("step %d: heavy=%t with %v lost of %v", i, !s.heavy, d.lost, d.packets)
 +		}
 +	}
@@ -8023,7 +8144,7 @@ index 0000000000000000000000000000000000000000..e7c60348d377fb221f0a3db33aa1df23
 +}
 diff --git a/pkg/tcpip/transport/tcp/tail_sim_test.go b/pkg/tcpip/transport/tcp/tail_sim_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..c8515a424ef67367968070387c9ccfe150cd939d
+index 0000000000000000000000000000000000000000..538d0387385e9031b1bf0682681fdbe224af8982
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/tail_sim_test.go
 @@ -0,0 +1,368 @@
@@ -8234,7 +8355,7 @@ index 0000000000000000000000000000000000000000..c8515a424ef67367968070387c9ccfe1
 +		t.Fatal(err)
 +	}
 +	if mode == "tail" {
-+		if err := tcp.ConfigureTailCopies(server, tcp.TailCopySettings{Packets: int(tailEnv("PACKETS", 10)), Delay: time.Duration(tailEnv("COPY_MS", 15) * float64(time.Millisecond)), SharePercent: int(tailEnv("SHARE", 5)), MaxCopies: int(tailEnv("COPIES", 1)), Always: tailEnv("ALWAYS", 0) != 0}); err != nil {
++		if err := tcp.ConfigureTailCopies(server, tcp.TailCopySettings{Packets: int(tailEnv("PACKETS", 10)), Delay: time.Duration(tailEnv("COPY_MS", 15) * float64(time.Millisecond)), SharePercent: int(tailEnv("SHARE", 5)), MaxCopies: int(tailEnv("COPIES", 1)), MaxRate: int64(tailEnv("MAX_MBPS", 10) * 125000), ObserveOnly: tailEnv("OBSERVE", 0) != 0, Always: tailEnv("ALWAYS", 0) != 0}); err != nil {
 +			t.Fatal(err)
 +		}
 +	}
@@ -8389,11 +8510,306 @@ index 0000000000000000000000000000000000000000..c8515a424ef67367968070387c9ccfe1
 +	tail, _ := last.Load().TailCopyMetrics()
 +	st := server.Stats().TCP
 +	n := float64(len(resp))
-+	fmt.Printf("TAILSIM mode=%s cc=%s bytes=%d loss=%g burst=%v seed=%d n=%d slow=%.1f%% mean=%.0f p50=%.0f p95=%.0f p99=%.0f req_p95=%.0f wire_per_payload=%.3f retrans/resp=%.3f rto/resp=%.4f measured_loss=%.3f se_slow=%.1f copies/resp=%.2f repaired/resp=%.3f est_loss=%.3f active=%t switches=%d\n",
++	fmt.Printf("TAILSIM mode=%s cc=%s bytes=%d loss=%g burst=%v seed=%d n=%d slow=%.1f%% mean=%.0f p50=%.0f p95=%.0f p99=%.0f req_p95=%.0f wire_per_payload=%.3f retrans/resp=%.3f rto/resp=%.4f measured_loss=%.3f se_slow=%.1f copies/resp=%.2f repaired/resp=%.3f est_loss=%.3f state=%s switches=%d skipped/resp=%.2f congested=%d\n",
 +		mode, cc, size, tailEnv("LOSS", .15), burst, seed, len(resp), 100*float64(slow)/n, mean, pct(resp, .5), pct(resp, .95), pct(resp, .99), pct(total, .95),
 +		float64(down.bytes.Load())/float64(size*conns*(reqs+1)), float64(st.Retransmits.Value())/n, float64(st.Timeouts.Value())/n, float64(down.lost.Load())/float64(down.packets.Load()),
 +		100*math.Sqrt(float64(slow)/n*(1-float64(slow)/n)/n),
-+		float64(tail.Copies)/n, float64(tail.Repaired)/n, tail.Loss, tail.Active, tail.Switches)
++		float64(tail.Copies)/n, float64(tail.Repaired)/n, tail.Loss, tail.State, tail.Switches, float64(tail.Skipped)/n, tail.Congested)
++}
+diff --git a/pkg/tcpip/transport/tcp/tail_trial.go b/pkg/tcpip/transport/tcp/tail_trial.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..892fac965c0b192d95b1a9575ab8bd82b15c6798
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/tail_trial.go
+@@ -0,0 +1,179 @@
++package tcp
++
++import (
++	"math"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++)
++
++// Copies are for packets lost at random. Where packets are lost because the
++// line is full, copies fill it further, and the loss they cause would keep
++// them going for good. The two look alike from here, except that loss of the
++// second kind changes with the copies. So copies are paused now and then to
++// compare, and also as soon as loss is higher than it was without them.
++const (
++	// A pause this long after copies began, then ever less often.
++	tailTrialFirst = 20 * time.Second
++	tailTrialMax   = 5 * time.Minute
++	// Fewer copies than this since the last trial cannot fill a line.
++	tailTrialCopies = 500
++	// Loss has risen when it exceeds that without copies by this many
++	// standard errors, and one more for each trial that acquitted them.
++	tailTrialRise    = 2
++	tailTrialRiseMax = 5
++	// What a device had lost when copies began counts for that only if it
++	// had sent this much. A loss shows later than a delivery, so that a
++	// device that has just begun to send seems to lose less than it does.
++	tailTrialBaseline = 1000
++	// What was sent before a change is ignored: its fate, or the queue it
++	// left, shows for this long, or 3 round trips.
++	tailTrialGuard = time.Second
++	// Copies are suspect if loss with them exceeds that in the pause by so
++	// many standard errors. Another trial then follows soon, and they are at
++	// fault if both together show the greater excess, or either alone twice
++	// that.
++	tailTrialSuspect = 2
++	tailTrialFault   = 3
++	tailTrialAgain   = 4 * time.Second
++	// A pause lasts for this many packets, or this long.
++	tailTrialPackets = 1000
++	tailTrialPause   = 3 * time.Second
++	// Copies that cause loss are given up for this long, and for twice as
++	// long each time that happens again.
++	tailHoldFirst = time.Minute
++	tailHoldMax   = 16 * time.Minute
++)
++
++type tailCount struct{ packets, lost float64 }
++
++// exceeds says whether loss in a is above that in b by z standard errors,
++// and by enough to matter. spread allows for losses that come in bursts.
++func (a tailCount) exceeds(b tailCount, z, spread float64) bool {
++	if a.packets < 100 || b.packets < 50 {
++		return false
++	}
++	pa, pb := a.lost/a.packets, b.lost/b.packets
++	p := (a.lost + b.lost) / (a.packets + b.packets)
++	return pa-pb > 0.01 && pa > 1.25*pb && pa-pb > z*math.Sqrt(spread*p*(1-p)*(1/a.packets+1/b.packets))
++}
++
++type tailTrial struct {
++	observe       bool // no copies are sent whatever the state
++	running       bool // the device was on
++	paused        bool
++	with, without tailCount           // loss during copies, and before or between them
++	rise          float64             // standard errors that call for a trial
++	checked       float64             // with.packets when last compared
++	suspect       bool                // the last trial went against copies
++	enough        float64             // without.packets that end the pause
++	copies        int                 // since the last trial
++	since         tcpip.MonotonicTime // the last change
++	guard         time.Duration
++	next          tcpip.MonotonicTime // regular trial
++	interval      time.Duration
++	held          tcpip.MonotonicTime // no copies until then
++	hold          time.Duration       // how long that was
++}
++
++func (t *tailTrial) change(now tcpip.MonotonicTime, paused bool) {
++	t.paused, t.since = paused, now
++}
++
++func (t *tailTrial) add(now tcpip.MonotonicTime, packets, lost int, rtt time.Duration) {
++	t.guard = max(tailTrialGuard, 3*rtt)
++	if !t.running || now.Before(t.held) || now.Sub(t.since) < t.guard {
++		return
++	}
++	c := &t.with
++	if t.paused {
++		c = &t.without
++	}
++	c.packets += float64(packets)
++	c.lost = max(0, c.lost+float64(lost))
++	if !t.paused && c.packets > 2000 {
++		c.packets, c.lost, t.checked = c.packets/2, c.lost/2, t.checked/2
++	}
++}
++
++// trialLocked decides whether a device that is on may have copies now.
++//
++// +checklocks:d.mu
++func (d *tailDevice) trialLocked(now tcpip.MonotonicTime) {
++	t := &d.trial
++	switch {
++	case t.observe:
++		t.running = false
++		d.copying.Store(d.on.Load())
++		return
++	case !d.on.Load():
++		t.running = false
++	case now.Before(t.held):
++	case !t.running:
++		// Begin, or begin again after a hold. What turned the device on was
++		// lost without copies.
++		t.suspect = false
++		t.running, t.interval, t.rise = true, tailTrialFirst, tailTrialRise
++		t.with, t.checked, t.copies = tailCount{}, 0, 0
++		t.without = tailCount{d.packets, d.lost}
++		if d.packets < tailTrialBaseline {
++			t.without = tailCount{}
++		}
++		t.next = now.Add(t.interval)
++		t.change(now, false)
++	case !t.paused:
++		rising := false
++		if t.with.packets >= t.checked+100 {
++			t.checked = t.with.packets
++			rising = !t.suspect && t.with.exceeds(t.without, t.rise, 1)
++		}
++		if rising || !now.Before(t.next) && t.copies >= tailTrialCopies {
++			if !t.suspect {
++				t.without = tailCount{}
++			}
++			t.enough = t.without.packets + tailTrialPackets
++			t.change(now, true)
++		}
++	case t.without.packets >= t.enough || now.Sub(t.since) >= t.guard+tailTrialPause:
++		z := 2. * tailTrialFault
++		if t.suspect {
++			z = tailTrialFault
++		}
++		if t.with.exceeds(t.without, z, 2) {
++			t.hold = min(max(2*t.hold, tailHoldFirst), tailHoldMax)
++			t.held = now.Add(t.hold)
++			t.running, t.paused = false, false
++			d.total.Congested++
++			break
++		}
++		if !t.suspect && t.with.exceeds(t.without, tailTrialSuspect, 2) {
++			t.suspect = true
++			t.next = now.Add(tailTrialAgain)
++		} else {
++			t.suspect = false
++			t.with = tailCount{}
++			t.hold = 0
++			t.rise = min(t.rise+1, tailTrialRiseMax)
++			t.interval = min(3*t.interval, tailTrialMax)
++			t.next = now.Add(t.interval)
++		}
++		t.checked, t.copies = t.with.packets, 0
++		t.change(now, false)
++	}
++	d.copying.Store(t.running && !t.paused)
++}
++
++// +checklocks:d.mu
++func (d *tailDevice) stateLocked() string {
++	switch t := &d.trial; {
++	case t.observe:
++		return "observe"
++	case !d.on.Load():
++		return "off"
++	case t.running && t.paused:
++		return "paused"
++	case !t.running:
++		return "congested"
++	}
++	return "on"
++}
+diff --git a/pkg/tcpip/transport/tcp/tail_trial_test.go b/pkg/tcpip/transport/tcp/tail_trial_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5df2695d20fd7643bc8b198ffbf67886f59f66f9
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/tail_trial_test.go
+@@ -0,0 +1,104 @@
++package tcp
++
++import (
++	"math/rand"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++)
++
++// tailPathSim feeds a device from a path that loses base of all packets, and
++// extra more while copies are sent, in runs of mean length run.
++type tailPathSim struct {
++	d           *tailDevice
++	now         tcpip.MonotonicTime
++	rng         *rand.Rand
++	pps         int // original packets per second
++	base, extra float64
++	run         float64
++	bad         bool
++	copied      time.Duration
++}
++
++func (p *tailPathSim) lost() bool {
++	loss := p.base
++	if p.d.copying.Load() {
++		loss += p.extra
++	}
++	if loss == 0 {
++		return false
++	}
++	if p.bad {
++		p.bad = p.rng.Float64() >= 1/p.run
++	} else {
++		p.bad = p.rng.Float64() < loss/(1-loss)/p.run
++	}
++	return p.bad
++}
++
++func (p *tailPathSim) step(total time.Duration) {
++	const tick = 20 * time.Millisecond
++	for at := time.Duration(0); at < total; at += tick {
++		p.now = p.now.Add(tick)
++		n, lost := p.pps/50, 0
++		if p.rng.Intn(50) < p.pps%50 {
++			n++
++		}
++		for range n {
++			if p.lost() {
++				lost++
++			}
++		}
++		if n > 0 {
++			p.d.record(p.now, n, lost, 0, 180*time.Millisecond)
++		}
++		if p.d.active(p.now) {
++			p.copied += tick
++			p.d.mu.Lock()
++			p.d.trial.copies += n
++			p.d.mu.Unlock()
++		}
++	}
++}
++
++func newTailPathSim(seed int64, pps int, base, extra, run float64) *tailPathSim {
++	return &tailPathSim{d: &tailDevice{reported: tcpip.MonotonicTime{}.Add(1000 * time.Hour)}, rng: rand.New(rand.NewSource(seed)), pps: pps, base: base, extra: extra, run: run}
++}
++
++func TestTailTrial(t *testing.T) {
++	const runs = 200
++	for _, tc := range []struct {
++		name        string
++		pps         int
++		base, extra float64
++		run         float64
++		congested   [2]float64 // share of devices whose copies are held within 2 minutes
++		copied      [2]float64 // share of time with copies
++	}{
++		{"random 15%", 1500, .15, 0, 1, [2]float64{0, .02}, [2]float64{.85, 1}},
++		{"random 5%", 1500, .05, 0, 1, [2]float64{0, .02}, [2]float64{.85, 1}},
++		{"random 5%, light traffic", 60, .05, 0, 1, [2]float64{0, .02}, [2]float64{.80, 1}},
++		{"runs of 3", 1500, .10, 0, 3, [2]float64{0, .03}, [2]float64{.80, 1}},
++		{"copies fill the line", 1500, .03, .13, 3, [2]float64{.99, 1}, [2]float64{0, .20}},
++		{"copies fill a full line", 1500, .11, .30, 3, [2]float64{.99, 1}, [2]float64{0, .20}},
++		{"copies just fill the line", 1500, .03, .04, 1, [2]float64{.90, 1}, [2]float64{0, .50}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			held, copied := 0, 0.
++			for seed := range int64(runs) {
++				p := newTailPathSim(seed, tc.pps, tc.base, tc.extra, tc.run)
++				p.step(2 * time.Minute)
++				if p.d.total.Congested > 0 {
++					held++
++				}
++				copied += p.copied.Seconds() / 120 / runs
++			}
++			share := float64(held) / runs
++			t.Logf("held %.3f, copied %.3f of the time", share, copied)
++			if share < tc.congested[0] || share > tc.congested[1] || copied < tc.copied[0] || copied > tc.copied[1] {
++				t.Errorf("want held within %v, copied within %v", tc.congested, tc.copied)
++			}
++		})
++	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/tcp_state_autogen.go b/pkg/tcpip/transport/tcp/tcp_state_autogen.go
 index 9cd493d09c2916d5d6b07983c3f52423b79f31ce..a36ec51b13861224c58e46a6803c5d97304b2086 100644

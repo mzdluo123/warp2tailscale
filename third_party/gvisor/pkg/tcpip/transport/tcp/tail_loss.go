@@ -38,7 +38,8 @@ const (
 // tailDevice is what the connections of one device know about its path.
 type tailDevice struct {
 	key     string
-	on      atomic.Bool
+	on      atomic.Bool         // lossy enough for copies
+	copying atomic.Bool         // on, and copies may be sent now (tail_trial.go)
 	heavy   atomic.Bool         // on, and worth more than one copy
 	members int                 // guarded by tailDevices.mu
 	idle    tcpip.MonotonicTime // when members became 0, guarded by tailDevices.mu
@@ -49,22 +50,49 @@ type tailDevice struct {
 	reported      tcpip.MonotonicTime
 	unreported    bool
 	total         TailCopyMetrics
+	trial         tailTrial
+	tokens        float64 // bytes of copies MaxRate allows now
+	refilled      tcpip.MonotonicTime
 }
 
 // TailCopyMetrics compares what copies cost with what they are worth. Counts
 // are packets, and cover the device's connections unless marked otherwise.
 type TailCopyMetrics struct {
 	Device       string
-	Active       bool    // whether the device's loss calls for copies now
+	State        string  // off, on, paused, congested or observe
+	Active       bool    // whether copies are sent now
 	Loss         float64 // recent loss estimate of the device, 0..1
 	Sample       int     // recent packets behind Loss
 	Packets      uint64  // sent, each counted once
 	Lost         uint64  // of these, lost the first time
 	Copies       uint64
+	Skipped      uint64 // copies not sent, for ObserveOnly or MaxRate
+	Congested    uint64 // times copies were found to cause loss
 	Repaired     uint64 // originals whose loss a copy made good
 	Switches     uint64 // times copies were turned on or off
 	ConnCopies   uint64 // Copies of this connection alone
 	ConnRepaired uint64
+}
+
+// take asks to send n bytes out of rate, of which a quarter of a second may
+// be saved up.
+func (d *tailDevice) take(now tcpip.MonotonicTime, n int, rate int64) bool {
+	if rate == 0 {
+		return true
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	full := max(float64(rate)/4, 64<<10)
+	if d.refilled == (tcpip.MonotonicTime{}) {
+		d.tokens = full
+	}
+	d.tokens = min(full, d.tokens+now.Sub(d.refilled).Seconds()*float64(rate))
+	d.refilled = now
+	if d.tokens < float64(n) {
+		return false
+	}
+	d.tokens -= float64(n)
+	return true
 }
 
 func (d *tailDevice) fadeLocked(now tcpip.MonotonicTime) {
@@ -93,20 +121,23 @@ func (d *tailDevice) fadeLocked(now tcpip.MonotonicTime) {
 		d.on.Store(on)
 		d.total.Switches++
 	}
+	d.trialLocked(now)
 }
 
-// active is on, less what has faded since the last ACK.
+// active says whether copies may be sent, less what has faded since the last
+// ACK.
 func (d *tailDevice) active(now tcpip.MonotonicTime) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.fadeLocked(now)
-	return d.on.Load()
+	return d.copying.Load()
 }
 
 // record adds to the sample. lost is negative when a loss turns
 // out not to have been one.
-func (d *tailDevice) record(now tcpip.MonotonicTime, packets, lost, repaired int) {
+func (d *tailDevice) record(now tcpip.MonotonicTime, packets, lost, repaired int, rtt time.Duration) {
 	d.mu.Lock()
+	d.trial.add(now, packets, lost, rtt)
 	d.packets += float64(packets)
 	d.lost = max(0, d.lost+float64(lost))
 	d.total.Packets += uint64(packets)
@@ -127,7 +158,8 @@ func (d *tailDevice) record(now tcpip.MonotonicTime, packets, lost, repaired int
 
 func (d *tailDevice) metricsLocked() TailCopyMetrics {
 	m := d.total
-	m.Device, m.Active, m.Sample = d.key, d.on.Load(), int(d.packets)
+	m.Device, m.Sample = d.key, int(d.packets)
+	m.Active, m.State = d.copying.Load() && !d.trial.observe, d.stateLocked()
 	if d.packets > 0 {
 		m.Loss = d.lost / d.packets
 	}
@@ -135,8 +167,8 @@ func (d *tailDevice) metricsLocked() TailCopyMetrics {
 }
 
 func (m TailCopyMetrics) log() {
-	log.Printf("tail_copies device=%q active=%t est_loss=%.2f%% sample=%d packets=%d lost=%d copies=%d repaired=%d switches=%d",
-		m.Device, m.Active, 100*m.Loss, m.Sample, m.Packets, m.Lost, m.Copies, m.Repaired, m.Switches)
+	log.Printf("tail_copies device=%q state=%s est_loss=%.2f%% sample=%d packets=%d lost=%d copies=%d skipped=%d repaired=%d switches=%d congested=%d",
+		m.Device, m.State, 100*m.Loss, m.Sample, m.Packets, m.Lost, m.Copies, m.Skipped, m.Repaired, m.Switches, m.Congested)
 }
 
 // tailDevices outlive their connections, which are often shorter than it
@@ -420,6 +452,7 @@ func (s *sender) tailKeepSACK() {
 // tailReportSample passes on what the ACK just handled has shown.
 //
 // +checklocks:s.ep.mu
+// +checklocksexclude:s.rtt.rttMutex
 func (s *sender) tailReportSample() {
 	t := &s.tail
 	if !s.tailEligible() {
@@ -434,7 +467,10 @@ func (s *sender) tailReportSample() {
 	needless := min(n.needless, n.charged+n.resent)
 	lost := n.resent + n.lost - needless
 	if n.packets != 0 || lost != 0 {
-		t.device.record(s.ep.stack.Clock().NowMonotonic(), n.packets, lost, n.repaired)
+		s.rtt.Lock()
+		rtt := s.rtt.TCPRTTState.SRTT
+		s.rtt.Unlock()
+		t.device.record(s.ep.stack.Clock().NowMonotonic(), n.packets, lost, n.repaired, rtt)
 	}
 	t.repaired += uint64(n.repaired)
 	left := n.needless - needless
@@ -459,6 +495,9 @@ func (e *Endpoint) BindTailCopyDevice(key string) {
 func (s *sender) tailJoin(key string) {
 	s.tail.device = s.ep.protocol.tailDevices.join(key, s.ep.stack.Clock().NowMonotonic())
 	s.tail.joined = true
+	s.tail.device.mu.Lock()
+	s.tail.device.trial.observe = s.tail.cfg.ObserveOnly
+	s.tail.device.mu.Unlock()
 }
 
 // tailLeave keeps the device for metrics read after the connection ended.

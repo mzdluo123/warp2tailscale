@@ -32,7 +32,7 @@ func tailCopies(c net.Conn) string {
 	if !ok {
 		return ""
 	}
-	return fmt.Sprintf(" tail_copies=%d tail_repaired=%d device=%q device_est_loss=%.2f%% device_copies_active=%t", m.ConnCopies, m.ConnRepaired, m.Device, 100*m.Loss, m.Active)
+	return fmt.Sprintf(" tail_copies=%d tail_repaired=%d device=%q device_est_loss=%.2f%% device_copies=%s", m.ConnCopies, m.ConnRepaired, m.Device, 100*m.Loss, m.State)
 }
 
 // Buffers records actual socket capacities after both handshakes.

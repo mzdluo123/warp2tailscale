@@ -272,7 +272,8 @@ func TestTailCopyFollowsDeviceLoss(t *testing.T) {
 	}
 	loss.Store(20)
 	m = tailRequests(t, server, client, ip, 8094, 40, 10, nil)
-	if !m.Active || m.Copies < 600 || m.Repaired < 60 || m.Switches != 1 {
+	// Loss has just risen, so a trial may be under way.
+	if m.State != "on" && m.State != "paused" || m.Copies < 400 || m.Repaired < 40 || m.Switches != 1 || m.Congested != 0 {
 		t.Fatalf("on a lossy path: %+v", m)
 	}
 	// 360 clean packets before 1200 with 20% loss.
@@ -319,6 +320,7 @@ func TestTailCopySettings(t *testing.T) {
 		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: 3}, true},
 		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: 4}, false},
 		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: -1}, false},
+		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxRate: -1}, false},
 	} {
 		if err := tcp.ConfigureTailCopies(st, tc.cfg); (err == nil) != tc.ok {
 			t.Errorf("%+v: %v", tc.cfg, err)
@@ -345,5 +347,70 @@ func TestTailCopySecondCopy(t *testing.T) {
 		if took, _, _ := tailTransfer(t, 2*1220+500, gso, cfg, lose); took < 110*time.Millisecond {
 			t.Errorf("gso=%t: took %v without a second copy", gso, took)
 		}
+	}
+}
+
+func TestTailCopyObserveOnly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rng := rand.New(rand.NewSource(1))
+	cfg := tcp.DefaultTailCopies()
+	cfg.ObserveOnly = true
+	server, client, ip, _, _ := tailLink(t, ctx, false, cfg, func(_ header.TCP, n int) bool {
+		return n > 0 && rng.Int63n(100) < 20
+	})
+	m := tailRequests(t, server, client, ip, 8095, 40, 6, nil)
+	if m.State != "observe" || m.Active || m.Copies != 0 || m.Skipped < 200 || m.Loss < .14 || m.Loss > .26 {
+		t.Fatalf("%+v", m)
+	}
+}
+
+func TestTailCopyMaxRate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cfg := tailOn
+	cfg.MaxRate = 10_000 // beyond what 64 KiB of savings cover
+	server, client, ip, _, _ := tailLink(t, ctx, false, cfg, func(header.TCP, int) bool { return false })
+	start := time.Now()
+	m := tailRequests(t, server, client, ip, 8096, 20, 6, nil)
+	// Each response is 3000 bytes in 3 packets.
+	most := uint64((64<<10+10_000*time.Since(start).Seconds())/1000) + 1
+	if m.Copies > most || m.Copies < 40 || m.Copies+m.Skipped < 300 {
+		t.Fatalf("want at most %d copies: %+v", most, m)
+	}
+}
+
+// The allowance is in packets, however small they are.
+func TestTailCopyCountsSmallPackets(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	server, client, ip, _, _ := tailLink(t, ctx, false, tailOn, func(header.TCP, int) bool { return false })
+	addr := tcpip.FullAddress{NIC: 1, Addr: ip, Port: 8097}
+	ln, err := gonet.ListenTCP(server, addr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	receiver, err := gonet.DialContextTCP(ctx, client, addr, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c := conn.(*gonet.TCPConn)
+	for _, n := range []int{10, 20} { // the window begins at 10
+		for range n {
+			if _, err := c.Write(make([]byte, 50)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if m, _ := c.TailCopyMetrics(); m.Packets != 30 || m.ConnCopies != 20 {
+		t.Fatalf("%+v", m)
 	}
 }

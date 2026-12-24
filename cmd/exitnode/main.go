@@ -98,6 +98,7 @@ type config struct {
 			Delay        time.Duration
 			MaxPackets   int `yaml:"max_packets"`
 			SharePercent int `yaml:"share_percent"`
+			MaxCopies    int `yaml:"max_copies"`
 		} `yaml:"tail_copies"`
 	}
 	Policy struct {
@@ -134,6 +135,7 @@ func load(path string) (config, error) {
 	cfg.TCP.TailCopies.Delay = tail.Delay
 	cfg.TCP.TailCopies.MaxPackets = tail.Packets
 	cfg.TCP.TailCopies.SharePercent = tail.SharePercent
+	cfg.TCP.TailCopies.MaxCopies = tail.MaxCopies
 	cfg.Policy.BlockQUIC443 = true
 	cfg.Proxy.Listen = ":1080"
 	f, e := os.Open(path)
@@ -201,7 +203,7 @@ func (cfg config) tailCopies() tcp.TailCopySettings {
 	if !c.Enabled {
 		return tcp.TailCopySettings{}
 	}
-	return tcp.TailCopySettings{Packets: c.MaxPackets, Delay: c.Delay, SharePercent: c.SharePercent}
+	return tcp.TailCopySettings{Packets: c.MaxPackets, Delay: c.Delay, SharePercent: c.SharePercent, MaxCopies: c.MaxCopies}
 }
 
 func (cfg config) kernelConfig() kernelexit.Config {
@@ -359,6 +361,9 @@ func (cfg config) validate() error {
 	if cfg.TCP.TailCopies.Enabled {
 		if cfg.TCP.TailCopies.MaxPackets == 0 {
 			return errors.New("tcp.tail_copies.max_packets must be 1..256; use enabled: false to turn copies off")
+		}
+		if cfg.TCP.TailCopies.MaxCopies == 0 {
+			return errors.New("tcp.tail_copies.max_copies must be 1..3; use enabled: false to turn copies off")
 		}
 		if err := cfg.tailCopies().Validate(); err != nil {
 			return fmt.Errorf("tcp.tail_copies: %w", err)

@@ -17,6 +17,10 @@ import (
 const (
 	tailEnableLoss  = 0.02
 	tailDisableLoss = 0.01
+	// A second copy helps only where the first is lost too: at a loss of p,
+	// one packet in 1/p². At 10% that pays like a first copy does at 1%.
+	tailHeavyLoss = 0.10
+	tailLightLoss = 0.07
 	// Turning on takes this many packets, and this many of them lost.
 	tailEnablePackets = 100
 	tailEnableLost    = 5
@@ -35,6 +39,7 @@ const (
 type tailDevice struct {
 	key     string
 	on      atomic.Bool
+	heavy   atomic.Bool         // on, and worth more than one copy
 	members int                 // guarded by tailDevices.mu
 	idle    tcpip.MonotonicTime // when members became 0, guarded by tailDevices.mu
 
@@ -79,6 +84,11 @@ func (d *tailDevice) fadeLocked(now tcpip.MonotonicTime) {
 	} else {
 		on = d.packets >= tailEnablePackets && d.lost >= tailEnableLost && d.lost > d.packets*tailEnableLoss
 	}
+	heavy := tailHeavyLoss
+	if d.heavy.Load() {
+		heavy = tailLightLoss
+	}
+	d.heavy.Store(on && d.lost >= d.packets*heavy)
 	if on != was {
 		d.on.Store(on)
 		d.total.Switches++
@@ -187,7 +197,8 @@ type tailRecord struct {
 	lost       bool                // the original was lost
 	passed     bool                // below SND.UNA
 	resent     bool                // retransmitted besides, and counted as such
-	duplicate  bool                // a DSACK said that both arrived
+	copies     int                 // sent
+	duplicates int                 // reported by DSACKs
 }
 
 // tailRecords bounds the history kept for late DSACKs.
@@ -203,12 +214,35 @@ func (r *tailRecord) overlaps(b header.SACKBlock) bool {
 
 // tailSample is what this connection has yet to tell its device.
 type tailSample struct {
-	packets  int // sent for the first time
+	packets  int // delivered or lost, each counted once
 	resent   int // sent again, given up for lost
 	lost     int // lost, but made good by a copy before that
 	repaired int
 	charged  int // resent packets reported as lost so far
 	needless int // duplicates that call a resent packet into question
+}
+
+// tailSent counts packets, up to end, on their way for the first time. They
+// join the sample when their fate shows, as their losses do. Counted on
+// sending, a fast flow would fill the sample with a flight whose losses are
+// yet to come, and let those of the last flight weigh too much.
+type tailSent struct {
+	end     seqnum.Value
+	packets int
+}
+
+// tailKnownTo adds what was sent below end to the sample.
+//
+// +checklocks:s.ep.mu
+func (s *sender) tailKnownTo(end seqnum.Value) {
+	t := &s.tail
+	n := 0
+	for ; n < len(t.unknown) && t.unknown[n].end.LessThanEq(end); n++ {
+		t.sample.packets += t.unknown[n].packets
+	}
+	if t.unknown = t.unknown[n:]; len(t.unknown) == 0 {
+		t.unknown = nil
+	}
 }
 
 // tailObserveACK works out which copied originals were lost. A copy that
@@ -272,8 +306,9 @@ func (s *sender) tailObserveACK(seg *segment) {
 	}
 }
 
-// tailObserveDSACK takes back losses that a duplicate disproves. The first
-// duplicate of a copied packet is the copy itself.
+// tailObserveDSACK takes back losses that a duplicate disproves. As many
+// duplicates of a packet as it has copies are the copies themselves, and show
+// that the original arrived. Fewer leave open which one was lost.
 //
 // +checklocks:s.ep.mu
 func (s *sender) tailObserveDSACK(b header.SACKBlock) {
@@ -288,17 +323,21 @@ func (s *sender) tailObserveDSACK(b header.SACKBlock) {
 		if !r.in(b) {
 			continue
 		}
-		if r.duplicate {
+		r.duplicates++
+		if r.duplicates > r.copies {
 			p := header.SACKBlock{Start: r.start, End: r.end}
 			t.sample.needless += s.tailMissing(p)
 			s.tailArrived(p)
+			continue
+		}
+		if r.resolved && r.duplicates < r.copies {
 			continue
 		}
 		if r.lost && r.passed && !r.resent {
 			t.sample.lost--
 			t.sample.repaired--
 		}
-		r.duplicate, r.resolved, r.lost = true, true, false
+		r.resolved, r.lost = true, false
 	}
 	if !known && !s.ownCopy(b) {
 		t.sample.needless += s.tailMissing(b)
@@ -317,10 +356,11 @@ func (s *sender) tailObserveSend(seg *segment) {
 		return
 	}
 	if seg.xmitCount == 0 {
-		t.sample.packets += s.pCount(seg, s.MaxPayloadSize)
+		t.unknown = append(t.unknown, tailSent{seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize())), s.pCount(seg, s.MaxPayloadSize)})
 		return
 	}
 	b := seg.sackBlock()
+	s.tailKnownTo(b.End)
 	t.sample.resent += s.tailMissing(b)
 	for i := range t.records {
 		if t.records[i].overlaps(b) {
@@ -383,8 +423,12 @@ func (s *sender) tailKeepSACK() {
 func (s *sender) tailReportSample() {
 	t := &s.tail
 	if !s.tailEligible() {
-		t.sample = tailSample{}
+		t.sample, t.unknown = tailSample{}, nil
 		return
+	}
+	s.tailKnownTo(s.SndUna)
+	if last, ok := s.ep.scoreboard.Last(); ok {
+		s.tailKnownTo(last.End)
 	}
 	n := &t.sample
 	needless := min(n.needless, n.charged+n.resent)

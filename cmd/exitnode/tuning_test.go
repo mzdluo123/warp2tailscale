@@ -332,7 +332,7 @@ func TestTailCopyConfig(t *testing.T) {
 policy: {udp: all}
 congestion: {type: bbr}
 `
-	want := tcp.TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5}
+	want := tcp.TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5, MaxCopies: 1}
 	for _, tc := range []struct {
 		yaml string
 		want tcp.TailCopySettings
@@ -341,12 +341,14 @@ congestion: {type: bbr}
 		{"", tcp.TailCopySettings{}, true},
 		{"tcp: {tail_copies: {delay: 20ms}}", tcp.TailCopySettings{}, true},
 		{"tcp: {tail_copies: {enabled: true}}", want, true},
-		{"tcp: {tail_copies: {enabled: true, delay: 20ms, max_packets: 4, share_percent: 0}}", tcp.TailCopySettings{Packets: 4, Delay: 20 * time.Millisecond}, true},
+		{"tcp: {tail_copies: {enabled: true, delay: 20ms, max_packets: 4, share_percent: 0, max_copies: 2}}", tcp.TailCopySettings{Packets: 4, Delay: 20 * time.Millisecond, MaxCopies: 2}, true},
 		{"tcp: {tail_copies: {enabled: true, delay: 0s}}", want, false},
 		{"tcp: {tail_copies: {enabled: true, delay: 101ms}}", want, false},
 		{"tcp: {tail_copies: {enabled: true, max_packets: 0}}", want, false},
 		{"tcp: {tail_copies: {enabled: true, max_packets: 257}}", want, false},
 		{"tcp: {tail_copies: {enabled: true, share_percent: 101}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, max_copies: 0}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, max_copies: 4}}", want, false},
 		{"mode: kernel\ntcp: {tail_copies: {enabled: true}}", want, false},
 	} {
 		path := filepath.Join(t.TempDir(), "config.yaml")

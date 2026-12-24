@@ -92,7 +92,7 @@ func tailTestSender(t *testing.T, base seqnum.Value, packets int) (*sender, *fak
 	clock.Advance(10 * time.Millisecond)
 	for i := range packets {
 		start := base.Add(seqnum.Size(1000 * i))
-		r := tailRecord{start: start, end: start.Add(1000), at: clock.NowMonotonic(), ts: e.tsValNow()}
+		r := tailRecord{start: start, end: start.Add(1000), at: clock.NowMonotonic(), ts: e.tsValNow(), copies: 1}
 		s.tail.records = append(s.tail.records, r)
 		s.tail.ranges.Insert(header.SACKBlock{Start: r.start, End: r.end})
 	}
@@ -123,6 +123,7 @@ func TestTailObserveACK(t *testing.T) {
 		// The ACKs of the originals were lost, those of the copies say so.
 		{"both arrived", []ack{{late, 3, true, [][2]int{{0, 1}}}, {late, 3, true, [][2]int{{1, 2}}}, {late, 3, true, [][2]int{{2, 3}}}}, false, 0},
 		{"both arrived above a hole", []ack{{late, 0, false, [][2]int{{1, 3}}}, {late, 0, false, [][2]int{{1, 2}, {1, 3}}}, {late, 3, true, nil}}, false, 2},
+		{"all arrived", []ack{{late, 3, true, [][2]int{{0, 3}}}, {late, 3, true, [][2]int{{0, 3}}}, {late, 3, true, [][2]int{{0, 3}}}}, false, 0},
 		{"originals without timestamps", []ack{{early, 3, false, nil}}, true, 0},
 		{"copies without timestamps", []ack{{late, 3, false, nil}}, true, 3},
 	} {
@@ -152,6 +153,86 @@ func TestTailObserveACK(t *testing.T) {
 				t.Fatalf("%+v, want %d lost", m, tc.lost)
 			}
 		})
+	}
+}
+
+// With two copies, one duplicate does not tell whether the original was lost
+// or a copy. The ACK that came first does.
+func TestTailTwoCopies(t *testing.T) {
+	base := seqnum.Value(0xfffffc00)
+	block := header.SACKBlock{Start: base, End: base.Add(1000)}
+	for _, tc := range []struct {
+		name       string
+		byCopy     bool
+		duplicates int
+		lost       uint64
+	}{
+		{"original lost", true, 1, 1},
+		{"ACK of the original lost", true, 2, 0},
+		{"copy lost", false, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, clock := tailTestSender(t, base, 1)
+			defer s.tailLeave()
+			s.tail.records[0].copies = 2
+			clock.Advance(10 * time.Millisecond)
+			ack := &segment{ackNumber: base.Add(1000), rcvdTime: clock.NowMonotonic()}
+			ack.parsedOptions.TS, ack.parsedOptions.TSEcr = true, s.tail.records[0].ts
+			if !tc.byCopy {
+				ack.parsedOptions.TSEcr -= 10
+			}
+			s.tailObserveACK(ack)
+			s.SndUna = ack.ackNumber
+			ack.parsedOptions.SACKBlocks = []header.SACKBlock{block}
+			for range tc.duplicates {
+				s.tailObserveACK(ack)
+			}
+			s.tailReportSample()
+			if m, _ := s.ep.TailCopyMetrics(); m.Lost != tc.lost {
+				t.Fatalf("%+v, want %d lost", m, tc.lost)
+			}
+		})
+	}
+}
+
+// Packets join the sample no sooner than their losses could, or a long
+// flight would dilute the estimate now and inflate it a round trip later.
+func TestTailSampleWaitsForFate(t *testing.T) {
+	base := seqnum.Value(0xfffffc00)
+	s, _ := tailTestSender(t, base, 0)
+	defer s.tailLeave()
+	at := func(i int) seqnum.Value { return base.Add(seqnum.Size(1000 * i)) }
+	for i := range 10 {
+		s.tailObserveSend(&segment{sequenceNumber: at(i), txSizePlusOne: 1001})
+	}
+	s.SndNxt = at(10)
+	check := func(packets, lost uint64) {
+		t.Helper()
+		s.tailReportSample()
+		if m, _ := s.ep.TailCopyMetrics(); m.Packets != packets || m.Lost != lost {
+			t.Fatalf("%+v, want %d packets and %d lost", m, packets, lost)
+		}
+	}
+	check(0, 0)
+	s.SndUna = at(2)
+	check(2, 0)
+	s.ep.scoreboard.Insert(header.SACKBlock{Start: at(3), End: at(5)})
+	check(5, 0)
+	s.tailObserveSend(&segment{sequenceNumber: at(2), txSizePlusOne: 1001, xmitCount: 1})
+	check(5, 1)
+	s.tailObserveSend(&segment{sequenceNumber: at(9), txSizePlusOne: 1001, xmitCount: 1})
+	check(10, 2)
+}
+
+func TestTailHeavyLoss(t *testing.T) {
+	d := &tailDevice{}
+	for i, s := range []struct {
+		packets, lost int
+		heavy         bool
+	}{{99, 20, false}, {1, 0, true}, {150, 0, true}, {50, 0, false}, {0, 9, false}, {0, 1, true}} {
+		if d.record(tcpip.MonotonicTime{}, s.packets, s.lost, 0); d.heavy.Load() != s.heavy {
+			t.Fatalf("step %d: heavy=%t with %v lost of %v", i, !s.heavy, d.lost, d.packets)
+		}
 	}
 }
 

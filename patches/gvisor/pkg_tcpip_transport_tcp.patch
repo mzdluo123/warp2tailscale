@@ -6513,10 +6513,10 @@ index b69c1d7d97812e1963439c1c3379f84091cd5fef..d37fb8fdc4830fccb4685f4bb097f3c1
  
 diff --git a/pkg/tcpip/transport/tcp/tail_copy.go b/pkg/tcpip/transport/tcp/tail_copy.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3db0a5557c
+index 0000000000000000000000000000000000000000..e1ca7b1f07814554d09c751556e58392698e9486
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/tail_copy.go
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,326 @@
 +package tcp
 +
 +import (
@@ -6547,6 +6547,10 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +	// SharePercent is what new payload adds to the allowance of a flight that
 +	// goes on, such as a stream whose source delivers in pieces.
 +	SharePercent int
++	// MaxCopies is how often a packet is copied at most, Delay apart. Copies
++	// after the first are sent only to devices with heavy loss, where the
++	// first is often lost as well. 0 means 1.
++	MaxCopies int
 +	// Always sends copies whatever the loss, for tests and experiments.
 +	// Otherwise a device gets them only while it loses packets (tail_loss.go).
 +	Always bool
@@ -6554,7 +6558,7 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +
 +// DefaultTailCopies returns the settings to start from.
 +func DefaultTailCopies() TailCopySettings {
-+	return TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5}
++	return TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5, MaxCopies: 1}
 +}
 +
 +// Validate reports settings out of range.
@@ -6569,6 +6573,8 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +		return fmt.Errorf("tail copy delay must be 1ms..100ms, got %v", cfg.Delay)
 +	case cfg.SharePercent < 0 || cfg.SharePercent > 100:
 +		return fmt.Errorf("tail copy share must be 0..100 percent, got %d", cfg.SharePercent)
++	case cfg.MaxCopies < 0 || cfg.MaxCopies > 3:
++		return fmt.Errorf("tail copies of a packet must be 1..3, got %d", cfg.MaxCopies)
 +	}
 +	return nil
 +}
@@ -6591,11 +6597,14 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +	budget int          // payload bytes this flight may still copy
 +	copied seqnum.Value // everything below was copied, or passed over
 +	ranges *SACKScoreboard
++	again  header.SACKBlock // copied last, and to be copied again
++	rounds int              // how many more times
 +
 +	device         *tailDevice // nil unless copies are configured
 +	joined         bool        // device counts this connection
 +	records        []tailRecord
 +	sample         tailSample
++	unknown        []tailSent      // sent, not yet in sample, by sequence
 +	arrived        *SACKScoreboard // originals not to be taken for lost
 +	sent, repaired uint64          // packets, for metrics
 +}
@@ -6653,6 +6662,8 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +	if t.timer.isUninitialized() || !t.timer.checkExpiration() || !s.ep.EndpointState().connected() {
 +		return nil
 +	}
++	again, rounds := t.again, t.rounds
++	t.rounds = 0
 +	// Recovery already has its own retransmissions on the way.
 +	if s.writeNext != nil || s.SndUna == s.SndNxt || s.inRecovery() || s.SndWnd == 0 || !s.tailEligible() {
 +		return nil
@@ -6662,6 +6673,10 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +		return nil
 +	}
 +	mss := s.MaxPayloadSize
++	repeated, repeatedPackets := 0, 0
++	if rounds > 0 {
++		repeated, repeatedPackets = s.tailCopyAgain(again)
++	}
 +	from := s.SndUna
 +	if from.LessThan(t.copied) {
 +		from = t.copied
@@ -6696,6 +6711,7 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +		first, left = seg, left-n
 +	}
 +	sent, packets := 0, 0
++	fresh := header.SACKBlock{Start: s.SndNxt, End: s.SndNxt}
 +	for seg := first; seg != nil; seg = seg.Next() {
 +		n := seg.payloadSize()
 +		if n == 0 || seg.acked {
@@ -6705,19 +6721,12 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +		off := skip * mss
 +		skip = 0
 +		seq := seg.sequenceNumber.Add(seqnum.Size(off))
-+		pkt := seg.pkt.Clone()
-+		if off > 0 {
-+			pkt.Data().TrimFront(off)
-+		}
-+		// A copy leaves the RTT sample of its original as it was: an ACK for
-+		// either one is at most Delay apart.
-+		measured := s.RTTMeasureTime
 +		ts := s.ep.tsValNow()
-+		err := s.sendSegmentFromPacketBuffer(pkt, seg.flags, seq)
-+		s.RTTMeasureTime = measured
-+		pkt.DecRef()
-+		if err != nil {
++		if s.tailSend(seg, off) != nil {
 +			break
++		}
++		if sent == 0 {
++			fresh.Start = seq
 +		}
 +		sent += n - off
 +		if t.ranges == nil {
@@ -6730,7 +6739,7 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +			t.records = append(t.records, tailRecord{
 +				start: seg.sequenceNumber.Add(seqnum.Size(off)),
 +				end:   seg.sequenceNumber.Add(seqnum.Size(min(n, off+mss))),
-+				at:    now, ts: ts,
++				at:    now, ts: ts, copies: 1,
 +			})
 +		}
 +	}
@@ -6739,6 +6748,18 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +	}
 +	t.copied = s.SndNxt
 +	t.budget -= sent
++	if sent > 0 {
++		t.again, t.rounds = fresh, t.cfg.MaxCopies-1
++	} else {
++		t.rounds = rounds - 1
++	}
++	if t.rounds > 0 && sent+repeated > 0 && (t.cfg.Always || t.device.heavy.Load()) {
++		t.timer.enable(t.cfg.Delay)
++	} else {
++		t.rounds = 0
++	}
++	sent += repeated
++	packets += repeatedPackets
 +	if sent == 0 {
 +		return nil
 +	}
@@ -6759,6 +6780,56 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +	return nil
 +}
 +
++// tailSend sends the payload of seg from off on once more.
++//
++// +checklocks:s.ep.mu
++func (s *sender) tailSend(seg *segment, off int) tcpip.Error {
++	pkt := seg.pkt.Clone()
++	defer pkt.DecRef()
++	if off > 0 {
++		pkt.Data().TrimFront(off)
++	}
++	// A copy leaves the RTT sample of its original as it was: an ACK for
++	// either one is at most a few times Delay apart.
++	measured := s.RTTMeasureTime
++	defer func() { s.RTTMeasureTime = measured }()
++	return s.sendSegmentFromPacketBuffer(pkt, seg.flags, seg.sequenceNumber.Add(seqnum.Size(off)))
++}
++
++// tailCopyAgain copies once more what is still missing of a block copied
++// before. The first copies were paid for from the allowance; this many more
++// are bounded by MaxCopies.
++//
++// +checklocks:s.ep.mu
++func (s *sender) tailCopyAgain(b header.SACKBlock) (sent, packets int) {
++	mss := s.MaxPayloadSize
++	for seg := s.writeList.Front(); seg != nil && seg.sequenceNumber.LessThan(b.End); seg = seg.Next() {
++		n := seg.payloadSize()
++		if n == 0 || seg.acked || seg.xmitCount != 1 {
++			continue
++		}
++		off := 0
++		if seg.sequenceNumber.LessThan(b.Start) {
++			off = int(seg.sequenceNumber.Size(b.Start))
++		}
++		if off >= n {
++			continue
++		}
++		if s.tailSend(seg, off) != nil {
++			break
++		}
++		sent += n - off
++		packets += (n - off + mss - 1) / mss
++		copied := header.SACKBlock{Start: seg.sequenceNumber.Add(seqnum.Size(off)), End: seg.sequenceNumber.Add(seqnum.Size(n))}
++		for i := range s.tail.records {
++			if r := &s.tail.records[i]; r.in(copied) {
++				r.copies++
++			}
++		}
++	}
++	return sent, packets
++}
++
 +// ownCopy says whether a DSACK is explained by a copy sent on purpose.
 +//
 +// +checklocks:s.ep.mu
@@ -6774,10 +6845,10 @@ index 0000000000000000000000000000000000000000..f252c8e2ed501e27908cbad26a3cea3d
 +}
 diff --git a/pkg/tcpip/transport/tcp/tail_copy_test.go b/pkg/tcpip/transport/tcp/tail_copy_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..53bda57b9fb28880be456225f8b69ff83214287e
+index 0000000000000000000000000000000000000000..9d044962d2a2c4c4800842ccbd0586a662813abf
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/tail_copy_test.go
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,349 @@
 +package tcp_test
 +
 +import (
@@ -7096,18 +7167,43 @@ index 0000000000000000000000000000000000000000..53bda57b9fb28880be456225f8b69ff8
 +		{tcp.TailCopySettings{Packets: 1, Delay: 101 * time.Millisecond}, false},
 +		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, SharePercent: 101}, false},
 +		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, SharePercent: -1}, false},
++		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: 3}, true},
++		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: 4}, false},
++		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: -1}, false},
 +	} {
 +		if err := tcp.ConfigureTailCopies(st, tc.cfg); (err == nil) != tc.ok {
 +			t.Errorf("%+v: %v", tc.cfg, err)
 +		}
 +	}
 +}
++
++// The path loses the last packet of a response and its first copy.
++func TestTailCopySecondCopy(t *testing.T) {
++	for _, gso := range []bool{false, true} {
++		cfg := tailOn
++		cfg.MaxCopies = 2
++		var seen atomic.Int64
++		lose := func(h header.TCP, n int) bool {
++			// An aggregate carries the whole response.
++			return n > 0 && (gso || n < 1000) && seen.Add(1) <= 2
++		}
++		took, _, retransmits := tailTransfer(t, 2*1220+500, gso, cfg, lose)
++		if took > 110*time.Millisecond || retransmits != 0 {
++			t.Errorf("gso=%t: took %v with %d retransmits", gso, took, retransmits)
++		}
++		seen.Store(0)
++		cfg.MaxCopies = 1
++		if took, _, _ := tailTransfer(t, 2*1220+500, gso, cfg, lose); took < 110*time.Millisecond {
++			t.Errorf("gso=%t: took %v without a second copy", gso, took)
++		}
++	}
++}
 diff --git a/pkg/tcpip/transport/tcp/tail_loss.go b/pkg/tcpip/transport/tcp/tail_loss.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84cd02b5c9
+index 0000000000000000000000000000000000000000..9f2287583418ae2c9ff079b477210136f0e9dd02
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/tail_loss.go
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,487 @@
 +package tcp
 +
 +import (
@@ -7127,6 +7223,10 @@ index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84
 +const (
 +	tailEnableLoss  = 0.02
 +	tailDisableLoss = 0.01
++	// A second copy helps only where the first is lost too: at a loss of p,
++	// one packet in 1/p². At 10% that pays like a first copy does at 1%.
++	tailHeavyLoss = 0.10
++	tailLightLoss = 0.07
 +	// Turning on takes this many packets, and this many of them lost.
 +	tailEnablePackets = 100
 +	tailEnableLost    = 5
@@ -7145,6 +7245,7 @@ index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84
 +type tailDevice struct {
 +	key     string
 +	on      atomic.Bool
++	heavy   atomic.Bool         // on, and worth more than one copy
 +	members int                 // guarded by tailDevices.mu
 +	idle    tcpip.MonotonicTime // when members became 0, guarded by tailDevices.mu
 +
@@ -7189,6 +7290,11 @@ index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84
 +	} else {
 +		on = d.packets >= tailEnablePackets && d.lost >= tailEnableLost && d.lost > d.packets*tailEnableLoss
 +	}
++	heavy := tailHeavyLoss
++	if d.heavy.Load() {
++		heavy = tailLightLoss
++	}
++	d.heavy.Store(on && d.lost >= d.packets*heavy)
 +	if on != was {
 +		d.on.Store(on)
 +		d.total.Switches++
@@ -7297,7 +7403,8 @@ index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84
 +	lost       bool                // the original was lost
 +	passed     bool                // below SND.UNA
 +	resent     bool                // retransmitted besides, and counted as such
-+	duplicate  bool                // a DSACK said that both arrived
++	copies     int                 // sent
++	duplicates int                 // reported by DSACKs
 +}
 +
 +// tailRecords bounds the history kept for late DSACKs.
@@ -7313,12 +7420,35 @@ index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84
 +
 +// tailSample is what this connection has yet to tell its device.
 +type tailSample struct {
-+	packets  int // sent for the first time
++	packets  int // delivered or lost, each counted once
 +	resent   int // sent again, given up for lost
 +	lost     int // lost, but made good by a copy before that
 +	repaired int
 +	charged  int // resent packets reported as lost so far
 +	needless int // duplicates that call a resent packet into question
++}
++
++// tailSent counts packets, up to end, on their way for the first time. They
++// join the sample when their fate shows, as their losses do. Counted on
++// sending, a fast flow would fill the sample with a flight whose losses are
++// yet to come, and let those of the last flight weigh too much.
++type tailSent struct {
++	end     seqnum.Value
++	packets int
++}
++
++// tailKnownTo adds what was sent below end to the sample.
++//
++// +checklocks:s.ep.mu
++func (s *sender) tailKnownTo(end seqnum.Value) {
++	t := &s.tail
++	n := 0
++	for ; n < len(t.unknown) && t.unknown[n].end.LessThanEq(end); n++ {
++		t.sample.packets += t.unknown[n].packets
++	}
++	if t.unknown = t.unknown[n:]; len(t.unknown) == 0 {
++		t.unknown = nil
++	}
 +}
 +
 +// tailObserveACK works out which copied originals were lost. A copy that
@@ -7382,8 +7512,9 @@ index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84
 +	}
 +}
 +
-+// tailObserveDSACK takes back losses that a duplicate disproves. The first
-+// duplicate of a copied packet is the copy itself.
++// tailObserveDSACK takes back losses that a duplicate disproves. As many
++// duplicates of a packet as it has copies are the copies themselves, and show
++// that the original arrived. Fewer leave open which one was lost.
 +//
 +// +checklocks:s.ep.mu
 +func (s *sender) tailObserveDSACK(b header.SACKBlock) {
@@ -7398,17 +7529,21 @@ index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84
 +		if !r.in(b) {
 +			continue
 +		}
-+		if r.duplicate {
++		r.duplicates++
++		if r.duplicates > r.copies {
 +			p := header.SACKBlock{Start: r.start, End: r.end}
 +			t.sample.needless += s.tailMissing(p)
 +			s.tailArrived(p)
++			continue
++		}
++		if r.resolved && r.duplicates < r.copies {
 +			continue
 +		}
 +		if r.lost && r.passed && !r.resent {
 +			t.sample.lost--
 +			t.sample.repaired--
 +		}
-+		r.duplicate, r.resolved, r.lost = true, true, false
++		r.resolved, r.lost = true, false
 +	}
 +	if !known && !s.ownCopy(b) {
 +		t.sample.needless += s.tailMissing(b)
@@ -7427,10 +7562,11 @@ index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84
 +		return
 +	}
 +	if seg.xmitCount == 0 {
-+		t.sample.packets += s.pCount(seg, s.MaxPayloadSize)
++		t.unknown = append(t.unknown, tailSent{seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize())), s.pCount(seg, s.MaxPayloadSize)})
 +		return
 +	}
 +	b := seg.sackBlock()
++	s.tailKnownTo(b.End)
 +	t.sample.resent += s.tailMissing(b)
 +	for i := range t.records {
 +		if t.records[i].overlaps(b) {
@@ -7493,8 +7629,12 @@ index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84
 +func (s *sender) tailReportSample() {
 +	t := &s.tail
 +	if !s.tailEligible() {
-+		t.sample = tailSample{}
++		t.sample, t.unknown = tailSample{}, nil
 +		return
++	}
++	s.tailKnownTo(s.SndUna)
++	if last, ok := s.ep.scoreboard.Last(); ok {
++		s.tailKnownTo(last.End)
 +	}
 +	n := &t.sample
 +	needless := min(n.needless, n.charged+n.resent)
@@ -7553,10 +7693,10 @@ index 0000000000000000000000000000000000000000..804f74de1960fe8e877b9d70041d6b84
 +}
 diff --git a/pkg/tcpip/transport/tcp/tail_loss_test.go b/pkg/tcpip/transport/tcp/tail_loss_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..ad001417cdde76b026dbbeed7bd30b1e2932ecf8
+index 0000000000000000000000000000000000000000..e7c60348d377fb221f0a3db33aa1df238c772bf2
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/tail_loss_test.go
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,324 @@
 +package tcp
 +
 +import (
@@ -7651,7 +7791,7 @@ index 0000000000000000000000000000000000000000..ad001417cdde76b026dbbeed7bd30b1e
 +	clock.Advance(10 * time.Millisecond)
 +	for i := range packets {
 +		start := base.Add(seqnum.Size(1000 * i))
-+		r := tailRecord{start: start, end: start.Add(1000), at: clock.NowMonotonic(), ts: e.tsValNow()}
++		r := tailRecord{start: start, end: start.Add(1000), at: clock.NowMonotonic(), ts: e.tsValNow(), copies: 1}
 +		s.tail.records = append(s.tail.records, r)
 +		s.tail.ranges.Insert(header.SACKBlock{Start: r.start, End: r.end})
 +	}
@@ -7682,6 +7822,7 @@ index 0000000000000000000000000000000000000000..ad001417cdde76b026dbbeed7bd30b1e
 +		// The ACKs of the originals were lost, those of the copies say so.
 +		{"both arrived", []ack{{late, 3, true, [][2]int{{0, 1}}}, {late, 3, true, [][2]int{{1, 2}}}, {late, 3, true, [][2]int{{2, 3}}}}, false, 0},
 +		{"both arrived above a hole", []ack{{late, 0, false, [][2]int{{1, 3}}}, {late, 0, false, [][2]int{{1, 2}, {1, 3}}}, {late, 3, true, nil}}, false, 2},
++		{"all arrived", []ack{{late, 3, true, [][2]int{{0, 3}}}, {late, 3, true, [][2]int{{0, 3}}}, {late, 3, true, [][2]int{{0, 3}}}}, false, 0},
 +		{"originals without timestamps", []ack{{early, 3, false, nil}}, true, 0},
 +		{"copies without timestamps", []ack{{late, 3, false, nil}}, true, 3},
 +	} {
@@ -7711,6 +7852,86 @@ index 0000000000000000000000000000000000000000..ad001417cdde76b026dbbeed7bd30b1e
 +				t.Fatalf("%+v, want %d lost", m, tc.lost)
 +			}
 +		})
++	}
++}
++
++// With two copies, one duplicate does not tell whether the original was lost
++// or a copy. The ACK that came first does.
++func TestTailTwoCopies(t *testing.T) {
++	base := seqnum.Value(0xfffffc00)
++	block := header.SACKBlock{Start: base, End: base.Add(1000)}
++	for _, tc := range []struct {
++		name       string
++		byCopy     bool
++		duplicates int
++		lost       uint64
++	}{
++		{"original lost", true, 1, 1},
++		{"ACK of the original lost", true, 2, 0},
++		{"copy lost", false, 1, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s, clock := tailTestSender(t, base, 1)
++			defer s.tailLeave()
++			s.tail.records[0].copies = 2
++			clock.Advance(10 * time.Millisecond)
++			ack := &segment{ackNumber: base.Add(1000), rcvdTime: clock.NowMonotonic()}
++			ack.parsedOptions.TS, ack.parsedOptions.TSEcr = true, s.tail.records[0].ts
++			if !tc.byCopy {
++				ack.parsedOptions.TSEcr -= 10
++			}
++			s.tailObserveACK(ack)
++			s.SndUna = ack.ackNumber
++			ack.parsedOptions.SACKBlocks = []header.SACKBlock{block}
++			for range tc.duplicates {
++				s.tailObserveACK(ack)
++			}
++			s.tailReportSample()
++			if m, _ := s.ep.TailCopyMetrics(); m.Lost != tc.lost {
++				t.Fatalf("%+v, want %d lost", m, tc.lost)
++			}
++		})
++	}
++}
++
++// Packets join the sample no sooner than their losses could, or a long
++// flight would dilute the estimate now and inflate it a round trip later.
++func TestTailSampleWaitsForFate(t *testing.T) {
++	base := seqnum.Value(0xfffffc00)
++	s, _ := tailTestSender(t, base, 0)
++	defer s.tailLeave()
++	at := func(i int) seqnum.Value { return base.Add(seqnum.Size(1000 * i)) }
++	for i := range 10 {
++		s.tailObserveSend(&segment{sequenceNumber: at(i), txSizePlusOne: 1001})
++	}
++	s.SndNxt = at(10)
++	check := func(packets, lost uint64) {
++		t.Helper()
++		s.tailReportSample()
++		if m, _ := s.ep.TailCopyMetrics(); m.Packets != packets || m.Lost != lost {
++			t.Fatalf("%+v, want %d packets and %d lost", m, packets, lost)
++		}
++	}
++	check(0, 0)
++	s.SndUna = at(2)
++	check(2, 0)
++	s.ep.scoreboard.Insert(header.SACKBlock{Start: at(3), End: at(5)})
++	check(5, 0)
++	s.tailObserveSend(&segment{sequenceNumber: at(2), txSizePlusOne: 1001, xmitCount: 1})
++	check(5, 1)
++	s.tailObserveSend(&segment{sequenceNumber: at(9), txSizePlusOne: 1001, xmitCount: 1})
++	check(10, 2)
++}
++
++func TestTailHeavyLoss(t *testing.T) {
++	d := &tailDevice{}
++	for i, s := range []struct {
++		packets, lost int
++		heavy         bool
++	}{{99, 20, false}, {1, 0, true}, {150, 0, true}, {50, 0, false}, {0, 9, false}, {0, 1, true}} {
++		if d.record(tcpip.MonotonicTime{}, s.packets, s.lost, 0); d.heavy.Load() != s.heavy {
++			t.Fatalf("step %d: heavy=%t with %v lost of %v", i, !s.heavy, d.lost, d.packets)
++		}
 +	}
 +}
 +
@@ -7802,7 +8023,7 @@ index 0000000000000000000000000000000000000000..ad001417cdde76b026dbbeed7bd30b1e
 +}
 diff --git a/pkg/tcpip/transport/tcp/tail_sim_test.go b/pkg/tcpip/transport/tcp/tail_sim_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..9558d161f45a22c70dbf7461bf6356d9f87da965
+index 0000000000000000000000000000000000000000..c8515a424ef67367968070387c9ccfe150cd939d
 --- /dev/null
 +++ b/pkg/tcpip/transport/tcp/tail_sim_test.go
 @@ -0,0 +1,368 @@
@@ -8013,7 +8234,7 @@ index 0000000000000000000000000000000000000000..9558d161f45a22c70dbf7461bf6356d9
 +		t.Fatal(err)
 +	}
 +	if mode == "tail" {
-+		if err := tcp.ConfigureTailCopies(server, tcp.TailCopySettings{Packets: int(tailEnv("PACKETS", 10)), Delay: time.Duration(tailEnv("COPY_MS", 15) * float64(time.Millisecond)), SharePercent: int(tailEnv("SHARE", 5)), Always: tailEnv("ALWAYS", 0) != 0}); err != nil {
++		if err := tcp.ConfigureTailCopies(server, tcp.TailCopySettings{Packets: int(tailEnv("PACKETS", 10)), Delay: time.Duration(tailEnv("COPY_MS", 15) * float64(time.Millisecond)), SharePercent: int(tailEnv("SHARE", 5)), MaxCopies: int(tailEnv("COPIES", 1)), Always: tailEnv("ALWAYS", 0) != 0}); err != nil {
 +			t.Fatal(err)
 +		}
 +	}

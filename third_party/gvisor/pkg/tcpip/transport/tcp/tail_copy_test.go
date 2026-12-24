@@ -316,9 +316,34 @@ func TestTailCopySettings(t *testing.T) {
 		{tcp.TailCopySettings{Packets: 1, Delay: 101 * time.Millisecond}, false},
 		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, SharePercent: 101}, false},
 		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, SharePercent: -1}, false},
+		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: 3}, true},
+		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: 4}, false},
+		{tcp.TailCopySettings{Packets: 1, Delay: time.Millisecond, MaxCopies: -1}, false},
 	} {
 		if err := tcp.ConfigureTailCopies(st, tc.cfg); (err == nil) != tc.ok {
 			t.Errorf("%+v: %v", tc.cfg, err)
+		}
+	}
+}
+
+// The path loses the last packet of a response and its first copy.
+func TestTailCopySecondCopy(t *testing.T) {
+	for _, gso := range []bool{false, true} {
+		cfg := tailOn
+		cfg.MaxCopies = 2
+		var seen atomic.Int64
+		lose := func(h header.TCP, n int) bool {
+			// An aggregate carries the whole response.
+			return n > 0 && (gso || n < 1000) && seen.Add(1) <= 2
+		}
+		took, _, retransmits := tailTransfer(t, 2*1220+500, gso, cfg, lose)
+		if took > 110*time.Millisecond || retransmits != 0 {
+			t.Errorf("gso=%t: took %v with %d retransmits", gso, took, retransmits)
+		}
+		seen.Store(0)
+		cfg.MaxCopies = 1
+		if took, _, _ := tailTransfer(t, 2*1220+500, gso, cfg, lose); took < 110*time.Millisecond {
+			t.Errorf("gso=%t: took %v without a second copy", gso, took)
 		}
 	}
 }

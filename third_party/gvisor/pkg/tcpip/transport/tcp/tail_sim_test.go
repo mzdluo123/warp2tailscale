@@ -205,7 +205,7 @@ func TestTailCopyRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	if mode == "tail" {
-		if err := tcp.ConfigureTailCopies(server, tcp.TailCopySettings{Packets: int(tailEnv("PACKETS", 10)), Delay: time.Duration(tailEnv("COPY_MS", 15) * float64(time.Millisecond)), SharePercent: int(tailEnv("SHARE", 5)), Always: tailEnv("ALWAYS", 0) != 0}); err != nil {
+		if err := tcp.ConfigureTailCopies(server, tcp.TailCopySettings{Packets: int(tailEnv("PACKETS", 10)), Delay: time.Duration(tailEnv("COPY_MS", 15) * float64(time.Millisecond)), SharePercent: int(tailEnv("SHARE", 5)), MaxCopies: int(tailEnv("COPIES", 1)), Always: tailEnv("ALWAYS", 0) != 0}); err != nil {
 			t.Fatal(err)
 		}
 	}

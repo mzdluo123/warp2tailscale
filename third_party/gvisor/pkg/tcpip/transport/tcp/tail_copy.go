@@ -28,6 +28,10 @@ type TailCopySettings struct {
 	// SharePercent is what new payload adds to the allowance of a flight that
 	// goes on, such as a stream whose source delivers in pieces.
 	SharePercent int
+	// MaxCopies is how often a packet is copied at most, Delay apart. Copies
+	// after the first are sent only to devices with heavy loss, where the
+	// first is often lost as well. 0 means 1.
+	MaxCopies int
 	// Always sends copies whatever the loss, for tests and experiments.
 	// Otherwise a device gets them only while it loses packets (tail_loss.go).
 	Always bool
@@ -35,7 +39,7 @@ type TailCopySettings struct {
 
 // DefaultTailCopies returns the settings to start from.
 func DefaultTailCopies() TailCopySettings {
-	return TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5}
+	return TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5, MaxCopies: 1}
 }
 
 // Validate reports settings out of range.
@@ -50,6 +54,8 @@ func (cfg TailCopySettings) Validate() error {
 		return fmt.Errorf("tail copy delay must be 1ms..100ms, got %v", cfg.Delay)
 	case cfg.SharePercent < 0 || cfg.SharePercent > 100:
 		return fmt.Errorf("tail copy share must be 0..100 percent, got %d", cfg.SharePercent)
+	case cfg.MaxCopies < 0 || cfg.MaxCopies > 3:
+		return fmt.Errorf("tail copies of a packet must be 1..3, got %d", cfg.MaxCopies)
 	}
 	return nil
 }
@@ -72,11 +78,14 @@ type tailCopier struct {
 	budget int          // payload bytes this flight may still copy
 	copied seqnum.Value // everything below was copied, or passed over
 	ranges *SACKScoreboard
+	again  header.SACKBlock // copied last, and to be copied again
+	rounds int              // how many more times
 
 	device         *tailDevice // nil unless copies are configured
 	joined         bool        // device counts this connection
 	records        []tailRecord
 	sample         tailSample
+	unknown        []tailSent      // sent, not yet in sample, by sequence
 	arrived        *SACKScoreboard // originals not to be taken for lost
 	sent, repaired uint64          // packets, for metrics
 }
@@ -134,6 +143,8 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 	if t.timer.isUninitialized() || !t.timer.checkExpiration() || !s.ep.EndpointState().connected() {
 		return nil
 	}
+	again, rounds := t.again, t.rounds
+	t.rounds = 0
 	// Recovery already has its own retransmissions on the way.
 	if s.writeNext != nil || s.SndUna == s.SndNxt || s.inRecovery() || s.SndWnd == 0 || !s.tailEligible() {
 		return nil
@@ -143,6 +154,10 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 		return nil
 	}
 	mss := s.MaxPayloadSize
+	repeated, repeatedPackets := 0, 0
+	if rounds > 0 {
+		repeated, repeatedPackets = s.tailCopyAgain(again)
+	}
 	from := s.SndUna
 	if from.LessThan(t.copied) {
 		from = t.copied
@@ -177,6 +192,7 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 		first, left = seg, left-n
 	}
 	sent, packets := 0, 0
+	fresh := header.SACKBlock{Start: s.SndNxt, End: s.SndNxt}
 	for seg := first; seg != nil; seg = seg.Next() {
 		n := seg.payloadSize()
 		if n == 0 || seg.acked {
@@ -186,19 +202,12 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 		off := skip * mss
 		skip = 0
 		seq := seg.sequenceNumber.Add(seqnum.Size(off))
-		pkt := seg.pkt.Clone()
-		if off > 0 {
-			pkt.Data().TrimFront(off)
-		}
-		// A copy leaves the RTT sample of its original as it was: an ACK for
-		// either one is at most Delay apart.
-		measured := s.RTTMeasureTime
 		ts := s.ep.tsValNow()
-		err := s.sendSegmentFromPacketBuffer(pkt, seg.flags, seq)
-		s.RTTMeasureTime = measured
-		pkt.DecRef()
-		if err != nil {
+		if s.tailSend(seg, off) != nil {
 			break
+		}
+		if sent == 0 {
+			fresh.Start = seq
 		}
 		sent += n - off
 		if t.ranges == nil {
@@ -211,7 +220,7 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 			t.records = append(t.records, tailRecord{
 				start: seg.sequenceNumber.Add(seqnum.Size(off)),
 				end:   seg.sequenceNumber.Add(seqnum.Size(min(n, off+mss))),
-				at:    now, ts: ts,
+				at:    now, ts: ts, copies: 1,
 			})
 		}
 	}
@@ -220,6 +229,18 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 	}
 	t.copied = s.SndNxt
 	t.budget -= sent
+	if sent > 0 {
+		t.again, t.rounds = fresh, t.cfg.MaxCopies-1
+	} else {
+		t.rounds = rounds - 1
+	}
+	if t.rounds > 0 && sent+repeated > 0 && (t.cfg.Always || t.device.heavy.Load()) {
+		t.timer.enable(t.cfg.Delay)
+	} else {
+		t.rounds = 0
+	}
+	sent += repeated
+	packets += repeatedPackets
 	if sent == 0 {
 		return nil
 	}
@@ -238,6 +259,56 @@ func (s *sender) tailCopyExpired() tcpip.Error {
 		cc.nextSend = cc.nextSend.Add(time.Duration(float64(time.Second) * float64(sent) / cc.rate))
 	}
 	return nil
+}
+
+// tailSend sends the payload of seg from off on once more.
+//
+// +checklocks:s.ep.mu
+func (s *sender) tailSend(seg *segment, off int) tcpip.Error {
+	pkt := seg.pkt.Clone()
+	defer pkt.DecRef()
+	if off > 0 {
+		pkt.Data().TrimFront(off)
+	}
+	// A copy leaves the RTT sample of its original as it was: an ACK for
+	// either one is at most a few times Delay apart.
+	measured := s.RTTMeasureTime
+	defer func() { s.RTTMeasureTime = measured }()
+	return s.sendSegmentFromPacketBuffer(pkt, seg.flags, seg.sequenceNumber.Add(seqnum.Size(off)))
+}
+
+// tailCopyAgain copies once more what is still missing of a block copied
+// before. The first copies were paid for from the allowance; this many more
+// are bounded by MaxCopies.
+//
+// +checklocks:s.ep.mu
+func (s *sender) tailCopyAgain(b header.SACKBlock) (sent, packets int) {
+	mss := s.MaxPayloadSize
+	for seg := s.writeList.Front(); seg != nil && seg.sequenceNumber.LessThan(b.End); seg = seg.Next() {
+		n := seg.payloadSize()
+		if n == 0 || seg.acked || seg.xmitCount != 1 {
+			continue
+		}
+		off := 0
+		if seg.sequenceNumber.LessThan(b.Start) {
+			off = int(seg.sequenceNumber.Size(b.Start))
+		}
+		if off >= n {
+			continue
+		}
+		if s.tailSend(seg, off) != nil {
+			break
+		}
+		sent += n - off
+		packets += (n - off + mss - 1) / mss
+		copied := header.SACKBlock{Start: seg.sequenceNumber.Add(seqnum.Size(off)), End: seg.sequenceNumber.Add(seqnum.Size(n))}
+		for i := range s.tail.records {
+			if r := &s.tail.records[i]; r.in(copied) {
+				r.copies++
+			}
+		}
+	}
+	return sent, packets
 }
 
 // ownCopy says whether a DSACK is explained by a copy sent on purpose.

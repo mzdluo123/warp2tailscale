@@ -93,6 +93,15 @@ type config struct {
 		ClientSend        int           `yaml:"client_send_buffer_bytes"`
 		IdleTimeout       time.Duration `yaml:"idle_timeout"`
 		ShutdownGrace     time.Duration `yaml:"shutdown_grace_period"`
+		TailCopies        struct {
+			Enabled      bool
+			Delay        time.Duration
+			MaxPackets   int  `yaml:"max_packets"`
+			SharePercent int  `yaml:"share_percent"`
+			MaxCopies    int  `yaml:"max_copies"`
+			MaxMbps      int  `yaml:"max_mbps_per_peer"`
+			ObserveOnly  bool `yaml:"observe_only"`
+		} `yaml:"tail_copies"`
 	}
 	Policy struct {
 		UDP          string
@@ -124,6 +133,12 @@ func load(path string) (config, error) {
 	cfg.Kernel.PortRotation = kernelexit.DefaultPortRotation
 	cfg.Kernel.HolePunch = true
 	cfg.TCP.RACKLossDetection = true
+	tail := tcp.DefaultTailCopies()
+	cfg.TCP.TailCopies.Delay = tail.Delay
+	cfg.TCP.TailCopies.MaxPackets = tail.Packets
+	cfg.TCP.TailCopies.SharePercent = tail.SharePercent
+	cfg.TCP.TailCopies.MaxCopies = tail.MaxCopies
+	cfg.TCP.TailCopies.MaxMbps = int(tail.MaxRate / 125_000)
 	cfg.Policy.BlockQUIC443 = true
 	cfg.Proxy.Listen = ":1080"
 	f, e := os.Open(path)
@@ -183,6 +198,18 @@ func (cfg config) brutalTarget() float64 {
 func (cfg config) proxyBrutalMbps() float64 {
 	b := cfg.Congestion.Brutal
 	return cmp.Or(cfg.Proxy.BrutalMbps, b.Target, b.ClientDownload)
+}
+
+// tailCopies returns zero settings, which send no copies, unless enabled.
+func (cfg config) tailCopies() tcp.TailCopySettings {
+	c := cfg.TCP.TailCopies
+	if !c.Enabled {
+		return tcp.TailCopySettings{}
+	}
+	return tcp.TailCopySettings{
+		Packets: c.MaxPackets, Delay: c.Delay, SharePercent: c.SharePercent, MaxCopies: c.MaxCopies,
+		MaxRate: int64(c.MaxMbps) * 125_000, ObserveOnly: c.ObserveOnly,
+	}
 }
 
 func (cfg config) kernelConfig() kernelexit.Config {
@@ -250,6 +277,9 @@ func (cfg config) validate() error {
 			if cfg.Proxy.CopyMode != "" && cfg.Proxy.CopyMode != proxy.CopyNone {
 				return errors.New("kernel mode does not support proxy data copies")
 			}
+		}
+		if cfg.TCP.TailCopies.Enabled {
+			return errors.New("kernel mode does not support tcp.tail_copies")
 		}
 		return cfg.kernelConfig().Validate()
 	default:
@@ -333,6 +363,20 @@ func (cfg config) validate() error {
 	}
 	if cfg.TCP.ShutdownGrace < 0 {
 		return errors.New("tcp.shutdown_grace_period must be nonnegative")
+	}
+	if cfg.TCP.TailCopies.Enabled {
+		if cfg.TCP.TailCopies.MaxPackets == 0 {
+			return errors.New("tcp.tail_copies.max_packets must be 1..256; use enabled: false to turn copies off")
+		}
+		if cfg.TCP.TailCopies.MaxCopies == 0 {
+			return errors.New("tcp.tail_copies.max_copies must be 1..3; use enabled: false to turn copies off")
+		}
+		if m := cfg.TCP.TailCopies.MaxMbps; m < 0 || m > 1_000_000 {
+			return errors.New("tcp.tail_copies.max_mbps_per_peer must be 0..1000000")
+		}
+		if err := cfg.tailCopies().Validate(); err != nil {
+			return fmt.Errorf("tcp.tail_copies: %w", err)
+		}
 	}
 	if cfg.Runtime.MaxProcs < 0 {
 		return errors.New("runtime.max_procs must be nonnegative")
@@ -431,6 +475,7 @@ func run(ctx context.Context, cfg config) error {
 		ExitBBRRateLimit:     int64(math.Round(cfg.Congestion.BBR.MaxPacing * 125000)),
 		ExitTCPSendBuffer:    cmp.Or(cfg.TCP.ClientSend, cfg.TCP.Send),
 		ExitTCPReceiveBuffer: cfg.TCP.Receive,
+		ExitTailCopies:       cfg.tailCopies(),
 	}
 	up := make(chan struct{})
 	// Keep flow contexts alive until the Tailnet stack has issued its resets.

@@ -15,6 +15,51 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
+// Both addresses of a node share one loss estimate, whatever the congestion
+// control.
+func TestExitTailCopyDevice(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	control, _ := startControl(t)
+	server, v4, _ := startConfiguredServer(t, ctx, control, "exit", func(s *Server) {
+		s.ExitTCPCC = "bbr"
+		s.ExitBBRQuiet = true
+		s.ExitTailCopies = tcp.DefaultTailCopies()
+	})
+	_, v6 := server.TailscaleIPs()
+	ln, err := server.Listen("tcp", ":8079")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	device := func(client *Server, addr netip.Addr) string {
+		t.Helper()
+		rx, err := client.Dial(ctx, "tcp", net.JoinHostPort(addr.String(), "8079"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rx.Close()
+		tx, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Close()
+		m, ok := tx.(interface {
+			TailCopyMetrics() (tcp.TailCopyMetrics, bool)
+		}).TailCopyMetrics()
+		if !ok {
+			t.Fatal("tail copies not configured")
+		}
+		return m.Device
+	}
+	first, _, _ := startServer(t, ctx, control, "a")
+	second, _, _ := startServer(t, ctx, control, "b")
+	a4, a6, b := device(first, v4), device(first, v6), device(second, v4)
+	if a4 == "" || a4 != a6 || a4 == b {
+		t.Fatalf("devices %q and %q for one node, %q for another", a4, a6, b)
+	}
+}
+
 func TestExitBrutalPeerIdentity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

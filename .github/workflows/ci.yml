@@ -67,7 +67,7 @@ jobs:
           go test -run '^Test(InjectedScatterPacket|CloseReleasesInjectedPacket|ReadInjectedBatch(DefersGSO|RespectsSlab)|CloseReleasesDeferredRead|UDPReceiveIPv6Ownership)$' tailscale.com/net/tstun gvisor.dev/gvisor/pkg/tcpip/network/ipv6
           go test tailscale.com/net/batching tailscale.com/wgengine/netstack/gro gvisor.dev/gvisor/pkg/buffer gvisor.dev/gvisor/pkg/tcpip/stack
           go test -run '^Test(AlternateDirectPath|IPv4BindPortFallback)$' tailscale.com/wgengine/magicsock
-          go test -count=1 -run 'TestExitBrutal|TestExitTCP(Shutdown|DrainsAfterHalfClose)|TestFallback(TCPHandler|UDPPriority)|TestUDPConn|TestDialUDP' tailscale.com/tsnet
+          go test -count=1 -run 'TestExitBrutal|TestExitTailCopy|TestExitTCP(Shutdown|DrainsAfterHalfClose)|TestFallback(TCPHandler|UDPPriority)|TestUDPConn|TestDialUDP' tailscale.com/tsnet
           go test -count=1 -run 'TestBrutal|TestBBR|TestDisconnect|TestEndpointBufferSelection|TestRoutedDevice' github.com/Diniboy1123/usque/bridge
           go test -count=1 golang.zx2c4.com/wireguard/tun/netstack
       - name: quic-go and CONNECT-IP

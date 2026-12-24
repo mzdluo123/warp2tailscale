@@ -227,6 +227,7 @@ type Impl struct {
 
 	// Resolve authenticated node identities once when accepting a paced connection.
 	brutalPeers bool
+	tailCopies  bool // set before Start; resolve devices for tcp.BindTailCopyDevice
 
 	ipstack   *stack.Stack
 	linkEP    *linkEndpoint
@@ -1365,6 +1366,16 @@ func (ns *Impl) ConfigureBrutal(rate int64, gain int) error {
 	return nil
 }
 
+// ConfigureTailCopies repeats the end of responses to devices whose path
+// loses packets. Call it before Start.
+func (ns *Impl) ConfigureTailCopies(settings tcp.TailCopySettings) error {
+	if err := tcp.ConfigureTailCopies(ns.ipstack, settings); err != nil {
+		return err
+	}
+	ns.tailCopies = settings.Packets > 0
+	return nil
+}
+
 func (ns *Impl) SetExitCC(cc string) error {
 	if cc == "brutal" && !ns.brutalPeers {
 		return errors.New("Brutal exit congestion control requires a configured peer rate")
@@ -1797,14 +1808,19 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 			ep.Close()
 			return nil
 		}
-		if ns.brutalPeers {
+		if ns.brutalPeers || ns.tailCopies {
 			var peer string
 			if ns.lb != nil {
 				if node, _, ok := ns.lb.WhoIs("tcp", clientRemoteAddrPort); ok {
 					peer = string(node.StableID())
 				}
 			}
-			ep.(*tcp.Endpoint).BindBrutalPeer(peer)
+			if ns.brutalPeers {
+				ep.(*tcp.Endpoint).BindBrutalPeer(peer)
+			}
+			if ns.tailCopies {
+				ep.(*tcp.Endpoint).BindTailCopyDevice(peer)
+			}
 		}
 		for _, opt := range opts {
 			ep.SetSockOpt(opt)

@@ -3,8 +3,11 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 
 	"warp2tailscale/internal/proxy"
 )
@@ -314,5 +317,59 @@ func TestTCPRACKDefault(t *testing.T) {
 	}
 	if cfg.TCP.RACKLossDetection {
 		t.Fatal("expected explicit rack_loss_detection: false to disable RACK")
+	}
+}
+
+func TestTailCopyConfig(t *testing.T) {
+	example, err := load("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := example.tailCopies(); c.Packets != 0 {
+		t.Fatalf("example config enables tail copies: %+v", c)
+	}
+	const base = `tailscale: {hostname: a, state_dir: b}
+policy: {udp: all}
+congestion: {type: bbr}
+`
+	want := tcp.TailCopySettings{Packets: 10, Delay: 15 * time.Millisecond, SharePercent: 5, MaxCopies: 1, MaxRate: 1_250_000}
+	observe := want
+	observe.ObserveOnly = true
+	for _, tc := range []struct {
+		yaml string
+		want tcp.TailCopySettings
+		ok   bool
+	}{
+		{"", tcp.TailCopySettings{}, true},
+		{"tcp: {tail_copies: {delay: 20ms}}", tcp.TailCopySettings{}, true},
+		{"tcp: {tail_copies: {enabled: true}}", want, true},
+		{"tcp: {tail_copies: {enabled: true, delay: 20ms, max_packets: 4, share_percent: 0, max_copies: 2, max_mbps_per_peer: 0}}", tcp.TailCopySettings{Packets: 4, Delay: 20 * time.Millisecond, MaxCopies: 2}, true},
+		{"tcp: {tail_copies: {enabled: true, observe_only: true}}", observe, true},
+		{"tcp: {tail_copies: {enabled: true, max_mbps_per_peer: -1}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, max_mbps_per_peer: 1000001}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, delay: 0s}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, delay: 101ms}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, max_packets: 0}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, max_packets: 257}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, share_percent: 101}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, max_copies: 0}}", want, false},
+		{"tcp: {tail_copies: {enabled: true, max_copies: 4}}", want, false},
+		{"mode: kernel\ntcp: {tail_copies: {enabled: true}}", want, false},
+	} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(base+tc.yaml+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.validate(); (err == nil) != tc.ok {
+			t.Errorf("%q: %v", tc.yaml, err)
+		} else if tc.ok && cfg.tailCopies() != tc.want {
+			t.Errorf("%q: %+v", tc.yaml, cfg.tailCopies())
+		} else if err != nil && !strings.Contains(err.Error(), "tail_copies") {
+			t.Errorf("%q: unrelated error %v", tc.yaml, err)
+		}
 	}
 }

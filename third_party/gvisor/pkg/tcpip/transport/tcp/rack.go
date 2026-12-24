@@ -165,7 +165,7 @@ func (rc *rackControl) detectReorder(seg *segment) {
 		return
 	}
 
-	if endSeq.LessThan(rc.FACK) && seg.xmitCount == 1 {
+	if endSeq.LessThan(rc.FACK) && seg.xmitCount == 1 && !rc.snd.tailCopied(seg) {
 		rc.Reord = true
 	}
 }

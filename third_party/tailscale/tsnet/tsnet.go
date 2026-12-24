@@ -255,6 +255,9 @@ type Server struct {
 	ExitBBRQuiet                            bool
 	// ExitTCPRACK enables time-based loss detection on the client-facing exit stack.
 	ExitTCPRACK bool
+	// ExitTailCopies repeats the end of responses to devices whose path loses
+	// packets. Zero Packets disables it.
+	ExitTailCopies tcp.TailCopySettings
 	// Dir specifies the name of the directory to use for
 	// state. If empty, a directory is selected automatically
 	// under os.UserConfigDir (https://golang.org/pkg/os/#UserConfigDir).
@@ -1013,6 +1016,11 @@ func (s *Server) start() (reterr error) {
 		}
 		if s.ExitTCPRACK {
 			if err := ns.EnableExitTCPRACK(); err != nil {
+				return err
+			}
+		}
+		if s.ExitTailCopies.Packets != 0 {
+			if err := ns.ConfigureTailCopies(s.ExitTailCopies); err != nil {
 				return err
 			}
 		}

@@ -634,6 +634,13 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 	// the connection with another ACK or data (as ACKs are never
 	// retransmitted on their own).
 	if h.active || !h.acked || h.deferAccept != 0 && e.stack.Clock().NowMonotonic().Sub(h.startTime) > h.deferAccept {
+		// The peer echoes the timestamp of whichever copy reaches it. Repeating
+		// the first one would count the wait before this copy as path RTT, and
+		// the inflated estimate outlives the handshake by many round trips.
+		synOpts := h.sendSYNOpts
+		if synOpts.TS {
+			synOpts.TSVal = e.tsValNow()
+		}
 		err := e.sendSynTCP(e.route, tcpFields{
 			id:        e.TransportEndpointInfo.ID,
 			ttl:       calculateTTL(e.route, e.ipv4TTL, e.ipv6HopLimit),
@@ -644,7 +651,7 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 			rcvWnd:    h.rcvWnd,
 			df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
 			expOptVal: e.getExperimentOptionValue(e.route),
-		}, h.sendSYNOpts)
+		}, synOpts)
 		// Linux charges an active SYN when it attempts retransmission. A
 		// passive connection inherits only successfully retransmitted SYN-ACKs.
 		// https://github.com/torvalds/linux/blob/adc218676/net/ipv4/tcp_output.c#L3393-L3399

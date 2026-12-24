@@ -93,6 +93,8 @@ type protocol struct {
 	brutalRate   int64
 	brutalGain   int
 	bbrSettings  BBRSettings
+	tailCopies   TailCopySettings
+	tailDevices  tailDevices
 	stack        *stack.Stack
 
 	mu protocolRWMutex `state:"nosave"`

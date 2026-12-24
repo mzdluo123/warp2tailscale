@@ -210,6 +210,9 @@ type sender struct {
 	// corkTimer is used to drain the segments which are held when TCP_CORK
 	// option is enabled.
 	corkTimer timer `state:"nosave"`
+
+	// tail sends the end of a write burst once more (see tail_copy.go).
+	tail tailCopier `state:"nosave"`
 }
 
 // protectedWriteList wraps the write list, checking for invalid state when
@@ -484,6 +487,15 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 	ep.snd.reorderTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.rc.reorderTimerExpired))
 	ep.snd.probeTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.probeTimerExpired))
 	ep.snd.corkTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.corkTimerExpired))
+
+	ep.snd.tail.timer.init(ep.stack.Clock(), timerHandler(ep, ep.snd.tailCopyExpired))
+	ep.snd.tail.copied = iss.Add(1)
+	ep.protocol.mu.RLock()
+	ep.snd.tail.cfg = ep.protocol.tailCopies
+	ep.protocol.mu.RUnlock()
+	if ep.snd.tail.cfg.Packets > 0 {
+		ep.snd.tailJoin(ep.TransportEndpointInfo.ID.RemoteAddress.String())
+	}
 
 	ep.snd.updateMaxPayloadSize(int(ep.snd.ep.route.MTU()), 0)
 	// Initialize SACK Scoreboard after updating max payload size as we use
@@ -847,6 +859,7 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// NOTE: We take the stricter interpretation and just expunge all
 	// information as we lack more rigorous checks to validate if the SACK
 	// information is usable after an RTO.
+	s.tailKeepSACK()
 	s.resetSACKAfterRTO()
 	s.staleAckedEnd = s.SndNxt
 	s.writeList.rebuildSent()
@@ -1217,6 +1230,9 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 		panic("attempted to send segment not in write list")
 	}
 
+	if newData {
+		s.tailCopyNewData(seg)
+	}
 	s.sendSegment(seg)
 
 	// Update sndNxt if we actually sent new data (as opposed to
@@ -1368,6 +1384,7 @@ func (s *sender) sendData() {
 		s.updateWriteNext(seg.Next())
 	}
 
+	s.tailCopySchedule(dataSent)
 	s.postXmit(dataSent, true /* shouldScheduleProbe */)
 }
 
@@ -1650,7 +1667,7 @@ func (s *sender) walkSACK(rcvdSeg *segment, best *deliverySnapshot, low seqnum.V
 		// A deliberate duplicate can elicit a DSACK on an ordered path.
 		// Keep all other DSACK accounting and spurious recovery detection.
 		b, paced := s.cc.(*brutalController)
-		if !paced || b.copiedRanges == nil || !b.copiedRanges.IsSACKED(dsackBlock) {
+		if !s.ownCopy(dsackBlock) && (!paced || b.copiedRanges == nil || !b.copiedRanges.IsSACKED(dsackBlock)) {
 			s.rc.setDSACKSeen(true)
 		}
 		hasDSACK = true
@@ -1897,6 +1914,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	if s.ep.SendTSOk && rcvdSeg.parsedOptions.TS {
 		s.ep.updateRecentTimestamp(rcvdSeg.parsedOptions.TSVal, s.MaxSentAck, rcvdSeg.sequenceNumber)
 	}
+
+	s.tailObserveACK(rcvdSeg)
 
 	bbr, _ := s.cc.(*bbrController)
 	var snapshot deliverySnapshot
@@ -2199,6 +2218,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		}
 	}
 
+	s.tailReportSample()
 	if brutal != nil {
 		brutal.refresh()
 	}
@@ -2225,6 +2245,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 // sendSegment sends the specified segment.
 // +checklocks:s.ep.mu
 func (s *sender) sendSegment(seg *segment) tcpip.Error {
+	s.tailObserveSend(seg)
 	if seg.xmitCount > 0 {
 		// Karn's algorithm excludes ambiguous RTT samples after a
 		// retransmission, including a tail loss probe (RFC 6298, section 3).

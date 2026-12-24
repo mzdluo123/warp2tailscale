@@ -252,6 +252,27 @@ sudo install -m 600 -o warp2tailscale -g warp2tailscale state/warp/config.json /
   - **按真实线路容量限速**：推荐设置 `congestion.brutal.server_upload_mbps`（整台 VPS 的总上行上限）和 `congestion.brutal.client_download_mbps`（单台设备的总下行上限）。发送端会自动计入 TCP/IP、WireGuard 封装和重传开销，同一设备多条连接共享预算，避免超发打爆线路。
   - **代理副本策略**（`proxy.brutal_copy_mode`）：支持 `none`（默认，1 发 1 重传）、`repair`（仅重传双发）、`redundant`（全程双发）。
 
+### 尾部副本（`tcp.tail_copies`，默认关闭）
+
+一个响应的最后几个包丢了，后面没有数据能触发快速重传，客户端要多等两个以上往返。开启后，发送队列排空 `delay` 时，把末尾尚未确认的包再发一次。
+
+- **只对丢包的设备生效**：同一设备的所有连接共用一个丢包估计。最近样本不少于 100 个包、其中至少丢 5 个，且估计高于 2% 时启用；低于 1%，或衰减后的样本不足 50 个包时关闭。样本每分钟减半，设备断开 10 分钟后清除。
+- **估计误差**：小响应的估计与实际丢包率接近；大流量下载时略偏高（本地模拟中 0.5% 丢包估为约 0.6%，1% 估为约 1.5%，3% 估为约 4%）。接收缓冲不足而丢弃的乱序包也会算作丢包。
+- **重丢包时的第二份副本**（`max_copies: 2`，默认 `1`）：估计达到 10% 后，对仍未确认的包隔 `delay` 再发一份，低于 7% 时停止。本地模拟 15% 丢包时，3.6 KB 响应的慢请求从约 7% 降到约 1.5%，流量从约 2.1 倍增到约 3 倍。
+- **拥塞保护**：副本只对随机丢包有用；线路已满时，副本会造成更多丢包。因此启用后会定期暂停副本约 1–4 秒，比较有无副本时的丢包率（首次在 20 秒后，之后逐渐拉长到 5 分钟一次；丢包比启用前明显升高时提前进行）。若副本使丢包明显增加，就停发 1 分钟，再次发生则加倍，最长 16 分钟。丢包集中成串时偶尔会误停。
+- **速率上限**（`max_mbps_per_peer`，默认 `10`）：一台设备所有连接的副本合计不超过此速率，超出的副本直接放弃。
+- **先观察再启用**（`observe_only: true`）：照常估计丢包并统计本应发送的副本数（日志中的 `skipped`），但不发送。此模式不能判断副本是否会造成拥塞。
+- **适用范围**：按实际传输大小计，约 12 KB（10 个包）以内的响应收益最大，24 KB 仍有明显收益，100 KB 以上基本没有。间隔短于一个往返的持续小包流（如每 50 毫秒一条消息）额度很快用完，基本没有收益。
+- **代价**：启用期间，几 KB 的小响应流量约翻倍；连续大流量下载只在末尾多发至多 `max_packets` 个包（不论包大小，每个包都计 1 个）。副本计入 Brutal 和 BBR 的发送预算。
+- **不影响代理副本策略**：`repair` 和 `redundant` 连接不发尾部副本，也不参与丢包估计。客户端未协商 SACK 时同样不发。
+- **日志**：开启后，有流量的设备约每分钟输出一行累计值（不受 `logging.quiet_flows` 影响）。`est_loss` 是当前估计，`copies` 是副本包数，`skipped` 是因观察模式或速率上限而未发的副本数，`repaired` 是由副本补上的丢包数，`switches` 是因丢包率变化而启停的次数，`congested` 是判定副本造成拥塞的次数。`state` 为 `off`（未启用）、`on`、`paused`（暂停对照中）、`congested`（因拥塞停发）或 `observe`（只统计）：
+
+  ```text
+  tail_copies device="nXXXX" state=on est_loss=14.80% sample=2310 packets=6120 lost=905 copies=5875 skipped=0 repaired=760 switches=1 congested=0
+  ```
+
+  `quiet_flows: false` 时，每条 TCP 连接结束的日志还带有该连接的 `tail_copies`、`tail_repaired`，以及所属设备的估计丢包率和状态。
+
 ### 常用配置项速查
 
 | 配置项 | 说明 | 默认值 |
@@ -269,6 +290,13 @@ sudo install -m 600 -o warp2tailscale -g warp2tailscale state/warp/config.json /
 | `tcp.send_buffer_bytes` / `receive_buffer_bytes` | 每连接 TCP 缓冲（字节，4096–67108864；低内存 VPS 建议 16 MiB / 4 MiB） | `8388608` / `4194304` |
 | `tcp.client_send_buffer_bytes` | 仅覆盖 Tailscale 侧（客户端下载方向）的发送缓冲，`0` 继承 `send_buffer_bytes` | `0` |
 | `tcp.idle_timeout` | 中继 TCP 双向无数据空闲超时 | `1h` |
+| `tcp.tail_copies.enabled` | 对丢包设备重发响应末尾的包，减少小请求卡顿（仅用户态模式） | `false` |
+| `tcp.tail_copies.delay` | 副本与原包的间隔（1ms–100ms） | `15ms` |
+| `tcp.tail_copies.max_packets` | 每个响应最多复制的包数（1–256） | `10` |
+| `tcp.tail_copies.share_percent` | 持续发送的流按新数据量补充的副本额度（0–100，%） | `5` |
+| `tcp.tail_copies.max_copies` | 每个包最多复制几次（1–3）；第二份起仅用于估计丢包达到 10% 的设备 | `1` |
+| `tcp.tail_copies.max_mbps_per_peer` | 单台设备所有连接的副本速率上限（Mbps），`0` 不限 | `10` |
+| `tcp.tail_copies.observe_only` | 只估计丢包并统计副本数，不实际发送 | `false` |
 | `policy.block_quic_443` | 拦截发往公网 UDP/443 的 QUIC，促使客户端回退 TCP | `true` |
 | `runtime.max_procs` | Go 逻辑处理器数（`0` 跟随宿主机/容器） | `1` |
 | `runtime.udp_gso` | 启用 WireGuard 和 MASQUE 的 UDP GSO 分段卸载 | `true` |

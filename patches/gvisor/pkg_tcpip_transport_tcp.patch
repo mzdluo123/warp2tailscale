@@ -3128,10 +3128,33 @@ index 0000000000000000000000000000000000000000..7fd086ed56bd62f316e265665184b5df
 +	}
 +}
 diff --git a/pkg/tcpip/transport/tcp/connect.go b/pkg/tcpip/transport/tcp/connect.go
-index fe62e99e297fd5ff331639f7640e97ee405225f4..c476bf631fb4bd77c9305d4ac09910b9437fef0a 100644
+index fe62e99e297fd5ff331639f7640e97ee405225f4..95c91bed33b1a99098f5efaebd0d4a30ec6b24d2 100644
 --- a/pkg/tcpip/transport/tcp/connect.go
 +++ b/pkg/tcpip/transport/tcp/connect.go
-@@ -1073,7 +1073,8 @@ func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq,
+@@ -634,6 +634,13 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
+ 	// the connection with another ACK or data (as ACKs are never
+ 	// retransmitted on their own).
+ 	if h.active || !h.acked || h.deferAccept != 0 && e.stack.Clock().NowMonotonic().Sub(h.startTime) > h.deferAccept {
++		// The peer echoes the timestamp of whichever copy reaches it. Repeating
++		// the first one would count the wait before this copy as path RTT, and
++		// the inflated estimate outlives the handshake by many round trips.
++		synOpts := h.sendSYNOpts
++		if synOpts.TS {
++			synOpts.TSVal = e.tsValNow()
++		}
+ 		err := e.sendSynTCP(e.route, tcpFields{
+ 			id:        e.TransportEndpointInfo.ID,
+ 			ttl:       calculateTTL(e.route, e.ipv4TTL, e.ipv6HopLimit),
+@@ -644,7 +651,7 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
+ 			rcvWnd:    h.rcvWnd,
+ 			df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
+ 			expOptVal: e.getExperimentOptionValue(e.route),
+-		}, h.sendSYNOpts)
++		}, synOpts)
+ 		// Linux charges an active SYN when it attempts retransmission. A
+ 		// passive connection inherits only successfully retransmitted SYN-ACKs.
+ 		// https://github.com/torvalds/linux/blob/adc218676/net/ipv4/tcp_output.c#L3393-L3399
+@@ -1073,7 +1080,8 @@ func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq,
  		hdrSize += header.IPv6ExperimentHdrLength
  	}
  	pkt.ReserveHeaderBytes(hdrSize)
@@ -3141,7 +3164,7 @@ index fe62e99e297fd5ff331639f7640e97ee405225f4..c476bf631fb4bd77c9305d4ac09910b9
  		id:     e.TransportEndpointInfo.ID,
  		ttl:    calculateTTL(e.route, e.ipv4TTL, e.ipv6HopLimit),
  		tos:    e.sendTOS,
-@@ -1086,6 +1087,22 @@ func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq,
+@@ -1086,6 +1094,22 @@ func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq,
  		df:        e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe,
  		expOptVal: expOptVal,
  	}, pkt, e.gso)
@@ -3279,6 +3302,102 @@ index 0db7d5eae412c27250314c3b56f9e32a6b2b3d44..ca08fbe3587835bfa76f2c2cea095801
  
  	case *tcpip.TCPLingerTimeoutOption:
  		e.LockUser()
+diff --git a/pkg/tcpip/transport/tcp/handshake_timestamp_test.go b/pkg/tcpip/transport/tcp/handshake_timestamp_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..4beb905554f75c2314aa89404d054ed88e501c88
+--- /dev/null
++++ b/pkg/tcpip/transport/tcp/handshake_timestamp_test.go
+@@ -0,0 +1,90 @@
++package tcp_test
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++)
++
++// The client answers whichever SYN-ACK reaches it, so its first ACK only
++// measures the path if the second copy carries the time it was sent.
++func TestSYNACKRetransmissionRefreshesTimestamp(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	server, tx, ip := pacedTestStack(t, 1)
++	defer server.Close()
++	client, rx, _ := pacedTestStack(t, 2)
++	defer client.Close()
++
++	var wg sync.WaitGroup
++	defer func() { cancel(); wg.Wait() }()
++	stamps := make(chan uint32, 16)
++	forward := func(src, dst *channel.Endpoint, drop func(header.TCP) bool) {
++		defer wg.Done()
++		for {
++			p := src.ReadContext(ctx)
++			if p == nil {
++				return
++			}
++			if !drop(header.TCP(p.TransportHeader().Slice())) {
++				in := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: p.ToBuffer()})
++				dst.InjectInbound(ipv4.ProtocolNumber, in)
++				in.DecRef()
++			}
++			p.DecRef()
++		}
++	}
++	seen := 0
++	wg.Add(2)
++	go forward(tx, rx, func(h header.TCP) bool {
++		if h.Flags()&header.TCPFlagSyn == 0 {
++			return false
++		}
++		seen++
++		stamps <- header.ParseSynOptions(h.Options(), true).TSVal
++		return seen == 1
++	})
++	// Only the first SYN passes: a second one would be answered at once and
++	// hide the server's own retransmission.
++	syns := 0
++	go forward(rx, tx, func(h header.TCP) bool {
++		if h.Flags()&header.TCPFlagSyn == 0 {
++			return false
++		}
++		syns++
++		return syns > 1
++	})
++
++	addr := tcpip.FullAddress{NIC: 1, Addr: ip, Port: 8092}
++	ln, err := gonet.ListenTCP(server, addr, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	c, err := gonet.DialContextTCP(ctx, client, addr, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	accepted, err := ln.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer accepted.Close()
++
++	first, second := <-stamps, <-stamps
++	// The retransmission timer starts at one second.
++	if waited := second - first; waited < 500 {
++		t.Fatalf("SYN-ACK timestamps %d and %d: the second copy must carry its own time", first, second)
++	}
++	if _, rtt, _ := accepted.(*gonet.TCPConn).TCPMetrics(); rtt > 500*time.Millisecond {
++		t.Fatalf("the wait for the second SYN-ACK was measured as an RTT of %v", rtt)
++	}
++}
 diff --git a/pkg/tcpip/transport/tcp/pipe_test.go b/pkg/tcpip/transport/tcp/pipe_test.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..5d08649b129edf84545845c59ea23c9344df4742
